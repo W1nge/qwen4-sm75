@@ -538,7 +538,7 @@ static bool run_generation(
             auto t_r0 = std::chrono::steady_clock::now();
             const int anchor_pos = eng.pos();
             int max_room = eng.max_ctx() - anchor_pos;
-            if (eng.config().qsa_sparse_k > 0 && anchor_pos >= (2 + 32 + eng.config().qsa_sparse_k) * 64 - 64) {
+            if (eng.is_tiered_kv() || (eng.config().qsa_sparse_k > 0 && anchor_pos >= (2 + 32 + eng.config().qsa_sparse_k) * 64 - 64)) {
                 const int page_room = ((anchor_pos | 15) + 1) - anchor_pos;
                 max_room = std::min(max_room, page_room);
             }
@@ -725,8 +725,8 @@ static bool run_generation(
         auto t_r0 = std::chrono::steady_clock::now();
         const int anchor_pos = eng.pos();
         int max_room = eng.max_ctx() - anchor_pos;
-        if (eng.config().qsa_sparse_k > 0 && anchor_pos >= (2 + 32 + eng.config().qsa_sparse_k) * 64 - 64) {
-            // Synchronize T=1 and T=2..16 at every 16-token Quest sparse page boundary -> 100% diffs=0!
+        if (eng.is_tiered_kv() || (eng.config().qsa_sparse_k > 0 && anchor_pos >= (2 + 32 + eng.config().qsa_sparse_k) * 64 - 64)) {
+            // Synchronize T=1 and T=2..16 at every 16-token Quest/Tiered page boundary -> 100% diffs=0!
             const int page_room = ((anchor_pos | 15) + 1) - anchor_pos;
             max_room = std::min(max_room, page_room);
         }
@@ -1434,6 +1434,8 @@ int main(int argc, char** argv) {
     bool serve_mode = false;
     int draft_head_bits = 4; // 1=IQ2S (77 MiB@152k), 2=Q2K (97 MiB), 3=IQ3S (123 MiB), 4=Q4K (172 MiB), 6=Full 248k-Q6K
     int draft_vocab_mode = 152; // 152 (99.92% EN+ZH), 96 (65.5k EN + 30.6k ZH), 64 (45k EN + 20.4k ZH), 248 (full shared)
+    bool user_set_draft_head = false;
+    bool user_set_ple_ram = false;
     bool use_tree = true;
     bool use_pivot_tree = true;
     bool use_two_hop = false;
@@ -1531,6 +1533,25 @@ int main(int argc, char** argv) {
             cfg.qsa_sparse_k = std::atoi(argv[++i]);
             if (cfg.qsa_sparse_k > 0 && cfg.kv_qmode == 0) cfg.kv_qmode = 1; // Quest sparse uses Q8_0 IMMA verify!
         }
+        else if (a == "--qsa-sparse-adapt" && i + 1 < argc) {
+            cfg.qsa_sparse_adapt = (std::atoi(argv[++i]) != 0);
+        }
+        else if (a == "--qsa-sparse-max" && i + 1 < argc) {
+            cfg.qsa_sparse_max = std::clamp(std::atoi(argv[++i]), 64, 478);
+        }
+        else if (a == "--tiered-kv" && i + 1 < argc) {
+            cfg.tiered_kv = (std::atoi(argv[++i]) != 0) ? 1 : 0;
+            if (cfg.tiered_kv == 1 && cfg.kv_qmode == 0) cfg.kv_qmode = 1;
+        }
+        else if (a == "--tiered-kv-slots" && i + 1 < argc) {
+            cfg.tiered_kv_slots = std::clamp(std::atoi(argv[++i]), 548, 2048);
+        }
+        else if (a == "--pf-sparse" && i + 1 < argc) {
+            cfg.pf_sparse_k = std::clamp(std::atoi(argv[++i]), 0, 240);
+        }
+        else if (a == "--ram-budget-gb" && i + 1 < argc) {
+            cfg.ram_budget_gb = std::clamp(std::atoi(argv[++i]), 16, 128);
+        }
         else if (a == "--cold-exp-ram" && i + 1 < argc) {
             cfg.cold_exp_ram_pct = std::clamp(std::atoi(argv[++i]), 0, 50);
             if (cfg.cold_exp_ram_pct > 0 && cfg.moe_imatrix.empty()) {
@@ -1556,18 +1577,19 @@ int main(int argc, char** argv) {
         else if (a == "--moe-topk" && i + 1 < argc) cfg.moe_topk = std::atoi(argv[++i]);
         else if (a == "--moe-drop-w" && i + 1 < argc) cfg.moe_drop_w = (float)std::atof(argv[++i]);
         else if (a == "--w4a8") cfg.w4a8_dense = true;
-        else if (a == "--draft-iq2") draft_head_bits = 1;
-        else if (a == "--draft-q2") draft_head_bits = 2;
-        else if (a == "--draft-iq3") draft_head_bits = 3;
-        else if (a == "--draft-q4") draft_head_bits = 4;
+        else if (a == "--draft-iq2") { draft_head_bits = 1; user_set_draft_head = true; }
+        else if (a == "--draft-q2")  { draft_head_bits = 2; user_set_draft_head = true; }
+        else if (a == "--draft-iq3") { draft_head_bits = 3; user_set_draft_head = true; }
+        else if (a == "--draft-q4")  { draft_head_bits = 4; user_set_draft_head = true; }
         else if (a == "--draft-vocab" && i + 1 < argc) {
             std::string v = argv[++i];
+            user_set_draft_head = true;
             if (v == "64k" || v == "64") draft_vocab_mode = 64;
             else if (v == "96k" || v == "96") draft_vocab_mode = 96;
             else if (v == "248k" || v == "248") { draft_vocab_mode = 248; draft_head_bits = 6; }
             else draft_vocab_mode = 152;
         }
-        else if (a == "--full-draft-head") { draft_head_bits = 6; draft_vocab_mode = 248; cfg.lm_bp = false; }
+        else if (a == "--full-draft-head") { draft_head_bits = 6; draft_vocab_mode = 248; cfg.lm_bp = false; user_set_draft_head = true; }
         else if (a == "--no-lm-bp") cfg.lm_bp = false;
         else if (a == "--no-tree") use_tree = false;
         else if (a == "--no-pivot-tree") use_pivot_tree = false;
@@ -1579,6 +1601,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-coop-hc") cfg.coop_hc_mode = 0;
         else if (a == "--coop-hc-mode" && i + 1 < argc) cfg.coop_hc_mode = std::atoi(argv[++i]);
         else if (a == "--no-ple-ram") cfg.ple_in_ram = false;
+        else if (a == "--ple-ram") { cfg.ple_in_ram = true; user_set_ple_ram = true; }
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--profile") do_profile = true;
         else if (a == "--profile-prefill" && i + 1 < argc) profile_pf_pos = std::atoi(argv[++i]);
@@ -1589,6 +1612,43 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_ids = parse_csv_ids(argv[++i]);
         else if (a == "--eos-ids" && i + 1 < argc) eos_ids = parse_csv_ids(argv[++i]);
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+    }
+
+    // v10 Pillar 3C: Unified 32 GiB Host-RAM + 22 GiB VRAM Coordinator for 262K-1M Tiered KV!
+    const bool will_use_tiered = (cfg.tiered_kv == 1) ||
+                                 (cfg.tiered_kv < 0 && cfg.max_ctx >= 131072 && cfg.kv_qmode == 1);
+    if (will_use_tiered) {
+        if (!user_set_draft_head && cfg.max_ctx >= 262144) {
+            // Share Target LM Head (0 extra draft head VRAM -> saves 171.6 MiB -> cold_ram = 0% up to 512K!)
+            draft_head_bits = 6;
+            draft_vocab_mode = 248;
+            cfg.lm_bp = false;
+        }
+        if (prefix_cache_mb < 0) {
+            prefix_cache_mb = 0; // Reserve Host RAM for PLE + up to 10.88 GiB 1M Tiered KV (0 NVMe swap!)
+        }
+        if (cfg.max_ctx > 524288) {
+            // 1M Context Coordinator (32 GiB RAM / 22 GiB VRAM):
+            // 1) Switch PLE to zero-copy OS mmap so 10.67 GiB 1M KV fits 100% in physical RAM while hot PLE stays in OS page cache!
+            if (!user_set_ple_ram && cfg.ram_budget_gb <= 32) {
+                cfg.ple_in_ram = false;
+            }
+            // 2) For 100% Lossless weights at 1M (320 MiB VRAM envelopes), pin just 4% globally coldest experts (<0.1% routing mass!)
+            //    in RAM via AVX-VNNI co-exec -> frees 660 MiB VRAM so Prefill-512 stays 100% WDDM-paging-free!
+            if (cfg.moe_qmode == 0 && cfg.dense_qmode == 0 && cfg.cold_exp_ram_pct == 0) {
+                cfg.cold_exp_ram_pct = 4;
+                if (cfg.moe_imatrix.empty()) {
+                    std::string exe_p = argv[0] ? std::string(argv[0]) : std::string();
+                    size_t sl = exe_p.find_last_of("/\\");
+                    std::string exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
+                    for (const std::string& cand : {exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
+                                                    exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
+                        std::ifstream ff(cand, std::ios::binary);
+                        if (ff.good()) { cfg.moe_imatrix = cand; break; }
+                    }
+                }
+            }
+        }
     }
 
     Qwen4Sm75Engine eng;

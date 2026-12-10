@@ -6,6 +6,7 @@
 #include "qwen4_ops.cuh"
 #include "ple_ram.hpp"
 #include "cpu_moe.hpp"
+#include "tiered_kv.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -44,11 +45,17 @@ struct EngineConfig {
     int coop_hc_mode = 1;     // v7 Pillar 2: 0=off, 1=T1..3 (optimal default!), 2=T1..16, 3=T4..16
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
-    int qsa_sparse_k = 0;     // v9 Pillar 4: 10-layer Quest Min/Max block-sparse QSA top-K blocks (0=dense exact, e.g. 102=6528t distant + 2176t sink/local!)
+    int qsa_sparse_k = 0;     // v9/v10 Pillar 3B: 10-layer Quest Min/Max block-sparse QSA base top-K blocks (0=dense exact)
+    int qsa_sparse_max = 478; // v10 Pillar 3B: Entropy-Adaptive Quest max K_top ceiling (up to 478 distant blocks = 30.6K active tok!)
+    bool qsa_sparse_adapt = true; // v10 Pillar 3B: Zero-extra-DRAM query peak-sharpness adaptive K_top expansion!
     int cold_exp_ram_pct = 0; // v9 Track I: pin coldest pct% of MoE experts in host RAM (0=100% GPU, e.g. 15-18 frees 2.5-3.0 GiB with 0 weight loss!)
     bool cpu_cold_moe = true; // v9.5 Track I: execute cold RAM experts on 8 pinned P-cores via AVX-VNNI in parallel with GPU hot experts!
     bool global_cold_exp = true; // v10 Pillar 0A: allocate cold experts globally across all 40 layers (-20~26% cold routing mass for free!)
     bool wy_gdn = true;          // v10 Pillar 1A: Chunkwise Parallel WY Gated DeltaNet (C=64, HMMA.1688.F32) in prefill!
+    int  tiered_kv = -1;         // v10 Pillar 3A: 512K-1M Tiered Host-RAM Q8_0 KV Pool (-1=auto when max_ctx>=131072 && kv_qmode==1, 0=off, 1=on)
+    int  tiered_kv_slots = 548;  // v10 Pillar 3A: Fixed GPU Hot KV Pool slots (2 sink + 34 local ring + 512 dist LRU / 2x256 prefill = 367.2 MiB!)
+    int  pf_sparse_k = 0;        // v10 Pillar 3D: Track II Block-Sparse Quest Prefill K (0=100% exact Track I streaming prefill, >0 e.g. 220=sparse!)
+    int  ram_budget_gb = 25;     // v10 Pillar 3C: Unified 32 GiB Host-RAM Coordinator budget (GiB)
 
     int layer_topk(int l) const {
         return (moe_topk_mid > 0 && l >= 6 && l <= 33) ? moe_topk_mid : moe_topk;
@@ -198,6 +205,10 @@ public:
     const float* d_taps_packed() const { return d_taps_packed_; } // [MAX_T, 5 * 2048] row-major taps at layers {19,23,27,31,35}
     int pos() const { return pos_; }
     int max_ctx() const { return cfg_.max_ctx; }
+    bool is_tiered_kv() const { return tiered_kv_.is_ready(); }
+    int kv_cap_toks() const { return tiered_kv_.is_ready() ? tiered_kv_.pool_toks() : cfg_.max_ctx; }
+    int tiered_ring() const { return tiered_kv_.is_ready() ? TieredKvManager::kLocalRing : 0; }
+    const TieredKvManager& tiered_kv() const { return tiered_kv_; }
     const EngineConfig& config() const { return cfg_; }
     cudaStream_t stream() const { return s_; }
 
@@ -288,10 +299,18 @@ private:
     half*  d_qsa_kmax_[N_QSA]   = {}; // v9 Pillar 4: [max_ctx/64, 2, 256] Quest block max envelope
     half** d_ptr_qsa_kmin_      = nullptr;
     half** d_ptr_qsa_kmax_      = nullptr;
-    int32_t* d_qsa_blk_list_      = nullptr; // [N_QSA, 2, 256] cached per-layer Quest block list
+    int32_t* d_qsa_blk_list_      = nullptr; // [N_QSA, 2, 512] cached per-layer Quest logical block list
     int32_t* d_qsa_n_blks_        = nullptr; // [N_QSA, 2]
     int32_t* d_qsa_sparse_page_   = nullptr; // [N_QSA, 2] (-1 = uninitialized)
-    float*   d_qsa_sparse_scores_ = nullptr; // [2, 8192] 64 KiB L2-hot scratch for 68-SM Quest scorer
+    float*   d_qsa_sparse_scores_ = nullptr; // [2, 16384] 128 KiB L2-hot scratch for 68-SM 1M Quest scorer
+    // v10 Pillar 3A: Tiered 512K-1M Host-RAM Q8_0 KV Pool + GPU Slot List!
+    TieredKvManager tiered_kv_;
+    int32_t* d_qsa_slot_list_     = nullptr; // [N_QSA, 2, 512] resolved GPU pool slots for Tiered KV decode
+    int32_t* d_qsa_slot_n_blks_   = nullptr; // [N_QSA, 2]
+    int32_t* h_pf_sp_blks_        = nullptr; // pinned [2, 512] staging for Track II --pf-sparse prefill
+    int32_t* h_pf_sp_n_           = nullptr; // pinned [2]
+    int      tiered_last_page_    = -1;
+    int      tiered_flushed_blk_  = 0;
     float* d_ple_hist_          = nullptr; // [8192, 9]
 
     // Saved per-GDN-layer buffers for speculative commit (T <= 16)
@@ -405,7 +424,12 @@ private:
     MoeGroupPlan pf_moe_plan_;
     bool ensure_prefill_slab();
     bool ensure_graph_pf(bool need_taps, std::string& err);
-    void record_prefill_chunk(int T, bool need_taps, cudaStream_t st);
+    void run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
+                                const float* q_rot, const float* qkv_all,
+                                const int32_t* pos_ptr,
+                                float* qsa_scr, float* qsa_out, QuantAct& out_act4096,
+                                cudaStream_t st);
+    void record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val = 0);
 
     cudaStream_t s_ = nullptr;
     cudaStream_t s_sh_ = nullptr; // secondary stream for overlapping async Commit Graph with next round's DFlash2!
@@ -442,7 +466,8 @@ private:
     int pos_ = 0;
     int32_t ple_ctx_[2] = {-1, -1};
 
-    void record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask = 0, bool allow_sparse = true);
+    void record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st,
+                        uint32_t skip_mask = 0, bool allow_sparse = true, bool tiered_resolve = false);
     void record_commit(cudaStream_t st);
     bool ensure_graph_t1(std::string& err);
     bool ensure_graph_spec(int T, std::string& err);

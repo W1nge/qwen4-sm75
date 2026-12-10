@@ -132,7 +132,8 @@ void op_qsa_norm_rope_kv_append(const float* d_qkv_all,
                                 const int32_t* d_pos0, int T, int max_ctx,
                                 int n_head, int n_head_kv, int head_dim, int n_rot,
                                 float rope_theta, float eps, cudaStream_t s,
-                                const int32_t* d_tree_depth = nullptr, int kv_qmode = 0);
+                                const int32_t* d_tree_depth = nullptr, int kv_qmode = 0,
+                                int tiered_ring = 0);
 
 //    Fuses: GQA Causal FlashDecoding attention (FP16/Q8_0/Q4_0 KV, 16Q:2KV, d=256, 64-split 64t-burst!) + sigmoid(q_gate)
 //           + quantize attn_gated[T, 4096] directly into QuantAct!
@@ -144,9 +145,10 @@ void op_qsa_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                             cudaStream_t s,
                             const int32_t* d_tree_depth = nullptr, const uint32_t* d_tree_mask = nullptr,
                             int kv_qmode = 0,
-                            const int32_t* d_blk_list = nullptr, const int32_t* d_n_blks = nullptr);
+                            const int32_t* d_blk_list = nullptr, const int32_t* d_n_blks = nullptr,
+                            int tiered_ring = 0);
 
-//    v7 Pillar 1+4: Large-Chunk Prefill QSA (NSPLITS=4, T<=128, HMMA.1688.F32 + FP16/Q8_0/Q4_0 KV!)
+//    v7 Pillar 1+4: Large-Chunk Prefill QSA (NSPLITS=4, T<=256, HMMA.1688.F16 + FP16/Q8_0/Q4_0 KV!)
 void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                                     const void* d_k_cache, const void* d_v_cache,
                                     const int32_t* d_pos0, int T, int max_ctx,
@@ -154,27 +156,49 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
                                     float* d_attn_scratch, float* d_attn_out, QuantAct& act_4096,
                                     cudaStream_t s, int kv_qmode = 0);
 
+//    v10 Pillar 3A/3D: Tiered Host-RAM Q8_0 Streaming Exact & Block-Sparse Prefill FlashAttention!
+//    pass_mode: 0 = contiguous non-causal pool slots [slot_start .. slot_start+n_blks),
+//               1 = causal local-ring tail covering [(pos0 & ~63) .. pos0 + T - 1],
+//               2 = non-causal local-ring blocks [slot_start .. slot_start+n_blks) (logical block IDs mapped via local ring!)
+void op_qsa_prefill_tiered_pass(const float* d_q_rot, const void* d_k_cache, const void* d_v_cache,
+                                int pool_toks, int pos0_val, int T,
+                                int slot_start, int n_blks, int pass_mode, bool accumulate,
+                                int n_head, int n_head_kv, int head_dim,
+                                float* d_attn_scratch, cudaStream_t s);
+
+void op_qsa_prefill_tiered_merge(const float* d_attn_scratch, const float* d_qkv_all,
+                                 float* d_attn_out, QuantAct& act_4096,
+                                 const int32_t* d_pos0, int T,
+                                 int n_head, int n_head_kv, int head_dim, cudaStream_t s);
+
 //    Tree-branch compaction: compacts winning branch KV slots (in Commit Graph) & DFlash2 taps (at end of Verify Graph)!
 void op_qsa_commit_kv_all(void* const* d_qsa_k, void* const* d_qsa_v,
                           const int32_t* d_pos0, const int32_t* d_keep, const int32_t* d_win_path,
                           int n_qsa_layers, int max_ctx, int n_head_kv, int head_dim, cudaStream_t s,
-                          int kv_qmode = 0);
+                          int kv_qmode = 0, int tiered_ring = 0);
 
-//    v9 Pillar 4 ("Project Flatline"): 10-Layer Quest Min/Max Block-Envelope Sparse QSA!
+//    v9/v10 Pillar 3B: 10-Layer Quest Min/Max Block-Envelope Sparse QSA!
 void op_qsa_update_k_envelope_range(void* const* d_qsa_k, half* const* d_kmin, half* const* d_kmax,
                                     int blk_start, int n_blks, int n_qsa_layers, int max_ctx,
-                                    int n_head_kv, int head_dim, int kv_qmode, cudaStream_t s);
+                                    int n_head_kv, int head_dim, int kv_qmode, cudaStream_t s,
+                                    int tiered_ring = 0);
+
+void op_qsa_update_k_envelope_single_layer(const void* d_k_cache, half* d_kmin, half* d_kmax,
+                                           int blk_start, int n_blks, int kv_cap_toks,
+                                           int n_head_kv, int head_dim, int kv_qmode, cudaStream_t s,
+                                           int tiered_ring = 0);
 
 void op_qsa_update_k_envelope_decode(void* const* d_qsa_k, half* const* d_kmin, half* const* d_kmax,
                                      const int32_t* d_pos0, const int32_t* d_keep,
                                      int n_qsa_layers, int max_ctx, int n_head_kv, int head_dim,
-                                     int kv_qmode, cudaStream_t s);
+                                     int kv_qmode, cudaStream_t s, int tiered_ring = 0);
 
 void op_qsa_sparse_select(const float* d_q_rot, const half* d_kmin, const half* d_kmax,
                           const int32_t* d_pos0, int32_t* d_sparse_page,
                           float* d_sparse_scores,
                           int32_t* d_blk_list, int32_t* d_n_blks,
-                          int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s);
+                          int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s,
+                          int k_top_max = 0, bool adaptive = false);
 
 void op_taps_compact(float* d_taps_packed, const int32_t* d_keep, const int32_t* d_win_path,
                      int tap_w, cudaStream_t s);

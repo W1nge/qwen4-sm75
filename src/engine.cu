@@ -170,6 +170,12 @@ void Qwen4Sm75Engine::destroy() {
     cfree(d_ptr_qsa_k_); cfree(d_ptr_qsa_v_);
     cfree(d_ptr_qsa_kmin_); cfree(d_ptr_qsa_kmax_);
     cfree(d_qsa_blk_list_); cfree(d_qsa_n_blks_); cfree(d_qsa_sparse_page_); cfree(d_qsa_sparse_scores_);
+    tiered_kv_.destroy();
+    cfree(d_qsa_slot_list_); cfree(d_qsa_slot_n_blks_);
+    if (h_pf_sp_blks_) { cudaFreeHost(h_pf_sp_blks_); h_pf_sp_blks_ = nullptr; }
+    if (h_pf_sp_n_)    { cudaFreeHost(h_pf_sp_n_);    h_pf_sp_n_    = nullptr; }
+    tiered_last_page_   = -1;
+    tiered_flushed_blk_ = 0;
 
     if (h_x0_pin_) { cudaFreeHost(h_x0_pin_); h_x0_pin_ = nullptr; }
     if (h_ple_pin_) { cudaFreeHost(h_ple_pin_); h_ple_pin_ = nullptr; }
@@ -198,6 +204,18 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     }
     cfg_.moe_topk = std::clamp(cfg_.moe_topk, 4, TOP_K);
     if (cfg_.moe_topk_mid > 0) cfg_.moe_topk_mid = std::clamp(cfg_.moe_topk_mid, 4, TOP_K);
+    // v10 Pillar 3A: Resolve Tiered 512K-1M Host-RAM Q8_0 KV Pool policy!
+    const bool use_tiered = (cfg_.tiered_kv == 1) ||
+                            (cfg_.tiered_kv < 0 && cfg_.max_ctx >= 131072 && cfg_.kv_qmode == 1);
+    if (use_tiered) {
+        cfg_.kv_qmode = 1;
+        cfg_.max_ctx = std::min(cfg_.max_ctx, TieredKvManager::kMaxBlocks * TieredKvManager::kBlockToks);
+        cfg_.tiered_kv_slots = std::max(TieredKvManager::kDistStart + 512, cfg_.tiered_kv_slots);
+        if (cfg_.qsa_sparse_k <= 0) cfg_.qsa_sparse_k = 101;
+        const int max_per_head_dist = std::max(1, (cfg_.tiered_kv_slots - TieredKvManager::kDistStart) / 2);
+        cfg_.qsa_sparse_k   = std::min(cfg_.qsa_sparse_k, max_per_head_dist);
+        cfg_.qsa_sparse_max = std::clamp(cfg_.qsa_sparse_max, cfg_.qsa_sparse_k, max_per_head_dist);
+    }
     auto t_start = std::chrono::steady_clock::now();
 
     // Eliminate Windows WDDM WaitForSingleObject thread-sleep wakeup jitter (~0.25-0.45 ms/round!)
@@ -1104,7 +1122,8 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     CK_RET(cudaMemcpy(d_ptr_gate_sav_,   d_gdn_gate_sav_, N_GDN * sizeof(float*), cudaMemcpyHostToDevice), "ptr H2D");
     CK_RET(cudaMemcpy(d_ptr_beta_sav_,   d_gdn_beta_sav_, N_GDN * sizeof(float*), cudaMemcpyHostToDevice), "ptr H2D");
 
-    const size_t kv_bytes = qsa_kv_total_bytes(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
+    const int kv_alloc_toks = use_tiered ? (cfg_.tiered_kv_slots * TieredKvManager::kBlockToks) : cfg_.max_ctx;
+    const size_t kv_bytes = qsa_kv_total_bytes(kv_alloc_toks, QSA_NKV, QSA_HD, cfg_.kv_qmode);
     for (int i = 0; i < N_QSA; ++i) {
         CK_RET(cudaMalloc(&d_qsa_k_[i], kv_bytes), "qsa_k");
         CK_RET(cudaMalloc(&d_qsa_v_[i], kv_bytes), "qsa_v");
@@ -1113,7 +1132,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     CK_RET(cudaMalloc(&d_ptr_qsa_v_, N_QSA * sizeof(void*)), "ptr_qsa_v");
     CK_RET(cudaMemcpy(d_ptr_qsa_k_, d_qsa_k_, N_QSA * sizeof(void*), cudaMemcpyHostToDevice), "ptr_qsa_k H2D");
     CK_RET(cudaMemcpy(d_ptr_qsa_v_, d_qsa_v_, N_QSA * sizeof(void*), cudaMemcpyHostToDevice), "ptr_qsa_v H2D");
-    if (cfg_.qsa_sparse_k > 0 && cfg_.kv_qmode == 1) {
+    if ((cfg_.qsa_sparse_k > 0 || use_tiered) && cfg_.kv_qmode == 1) {
         const size_t env_blks  = (size_t)((cfg_.max_ctx + 63) / 64);
         const size_t env_bytes = env_blks * QSA_NKV * QSA_HD * sizeof(half);
         for (int i = 0; i < N_QSA; ++i) {
@@ -1124,12 +1143,28 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
         CK_RET(cudaMalloc(&d_ptr_qsa_kmax_, N_QSA * sizeof(half*)), "ptr_qsa_kmax");
         CK_RET(cudaMemcpy(d_ptr_qsa_kmin_, d_qsa_kmin_, N_QSA * sizeof(half*), cudaMemcpyHostToDevice), "ptr_qsa_kmin H2D");
         CK_RET(cudaMemcpy(d_ptr_qsa_kmax_, d_qsa_kmax_, N_QSA * sizeof(half*), cudaMemcpyHostToDevice), "ptr_qsa_kmax H2D");
-        CK_RET(cudaMalloc(&d_qsa_blk_list_,      (size_t)N_QSA * QSA_NKV * 256 * sizeof(int32_t)), "qsa_blk_list");
+        CK_RET(cudaMalloc(&d_qsa_blk_list_,      (size_t)N_QSA * QSA_NKV * 512 * sizeof(int32_t)), "qsa_blk_list");
         CK_RET(cudaMalloc(&d_qsa_n_blks_,        (size_t)N_QSA * QSA_NKV * sizeof(int32_t)),       "qsa_n_blks");
         CK_RET(cudaMalloc(&d_qsa_sparse_page_,   (size_t)N_QSA * QSA_NKV * sizeof(int32_t)),       "qsa_sparse_page");
-        CK_RET(cudaMalloc(&d_qsa_sparse_scores_, (size_t)QSA_NKV * 8192 * sizeof(float)),          "qsa_sparse_scores");
-        std::fprintf(stderr, "[qwen4-sm75] v9 Quest Block-Sparse QSA enabled: K_top=%d (%d active tok max) | K-envelope=%.1f MiB VRAM\n",
-                     cfg_.qsa_sparse_k, (2 + 32 + cfg_.qsa_sparse_k) * 64, (2.0 * N_QSA * env_bytes) / 1048576.0);
+        CK_RET(cudaMalloc(&d_qsa_sparse_scores_, (size_t)QSA_NKV * 16384 * sizeof(float)),         "qsa_sparse_scores");
+        std::fprintf(stderr, "[qwen4-sm75] v10 Quest Block-Sparse QSA enabled: K_top=%d (adapt=%d max=%d, 1M-ready uint16 2-pass) | K-envelope=%.1f MiB VRAM\n",
+                     cfg_.qsa_sparse_k, (int)cfg_.qsa_sparse_adapt, cfg_.qsa_sparse_max, (2.0 * N_QSA * env_bytes) / 1048576.0);
+    }
+    if (use_tiered) {
+        CK_RET(cudaMalloc(&d_qsa_slot_list_,   (size_t)N_QSA * QSA_NKV * 512 * sizeof(int32_t)), "qsa_slot_list");
+        CK_RET(cudaMalloc(&d_qsa_slot_n_blks_, (size_t)N_QSA * QSA_NKV * sizeof(int32_t)),       "qsa_slot_n_blks");
+        CK_RET(cudaHostAlloc(&h_pf_sp_blks_,   (size_t)QSA_NKV * 512 * sizeof(int32_t), cudaHostAllocDefault), "h_pf_sp_blks");
+        CK_RET(cudaHostAlloc(&h_pf_sp_n_,      (size_t)QSA_NKV * sizeof(int32_t),       cudaHostAllocDefault), "h_pf_sp_n");
+        const int pin_gb = std::clamp(cfg_.ram_budget_gb - 19, 2, 6);
+        const size_t max_pin_bytes = (size_t)pin_gb << 30;
+        const size_t pool_meta_off = qsa_kv_meta_off(kv_alloc_toks, QSA_NKV, QSA_HD, 1);
+        if (!tiered_kv_.init(cfg_.max_ctx, cfg_.tiered_kv_slots, max_pin_bytes, d_qsa_k_, d_qsa_v_, pool_meta_off, err)) {
+            return false;
+        }
+        std::fprintf(stderr,
+                     "[qwen4-sm75] v10 Pillar 3A Tiered 1M KV Pool READY: max_ctx=%d | GPU pool=%d slots (%.1f MiB VRAM, 2 sink + 34 local + %d dist/2x256 prefill) | pf_sparse=%d | max_pinned=%d GiB\n",
+                     cfg_.max_ctx, tiered_kv_.pool_blks(), (2.0 * N_QSA * kv_bytes) / 1048576.0,
+                     tiered_kv_.dist_cap(), cfg_.pf_sparse_k, pin_gb);
     }
     CK_RET(cudaMalloc(&d_ple_hist_, (size_t)HD * 9 * 4), "ple_hist");
 
@@ -1251,10 +1286,15 @@ void Qwen4Sm75Engine::reset() {
     if (d_qsa_sparse_page_) {
         cudaMemsetAsync(d_qsa_sparse_page_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
     }
+    if (tiered_kv_.is_ready()) {
+        tiered_kv_.reset_sequence();
+        tiered_last_page_   = -1;
+        tiered_flushed_blk_ = 0;
+    }
     cudaStreamSynchronize(s_);
 }
 
-void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse) {
+void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse, bool tiered_resolve) {
     // skip_mask bits (ONLY used by graph ablation profiler; 0 in all normal runs!):
     //  bit 0: skip HC, bit 1: skip GDN proj, bit 2: skip GDN rec, bit 3: skip QSA,
     //  bit 4: skip Router, bit 5: skip SharedExp, bit 6: skip MoE GU/Sw/DN, bit 7: skip Combine, bit 8: skip LMHead
@@ -1370,24 +1410,49 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
             }
         } else if (!(skip_mask & 8u)) {
             int qi = lw.qsa_idx;
+            const int kv_cap = kv_cap_toks();
+            const int tring  = tiered_ring();
             sm75_matmul(lw.qsa_qkv, act_d_, nullptr, d_qsa_qkv_, T, d_split_, st);
-            op_qsa_norm_rope_kv_append(d_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, d_qsa_qrot_,
-                                       d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, cfg_.max_ctx,
-                                       QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, td, cfg_.kv_qmode);
-            const int32_t* bl_ptr = nullptr;
-            const int32_t* nb_ptr = nullptr;
-            if (allow_sparse && d_qsa_blk_list_ != nullptr) {
-                int32_t* bl_qi = d_qsa_blk_list_ + (size_t)qi * QSA_NKV * 256;
-                int32_t* nb_qi = d_qsa_n_blks_   + (size_t)qi * QSA_NKV;
-                int32_t* pg_qi = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
-                op_qsa_sparse_select(d_qsa_qrot_, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
-                                     pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi, cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st);
-                bl_ptr = bl_qi;
-                nb_ptr = nb_qi;
+            if (tiered_kv_.is_ready() && !allow_sparse) {
+                tiered_kv_.wait_flush_done_on_compute(st);
             }
-            op_qsa_attn_gate_quant(d_qsa_qrot_, d_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_,
-                                   T, cfg_.max_ctx, QSA_NH, QSA_NKV, QSA_HD,
-                                   d_qsa_scr_, d_qsa_out_, act_4096_, st, td, tm, cfg_.kv_qmode, bl_ptr, nb_ptr);
+            op_qsa_norm_rope_kv_append(d_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, d_qsa_qrot_,
+                                       d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap,
+                                       QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, td, cfg_.kv_qmode, tring);
+            if (tiered_kv_.is_ready() && !allow_sparse) {
+                run_qsa_prefill_tiered(qi, pos_, T, d_qsa_qrot_, d_qsa_qkv_, d_pos0_,
+                                       d_qsa_scr_, d_qsa_out_, act_4096_, st);
+            } else {
+                const int32_t* bl_ptr = nullptr;
+                const int32_t* nb_ptr = nullptr;
+                if (tiered_kv_.is_ready()) {
+                    int32_t* sl_qi = d_qsa_slot_list_   + (size_t)qi * QSA_NKV * 512;
+                    int32_t* sn_qi = d_qsa_slot_n_blks_ + (size_t)qi * QSA_NKV;
+                    if (tiered_resolve) {
+                        int32_t* bl_qi = d_qsa_blk_list_    + (size_t)qi * QSA_NKV * 512;
+                        int32_t* nb_qi = d_qsa_n_blks_      + (size_t)qi * QSA_NKV;
+                        int32_t* pg_qi = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
+                        op_qsa_sparse_select(d_qsa_qrot_, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
+                                             pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi, cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
+                                             cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
+                        tiered_kv_.resolve_decode_layer(qi, pos_, bl_qi, nb_qi, sl_qi, sn_qi, st);
+                    }
+                    bl_ptr = sl_qi;
+                    nb_ptr = sn_qi;
+                } else if (allow_sparse && d_qsa_blk_list_ != nullptr) {
+                    int32_t* bl_qi = d_qsa_blk_list_ + (size_t)qi * QSA_NKV * 512;
+                    int32_t* nb_qi = d_qsa_n_blks_   + (size_t)qi * QSA_NKV;
+                    int32_t* pg_qi = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
+                    op_qsa_sparse_select(d_qsa_qrot_, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
+                                         pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi, cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
+                                         cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
+                    bl_ptr = bl_qi;
+                    nb_ptr = nb_qi;
+                }
+                op_qsa_attn_gate_quant(d_qsa_qrot_, d_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_,
+                                       T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
+                                       d_qsa_scr_, d_qsa_out_, act_4096_, st, td, tm, cfg_.kv_qmode, bl_ptr, nb_ptr, tring);
+            }
             if (!(skip_mask & 1u)) {
                 sm75_out_proj_hc_inject(lw.qsa_out, act_4096_, d_inj_, d_R_, d_hc_ss_part_, T, st);
                 if (use_mega_hc) {
@@ -1516,9 +1581,9 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
         }
     }
 
-    if (commit_state && T == 1 && d_ptr_qsa_kmin_ != nullptr) {
+    if (commit_state && T == 1 && d_ptr_qsa_kmin_ != nullptr && (!tiered_kv_.is_ready() || allow_sparse)) {
         op_qsa_update_k_envelope_decode(d_ptr_qsa_k_, d_ptr_qsa_kmin_, d_ptr_qsa_kmax_,
-                                        d_pos0_, nullptr, N_QSA, cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode, st);
+                                        d_pos0_, nullptr, N_QSA, kv_cap_toks(), QSA_NKV, QSA_HD, cfg_.kv_qmode, st, tiered_ring());
     }
 
     if (compute_logits) {
@@ -1540,10 +1605,10 @@ void Qwen4Sm75Engine::record_commit(cudaStream_t st) {
                       d_keep_, N_GDN, GDN_HK, GDN_HV, GDN_S, st, cfg_.gdn_fp16,
                       d_win_path_, /*root_already_committed=*/true);
     op_qsa_commit_kv_all(d_ptr_qsa_k_, d_ptr_qsa_v_, d_pos0_, d_keep_, d_win_path_,
-                         N_QSA, cfg_.max_ctx, QSA_NKV, QSA_HD, st, cfg_.kv_qmode);
+                         N_QSA, kv_cap_toks(), QSA_NKV, QSA_HD, st, cfg_.kv_qmode, tiered_ring());
     if (d_ptr_qsa_kmin_ != nullptr) {
         op_qsa_update_k_envelope_decode(d_ptr_qsa_k_, d_ptr_qsa_kmin_, d_ptr_qsa_kmax_,
-                                        d_pos0_, d_keep_, N_QSA, cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode, st);
+                                        d_pos0_, d_keep_, N_QSA, kv_cap_toks(), QSA_NKV, QSA_HD, cfg_.kv_qmode, st, tiered_ring());
     }
     if (!cfg_.ple_gguf.empty()) {
         op_ple_hist_commit(d_ple_hist_, d_ple_normg_, d_keep_, HD, st, d_win_path_);
@@ -1743,7 +1808,142 @@ bool Qwen4Sm75Engine::ensure_graph_pf(bool need_taps, std::string& err) {
     return true;
 }
 
-void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t st) {
+void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
+                                             const float* q_rot, const float* qkv_all,
+                                             const int32_t* pos_ptr,
+                                             float* qsa_scr, float* qsa_out, QuantAct& out_act4096,
+                                             cudaStream_t st) {
+    const int pool_toks = tiered_kv_.pool_toks();
+    const int tring     = TieredKvManager::kLocalRing;
+    const int b_start   = sub_pos0 >> 6;
+    const int b_end     = (sub_pos0 + tc) >> 6;
+    const int tail_b1   = (sub_pos0 + tc - 1) >> 6;
+    const int cur_blks  = tail_b1 - b_start + 1;
+    const int safe_ring = std::max(0, TieredKvManager::kLocalRing - cur_blks);
+
+    // 1. Update VRAM Quest Min/Max envelopes + async D2H flush for any 64-token blocks completed by this sub-chunk!
+    if (b_end > b_start) {
+        op_qsa_update_k_envelope_single_layer(d_qsa_k_[qi], d_qsa_kmin_[qi], d_qsa_kmax_[qi],
+                                              b_start, b_end - b_start, pool_toks,
+                                              QSA_NKV, QSA_HD, 1, st, tring);
+        tiered_kv_.flush_layer_blocks_d2h(qi, b_start, b_end, st);
+        tiered_kv_.record_flush_done_on_dma();
+    }
+
+    const int past_blks = b_start;
+    bool has_past = false;
+
+    if (past_blks > 0) {
+        if (tail_b1 < TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) {
+            // Fast path (context <= 2,304 tok): ALL past blocks 0..past_blks-1 are 100% untouched in GPU Sink+Local Ring (0 DMA!)
+            op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                                       0, past_blks, /*pass_mode=*/2, /*accumulate=*/false,
+                                       QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+            has_past = true;
+        } else if (cfg_.pf_sparse_k > 0 && past_blks > cfg_.pf_sparse_k + 34) {
+            // v10 Pillar 3D (Track II): Block-Sparse Quest Prefill (O(1) bounded PCIe DMA + Compute per 256-tok sub-chunk!)
+            const int loc_lo = std::max(TieredKvManager::kSinkBlks, past_blks - safe_ring);
+            const int loc_n  = past_blks - loc_lo;
+            const int k_req  = std::min(cfg_.pf_sparse_k, 240);
+            int32_t* bl_qi   = d_qsa_blk_list_    + (size_t)qi * QSA_NKV * 512;
+            int32_t* nb_qi   = d_qsa_n_blks_      + (size_t)qi * QSA_NKV;
+            int32_t* pg_qi   = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
+            cudaMemsetAsync(pg_qi, 0xFF, (size_t)QSA_NKV * sizeof(int32_t), st);
+            // Score using midpoint query token of this sub-chunk
+            const float* q_mid = q_rot + (size_t)(tc >> 1) * QSA_NH * QSA_HD;
+            op_qsa_sparse_select(q_mid, d_qsa_kmin_[qi], d_qsa_kmax_[qi], pos_ptr,
+                                 pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi,
+                                 k_req, QSA_NH, QSA_NKV, QSA_HD, st, k_req, false);
+            cudaMemcpyAsync(h_pf_sp_n_,    nb_qi, (size_t)QSA_NKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(h_pf_sp_blks_, bl_qi, (size_t)QSA_NKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+
+            // Merge unique distant blocks [2 .. loc_lo) across both KV heads (capped at 256 blocks = 16,384 distant tok)
+            int32_t dist_blks[256];
+            int n_dist = 0;
+            int32_t raw_cands[512];
+            int n_raw = 0;
+            for (int kvh = 0; kvh < QSA_NKV; ++kvh) {
+                const int nb = std::min(h_pf_sp_n_[kvh], 512);
+                const int32_t* src = h_pf_sp_blks_ + (size_t)kvh * 512;
+                for (int i = 0; i < nb && n_raw < 512; ++i) {
+                    const int b = src[i];
+                    if (b >= TieredKvManager::kSinkBlks && b < loc_lo) raw_cands[n_raw++] = b;
+                }
+            }
+            if (n_raw > 0) {
+                std::sort(raw_cands, raw_cands + n_raw);
+                for (int i = 0; i < n_raw && n_dist < 256; ++i) {
+                    if (i == 0 || raw_cands[i] != raw_cands[i - 1]) dist_blks[n_dist++] = raw_cands[i];
+                }
+            }
+            if (n_dist > 0) {
+                tiered_kv_.stage_sparse_list_h2d(qi, dist_blks, n_dist, TieredKvManager::kDistStart);
+                tiered_kv_.record_dma_event(0);
+                tiered_kv_.wait_dma_on_compute(0, st);
+            }
+            // Pass A: Pinned Sink [0..1]
+            op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                                       0, TieredKvManager::kSinkBlks, /*pass_mode=*/0, /*accumulate=*/false,
+                                       QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+            // Pass B: Selected Distant Blocks [36 .. 36 + n_dist)
+            if (n_dist > 0) {
+                op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                                           TieredKvManager::kDistStart, n_dist, /*pass_mode=*/0, /*accumulate=*/true,
+                                           QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+                tiered_kv_.record_comp_event(0, st);
+                tiered_kv_.wait_comp_on_dma(0);
+            }
+            // Pass C: Intact Local Ring [loc_lo .. past_blks)
+            if (loc_n > 0) {
+                op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                                           loc_lo, loc_n, /*pass_mode=*/2, /*accumulate=*/true,
+                                           QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+            }
+            has_past = true;
+        } else {
+            // v10 Pillar 3A (Track I): 100% Exact Double-Buffered Streaming FlashAttention over ALL [0 .. past_blks)!
+            // Uses slots [36..291] (buf 0) and [292..547] (buf 1) overlapped 100% between Stream 1 H2D DMA & Stream 0 HMMA!
+            constexpr int kBatch = 256;
+            const int slot_base[2] = { TieredKvManager::kDistStart, TieredKvManager::kDistStart + kBatch };
+            const int n_batches = (past_blks + kBatch - 1) / kBatch;
+
+            // Pre-stage batch 0 on s_dma_ (strictly serialized on s_dma_ after all prior D2H flushes!)
+            tiered_kv_.stage_prefill_batch_h2d(qi, 0, std::min(kBatch, past_blks), slot_base[0], 0);
+            tiered_kv_.record_dma_event(0);
+
+            for (int bi = 0; bi < n_batches; ++bi) {
+                const int buf = bi & 1;
+                const int nb  = std::min(kBatch, past_blks - bi * kBatch);
+                if (bi + 1 < n_batches) {
+                    const int nbuf = buf ^ 1;
+                    const int n_nb = std::min(kBatch, past_blks - (bi + 1) * kBatch);
+                    if (bi >= 1) tiered_kv_.wait_comp_on_dma(nbuf);
+                    tiered_kv_.stage_prefill_batch_h2d(qi, (bi + 1) * kBatch, n_nb, slot_base[nbuf], nbuf);
+                    tiered_kv_.record_dma_event(nbuf);
+                }
+                tiered_kv_.wait_dma_on_compute(buf, st);
+                op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                                           slot_base[buf], nb, /*pass_mode=*/0, /*accumulate=*/(bi > 0),
+                                           QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+                tiered_kv_.record_comp_event(buf, st);
+            }
+            // Ensure s_dma_ does not overwrite either pool half for a later layer before HMMA finishes reading it!
+            tiered_kv_.wait_comp_on_dma(0);
+            if (n_batches > 1) tiered_kv_.wait_comp_on_dma(1);
+            has_past = true;
+        }
+    }
+
+    // 3. Final causal Local Ring tail covering [(sub_pos0 & ~63) .. sub_pos0 + tc - 1] + exact FP32 online merge!
+    op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                               0, 0, /*pass_mode=*/1, /*accumulate=*/has_past,
+                               QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+    op_qsa_prefill_tiered_merge(qsa_scr, qkv_all, qsa_out, out_act4096, pos_ptr, tc,
+                                QSA_NH, QSA_NKV, QSA_HD, st);
+}
+
+void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val) {
     bool hc_norm_done = true;
     op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, layers_[0].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, st);
 
@@ -1821,18 +2021,28 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
             hc_norm_done = true;
         } else {
             int qi = lw.qsa_idx;
+            const int kv_cap = kv_cap_toks();
+            const int tring  = tiered_ring();
             for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
                 const int tc = std::min(PREFILL_SUB_T, T - t0);
                 const int32_t* pos_ptr = d_pos0_ + (t0 / PREFILL_SUB_T);
                 QuantAct sub_d  = slice_qa(pf_act_d_,  t0, tc);
                 QuantAct sub_hd = slice_qa(pf_act_hd_, t0, tc);
                 sm75_prefill_matmul(lw.qsa_qkv, sub_d, nullptr, pf_qsa_qkv_, tc, st);
+                if (tiered_kv_.is_ready()) {
+                    tiered_kv_.wait_flush_done_on_compute(st);
+                }
                 op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_,
-                                           d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, cfg_.max_ctx,
-                                           QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode);
-                op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr,
-                                               tc, cfg_.max_ctx, QSA_NH, QSA_NKV, QSA_HD,
-                                               pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, st, cfg_.kv_qmode);
+                                           d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, kv_cap,
+                                           QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode, tring);
+                if (tiered_kv_.is_ready()) {
+                    run_qsa_prefill_tiered(qi, pos0_val + t0, tc, pf_qsa_qrot_, pf_qsa_qkv_, pos_ptr,
+                                           pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, st);
+                } else {
+                    op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr,
+                                                   tc, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
+                                                   pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, st, cfg_.kv_qmode);
+                }
                 sm75_prefill_matmul(lw.qsa_out, pf_act_4096_, nullptr, pf_block_out_, tc, st);
                 op_hc_inject_norm_quant_f16xn(pf_R_ + (size_t)t0 * HD, pf_block_out_, pf_inj_ + (size_t)t0 * HC,
                                               lw.hc_ffn.d_norm, pf_xn_h_ + (size_t)t0 * HD, sub_hd, tc, D, HC, 1, EPS, st);
@@ -1972,7 +2182,7 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                 ev_used[buf] = true;
 
                 bool used_graph = false;
-                if (chunk == pf_cap_T_ && cfg_.use_graphs && !imat_cal_active_) {
+                if (chunk == pf_cap_T_ && cfg_.use_graphs && !imat_cal_active_ && !tiered_kv_.is_ready()) {
                     std::string gerr;
                     if (ensure_graph_pf(need_taps, gerr)) {
                         cudaGraphLaunch(graph_pf_[need_taps ? 1 : 0], s_);
@@ -1980,7 +2190,7 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                     }
                 }
                 if (!used_graph) {
-                    record_prefill_chunk(chunk, need_taps, s_);
+                    record_prefill_chunk(chunk, need_taps, s_, pos_);
                 }
 
                 if (is_last) {
@@ -2018,7 +2228,16 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
             pos_ += chunk;
             done += chunk;
         }
-        if (d_ptr_qsa_kmin_ != nullptr) {
+        if (tiered_kv_.is_ready()) {
+            tiered_kv_.invalidate_lru();
+            tiered_flushed_blk_ = pos_ >> 6;
+            tiered_last_page_   = -1;
+            if (d_qsa_sparse_page_) {
+                cudaMemsetAsync(d_qsa_sparse_page_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
+            }
+            cudaStreamSynchronize(s_);
+            cudaStreamSynchronize(tiered_kv_.dma_stream());
+        } else if (d_ptr_qsa_kmin_ != nullptr) {
             const int end_blk = pos_ >> 6;
             if (end_blk > prefill_blk_start) {
                 op_qsa_update_k_envelope_range(d_ptr_qsa_k_, d_ptr_qsa_kmin_, d_ptr_qsa_kmax_,
@@ -2077,7 +2296,16 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
         pos_ += chunk;
         done += chunk;
     }
-    if (d_ptr_qsa_kmin_ != nullptr) {
+    if (tiered_kv_.is_ready()) {
+        tiered_kv_.invalidate_lru();
+        tiered_flushed_blk_ = pos_ >> 6;
+        tiered_last_page_   = -1;
+        if (d_qsa_sparse_page_) {
+            cudaMemsetAsync(d_qsa_sparse_page_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
+        }
+        cudaStreamSynchronize(s_);
+        cudaStreamSynchronize(tiered_kv_.dma_stream());
+    } else if (d_ptr_qsa_kmin_ != nullptr) {
         const int end_blk = pos_ >> 6;
         if (end_blk > prefill_blk_start) {
             op_qsa_update_k_envelope_range(d_ptr_qsa_k_, d_ptr_qsa_kmin_, d_ptr_qsa_kmax_,
@@ -2129,10 +2357,12 @@ bool Qwen4Sm75Engine::step_t1(int32_t tok, int32_t& next_token, StepTiming* tm, 
     if (!cfg_.ple_gguf.empty()) {
         cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, D * 4, cudaMemcpyHostToDevice, s_);
     }
-    if (cfg_.use_graphs) {
+    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_t1_, s_);
     } else {
-        record_forward(1, true, true, false, s_);
+        record_forward(1, true, true, false, s_, 0, true, need_tiered_res);
+        if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
     }
     cudaMemcpyAsync(h_meta_pin_ + 32, d_argmax_, 4, cudaMemcpyDeviceToHost, s_);
     cudaStreamSynchronize(s_);
@@ -2142,6 +2372,10 @@ bool Qwen4Sm75Engine::step_t1(int32_t tok, int32_t& next_token, StepTiming* tm, 
     ple_ctx_[0] = ple_ctx_[1];
     ple_ctx_[1] = tok;
     pos_ += 1;
+    if (tiered_kv_.is_ready() && (pos_ >> 6) > tiered_flushed_blk_) {
+        tiered_kv_.flush_blocks_d2h(tiered_flushed_blk_, pos_ >> 6, s_);
+        tiered_flushed_blk_ = pos_ >> 6;
+    }
 
     if (tm) {
         tm->ple_cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2201,10 +2435,12 @@ bool Qwen4Sm75Engine::verify_tree(const int32_t* draft_ids, const int32_t* paren
     if (!cfg_.ple_gguf.empty()) {
         cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     }
-    if (cfg_.use_graphs) {
+    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_ver_[T], s_);
     } else {
-        record_forward(T, false, true, true, s_);
+        record_forward(T, false, true, true, s_, 0, true, need_tiered_res);
+        if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
     }
     cudaMemcpyAsync(h_meta_pin_ + 32, d_keep_,     4,     cudaMemcpyDeviceToHost, s_);
     cudaMemcpyAsync(h_meta_pin_ + 33, d_next_tok_, 4,     cudaMemcpyDeviceToHost, s_);
@@ -2239,6 +2475,11 @@ bool Qwen4Sm75Engine::verify_tree(const int32_t* draft_ids, const int32_t* paren
         ple_ctx_[1] = draft_ids[idx];
     }
     pos_ += keep;
+    if (tiered_kv_.is_ready() && (pos_ >> 6) > tiered_flushed_blk_) {
+        flush_pending_commit();
+        tiered_kv_.flush_blocks_d2h(tiered_flushed_blk_, pos_ >> 6, s_);
+        tiered_flushed_blk_ = pos_ >> 6;
+    }
 
     if (tm) {
         tm->ple_cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2341,7 +2582,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
     cudaMemcpyAsync(pf_x0_, h_pf_x0_pin_[0], (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(pf_ple_emb_, h_pf_ple_pin_[0], (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     // Warm up 2 full chunks
-    for (int w = 0; w < 2; ++w) record_prefill_chunk(T, false, s_);
+    for (int w = 0; w < 2; ++w) record_prefill_chunk(T, false, s_, h_meta_pin_[0]);
     cudaStreamSynchronize(s_);
 
     cudaEvent_t ea, eb;
@@ -2417,8 +2658,12 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 QuantAct sub_hd = slice_qa(pf_act_hd_, t0, tc);
                 timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_qkv, sub_d, nullptr, pf_qsa_qkv_, tc, s_); });
                 timed(t_qsa_attn, [&]() {
-                    op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, cfg_.max_ctx, QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, cfg_.kv_qmode);
-                    op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, cfg_.max_ctx, QSA_NH, QSA_NKV, QSA_HD, pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, s_, cfg_.kv_qmode);
+                    op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, cfg_.kv_qmode, tiered_ring());
+                    if (tiered_kv_.is_ready()) {
+                        run_qsa_prefill_tiered(qi, h_meta_pin_[0] + t0, tc, pf_qsa_qrot_, pf_qsa_qkv_, pos_ptr, pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, s_);
+                    } else {
+                        op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, s_, cfg_.kv_qmode);
+                    }
                 });
                 timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_out, pf_act_4096_, nullptr, pf_block_out_, tc, s_); });
                 timed(t_hc,       [&]() { op_hc_inject_norm_quant_f16xn(pf_R_ + (size_t)t0 * HD, pf_block_out_, pf_inj_ + (size_t)t0 * HC, lw.hc_ffn.d_norm, pf_xn_h_ + (size_t)t0 * HD, sub_hd, tc, D, HC, 1, EPS, s_); });
@@ -2468,7 +2713,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                  t_ple, t_hc, t_gdn_proj, t_gdn_pre, t_gdn_rec, t_qsa_proj, t_qsa_attn, t_router, t_shexp, t_moe_gu, t_moe_dn, t_comb);
 
     // Also micro-profile 10-layer QSA verify latency across T = 1, 2, 4, 8, 16 at this sim_pos!
-    if (h_meta_pin_[0] >= 1024) {
+    if (h_meta_pin_[0] >= 1024 && !tiered_kv_.is_ready()) {
         if (d_ptr_qsa_kmin_ != nullptr) {
             const int end_blk = h_meta_pin_[0] >> 6;
             op_qsa_update_k_envelope_range(d_ptr_qsa_k_, d_ptr_qsa_kmin_, d_ptr_qsa_kmax_,
@@ -2480,9 +2725,10 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 op_qsa_sparse_select(d_qsa_qrot_, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
                                      d_qsa_sparse_page_ + qi * QSA_NKV,
                                      d_qsa_sparse_scores_,
-                                     d_qsa_blk_list_ + qi * QSA_NKV * 256,
+                                     d_qsa_blk_list_ + qi * QSA_NKV * 512,
                                      d_qsa_n_blks_ + qi * QSA_NKV,
-                                     cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, s_);
+                                     cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, s_,
+                                     cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
             }
             cudaEventRecord(sb, s_);
             cudaEventSynchronize(sb);
@@ -2495,7 +2741,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         for (int tv : {1, 2, 4, 8, 16}) {
             auto run_10 = [&]() {
                 for (int qi = 0; qi < N_QSA; ++qi) {
-                    const int32_t* bl = d_qsa_blk_list_ ? (d_qsa_blk_list_ + qi * QSA_NKV * 256) : nullptr;
+                    const int32_t* bl = d_qsa_blk_list_ ? (d_qsa_blk_list_ + qi * QSA_NKV * 512) : nullptr;
                     const int32_t* nb = d_qsa_n_blks_   ? (d_qsa_n_blks_   + qi * QSA_NKV)       : nullptr;
                     op_qsa_attn_gate_quant(d_qsa_qrot_, d_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, tv, cfg_.max_ctx, QSA_NH, QSA_NKV, QSA_HD, d_qsa_scr_, d_qsa_out_, act_4096_, s_, nullptr, nullptr, cfg_.kv_qmode, bl, nb);
                 }
@@ -2748,10 +2994,12 @@ bool Qwen4Sm75Engine::eval_ppl(const int32_t* tokens, int n_tokens, double& out_
         cudaMemcpyAsync(d_tgt,   h_meta_pin_ + 1, 4, cudaMemcpyHostToDevice, s_);
         cudaMemcpyAsync(d_x0_, h_x0_pin_, D * 4, cudaMemcpyHostToDevice, s_);
         if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, D * 4, cudaMemcpyHostToDevice, s_);
-        if (use_g) {
+        const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+        if (use_g && !need_tiered_res) {
             cudaGraphLaunch(ge_ppl, s_);
         } else {
-            record_forward(1, true, false, false, s_);
+            record_forward(1, true, false, false, s_, 0, true, need_tiered_res);
+            if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
             op_hc_norm_quant(d_R_, out_hc_.d_norm, d_xn_, act_hd_, 1, D, EPS, s_);
             hc_down_silu_quant_v4_sm75(out_hc_.down_inj, act_hd_, nullptr, act_lr_, d_split_, d_bar_state_, 1, s_);
             hc_up_mix_quant_sm75(out_hc_.up, act_lr_, d_xn_, d_mixed_, &act_d_, 1, D, HC, s_);
@@ -2765,6 +3013,10 @@ bool Qwen4Sm75Engine::eval_ppl(const int32_t* tokens, int n_tokens, double& out_
         ple_ctx_[0] = ple_ctx_[1];
         ple_ctx_[1] = tok;
         pos_ += 1;
+        if (tiered_kv_.is_ready() && (pos_ >> 6) > tiered_flushed_blk_) {
+            tiered_kv_.flush_blocks_d2h(tiered_flushed_blk_, pos_ >> 6, s_);
+            tiered_flushed_blk_ = pos_ >> 6;
+        }
     }
 
     if (ge_ppl) cudaGraphExecDestroy(ge_ppl);
@@ -2793,6 +3045,7 @@ size_t Qwen4Sm75Engine::estimate_snapshot_bytes(int pos_tokens) const {
 
 bool Qwen4Sm75Engine::save_state_snapshot(EngineStateSnapshot& out) {
     flush_pending_commit();
+    if (tiered_kv_.is_ready()) return false;
     if (pos_ <= 0 || pos_ > cfg_.max_ctx) return false;
 
     const size_t gdn_st_each = (size_t)GDN_HV * GDN_S * GDN_S * (cfg_.gdn_fp16 ? 2 : 4);
@@ -2846,6 +3099,7 @@ bool Qwen4Sm75Engine::save_state_snapshot(EngineStateSnapshot& out) {
 
 bool Qwen4Sm75Engine::restore_state_snapshot(const EngineStateSnapshot& in) {
     flush_pending_commit();
+    if (tiered_kv_.is_ready()) return false;
     if (in.pos <= 0 || in.pos > cfg_.max_ctx) return false;
     if (in.kv_qmode != cfg_.kv_qmode || in.gdn_fp16 != cfg_.gdn_fp16) return false;
 
@@ -2993,10 +3247,12 @@ bool Qwen4Sm75Engine::step_t1_stochastic(int32_t tok, float temp, float rep_pena
         cudaMemcpyAsync(d_samp_rep_ids_, h_samp_rep_pin_, (size_t)n_rep_eff * sizeof(int32_t), cudaMemcpyHostToDevice, s_);
     }
 
-    if (cfg_.use_graphs) {
+    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_t1_samp_, s_);
     } else {
-        record_forward(1, true, true, false, s_, 256u);
+        record_forward(1, true, true, false, s_, 256u, true, need_tiered_res);
+        if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
         sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, 1, d_split_, s_);
     }
     const float inv_temp = (temp > 0.0f) ? (1.0f / temp) : 0.0f;
@@ -3018,6 +3274,10 @@ bool Qwen4Sm75Engine::step_t1_stochastic(int32_t tok, float temp, float rep_pena
     ple_ctx_[0] = ple_ctx_[1];
     ple_ctx_[1] = tok;
     pos_ += 1;
+    if (tiered_kv_.is_ready() && (pos_ >> 6) > tiered_flushed_blk_) {
+        tiered_kv_.flush_blocks_d2h(tiered_flushed_blk_, pos_ >> 6, s_);
+        tiered_flushed_blk_ = pos_ >> 6;
+    }
 
     if (tm) {
         tm->ple_cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3068,10 +3328,12 @@ bool Qwen4Sm75Engine::verify_window_stochastic(const int32_t* draft_ids, int T, 
         cudaMemcpyAsync(d_samp_rep_ids_, h_samp_rep_pin_, (size_t)n_rep_eff * sizeof(int32_t), cudaMemcpyHostToDevice, s_);
     }
 
-    if (cfg_.use_graphs) {
+    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_ver_samp_[T], s_);
     } else {
-        record_forward(T, false, true, true, s_, 256u);
+        record_forward(T, false, true, true, s_, 256u, true, need_tiered_res);
+        if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
         sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, T, d_split_, s_);
     }
     const float inv_temp = (temp > 0.0f) ? (1.0f / temp) : 0.0f;
@@ -3116,6 +3378,11 @@ bool Qwen4Sm75Engine::commit_stochastic(const int32_t* draft_ids, int T, int kee
         ple_ctx_[1] = draft_ids[i];
     }
     pos_ += keep;
+    if (tiered_kv_.is_ready() && (pos_ >> 6) > tiered_flushed_blk_) {
+        cudaStreamSynchronize(s_);
+        tiered_kv_.flush_blocks_d2h(tiered_flushed_blk_, pos_ >> 6, s_);
+        tiered_flushed_blk_ = pos_ >> 6;
+    }
     return true;
 }
 
