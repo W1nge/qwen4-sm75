@@ -538,7 +538,10 @@ static bool run_generation(
             auto t_r0 = std::chrono::steady_clock::now();
             const int anchor_pos = eng.pos();
             int max_room = eng.max_ctx() - anchor_pos;
-            if (eng.is_tiered_kv() || (eng.config().qsa_sparse_k > 0 && anchor_pos >= (2 + 32 + eng.config().qsa_sparse_k) * 64 - 64)) {
+            const int sync_thresh = eng.is_tiered_kv()
+                ? ((TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32)
+                : ((2 + 32 + eng.config().qsa_sparse_k) * 64 - 64);
+            if ((eng.is_tiered_kv() || eng.config().qsa_sparse_k > 0) && anchor_pos >= sync_thresh) {
                 const int page_room = ((anchor_pos | 15) + 1) - anchor_pos;
                 max_room = std::min(max_room, page_room);
             }
@@ -725,7 +728,10 @@ static bool run_generation(
         auto t_r0 = std::chrono::steady_clock::now();
         const int anchor_pos = eng.pos();
         int max_room = eng.max_ctx() - anchor_pos;
-        if (eng.is_tiered_kv() || (eng.config().qsa_sparse_k > 0 && anchor_pos >= (2 + 32 + eng.config().qsa_sparse_k) * 64 - 64)) {
+        const int sync_thresh = eng.is_tiered_kv()
+            ? ((TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32)
+            : ((2 + 32 + eng.config().qsa_sparse_k) * 64 - 64);
+        if ((eng.is_tiered_kv() || eng.config().qsa_sparse_k > 0) && anchor_pos >= sync_thresh) {
             // Synchronize T=1 and T=2..16 at every 16-token Quest/Tiered page boundary -> 100% diffs=0!
             const int page_room = ((anchor_pos | 15) + 1) - anchor_pos;
             max_room = std::min(max_room, page_room);
@@ -1614,38 +1620,22 @@ int main(int argc, char** argv) {
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
     }
 
-    // v10 Pillar 3C: Unified 32 GiB Host-RAM + 22 GiB VRAM Coordinator for 262K-1M Tiered KV!
-    const bool will_use_tiered = (cfg.tiered_kv == 1) ||
-                                 (cfg.tiered_kv < 0 && cfg.max_ctx >= 131072 && cfg.kv_qmode == 1);
-    if (will_use_tiered) {
-        if (!user_set_draft_head && cfg.max_ctx >= 262144) {
-            // Share Target LM Head (0 extra draft head VRAM -> saves 171.6 MiB -> cold_ram = 0% up to 512K!)
-            draft_head_bits = 6;
-            draft_vocab_mode = 248;
-            cfg.lm_bp = false;
+    // v11 Pillar 0: Unified 32 GiB Host-RAM + 22 GiB VRAM Coordinator
+    // Only apply >512K 1M-mode RAM/cold adjustments pre-init; 262K Tiered KV & Draft Head are chosen dynamically using exact post-weight VRAM!
+    if (cfg.max_ctx > 524288 && (cfg.tiered_kv != 0)) {
+        if (!user_set_ple_ram && cfg.ram_budget_gb <= 32) {
+            cfg.ple_in_ram = false;
         }
-        if (prefix_cache_mb < 0) {
-            prefix_cache_mb = 0; // Reserve Host RAM for PLE + up to 10.88 GiB 1M Tiered KV (0 NVMe swap!)
-        }
-        if (cfg.max_ctx > 524288) {
-            // 1M Context Coordinator (32 GiB RAM / 22 GiB VRAM):
-            // 1) Switch PLE to zero-copy OS mmap so 10.67 GiB 1M KV fits 100% in physical RAM while hot PLE stays in OS page cache!
-            if (!user_set_ple_ram && cfg.ram_budget_gb <= 32) {
-                cfg.ple_in_ram = false;
-            }
-            // 2) For 100% Lossless weights at 1M (320 MiB VRAM envelopes), pin just 4% globally coldest experts (<0.1% routing mass!)
-            //    in RAM via AVX-VNNI co-exec -> frees 660 MiB VRAM so Prefill-512 stays 100% WDDM-paging-free!
-            if (cfg.moe_qmode == 0 && cfg.dense_qmode == 0 && cfg.cold_exp_ram_pct == 0) {
-                cfg.cold_exp_ram_pct = 4;
-                if (cfg.moe_imatrix.empty()) {
-                    std::string exe_p = argv[0] ? std::string(argv[0]) : std::string();
-                    size_t sl = exe_p.find_last_of("/\\");
-                    std::string exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
-                    for (const std::string& cand : {exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
-                                                    exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
-                        std::ifstream ff(cand, std::ios::binary);
-                        if (ff.good()) { cfg.moe_imatrix = cand; break; }
-                    }
+        if (cfg.moe_qmode == 0 && cfg.dense_qmode == 0 && cfg.cold_exp_ram_pct == 0) {
+            cfg.cold_exp_ram_pct = 4;
+            if (cfg.moe_imatrix.empty()) {
+                std::string exe_p = argv[0] ? std::string(argv[0]) : std::string();
+                size_t sl = exe_p.find_last_of("/\\");
+                std::string exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
+                for (const std::string& cand : {exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
+                                                exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
+                    std::ifstream ff(cand, std::ios::binary);
+                    if (ff.good()) { cfg.moe_imatrix = cand; break; }
                 }
             }
         }
@@ -1656,6 +1646,27 @@ int main(int argc, char** argv) {
     if (!eng.init(cfg, err)) {
         std::fprintf(stderr, "INIT ERROR: %s\n", err.c_str());
         return 1;
+    }
+
+    // Post-init VRAM-aware Draft Head & Prefix Cache selection (zero guesswork!):
+    // - Crazy 262K (100% GPU KV, ~4 GiB free): keeps fastest Core-152K Q4_K (172 MiB)!
+    // - Lossless 262K (Tiered KV, cold_ram=0%, ~1.4-1.5 GiB free pre-DF2): picks Core-152K IQ3_S (123 MiB, +10-15% HYB vs shared Q6K)!
+    // - 512K/1M tight VRAM: cleanly falls back to shared Target LM Head (--full-draft-head, 0 extra VRAM)!
+    if (eng.is_tiered_kv() && prefix_cache_mb < 0) {
+        prefix_cache_mb = 0;
+    }
+    if (!user_set_draft_head) {
+        size_t vfree_df = 0, vtot_df = 0;
+        cudaMemGetInfo(&vfree_df, &vtot_df);
+        if (eng.is_tiered_kv()) {
+            if (cfg.max_ctx <= 262144 && vfree_df >= (1100ULL << 20)) {
+                draft_head_bits = 3;  // Core-152K IQ3_S (123 MiB VRAM, fast ~0.45ms draft head!)
+                draft_vocab_mode = 152;
+            } else {
+                draft_head_bits = 6;  // Shared 248K Q6_K (0 extra VRAM)
+                draft_vocab_mode = 248;
+            }
+        }
     }
 
     // v8 Pillar 3: Exact full-248,320-vocab autoregressive Perplexity evaluation mode!
@@ -1758,6 +1769,8 @@ int main(int argc, char** argv) {
     if (serve_mode) {
         // Pre-warm CUDA graphs (T=1, T=4, T=8, T=16 + DFlash2) once so first request has ZERO capture stutter!
         {
+            size_t vf_pre = 0, vt_pre = 0;
+            cudaMemGetInfo(&vf_pre, &vt_pre);
             std::vector<int32_t> warm_p = {151644, 872, 198, 16, 151645, 198, 151644, 77091, 198};
             std::vector<int32_t> wg;
             GenStats wst;
@@ -1789,8 +1802,11 @@ int main(int argc, char** argv) {
             }
             eng.reset();
             if (df2.is_ready()) df2.reset();
-            std::fprintf(stderr, "[qwen4-sm75] Serve warmup complete (%s graphs ready!)\n",
-                         tight_vram ? "lean-VRAM" : "T=1..8,10,12,14,16 + DFlash2 n_ctx=0..16");
+            size_t vf_post = 0, vt_post = 0;
+            cudaMemGetInfo(&vf_post, &vt_post);
+            std::fprintf(stderr, "[qwen4-sm75] Serve warmup complete (%s graphs ready! VRAM free: %.0f -> %.0f MiB)\n",
+                         tight_vram ? "lean-VRAM" : "T=1..8,10,12,14,16 + DFlash2 n_ctx=0..16",
+                         vf_pre / 1048576.0, vf_post / 1048576.0);
         }
 
         PrefixCache pcache;

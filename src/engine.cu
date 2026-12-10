@@ -127,9 +127,9 @@ void Qwen4Sm75Engine::destroy() {
     }
     for (int i = 0; i <= MAX_T; ++i) {
         if (graph_ver_[i]) { cudaGraphExecDestroy(graph_ver_[i]); graph_ver_[i] = nullptr; }
-        if (graph_com_[i]) { cudaGraphExecDestroy(graph_com_[i]); graph_com_[i] = nullptr; }
         if (graph_ver_samp_[i]) { cudaGraphExecDestroy(graph_ver_samp_[i]); graph_ver_samp_[i] = nullptr; }
     }
+    if (graph_com_) { cudaGraphExecDestroy(graph_com_); graph_com_ = nullptr; }
     if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
     if (ev_join_) { cudaEventDestroy(ev_join_); ev_join_ = nullptr; }
     if (s_sh_) { cudaStreamDestroy(s_sh_); s_sh_ = nullptr; }
@@ -204,18 +204,8 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     }
     cfg_.moe_topk = std::clamp(cfg_.moe_topk, 4, TOP_K);
     if (cfg_.moe_topk_mid > 0) cfg_.moe_topk_mid = std::clamp(cfg_.moe_topk_mid, 4, TOP_K);
-    // v10 Pillar 3A: Resolve Tiered 512K-1M Host-RAM Q8_0 KV Pool policy!
-    const bool use_tiered = (cfg_.tiered_kv == 1) ||
-                            (cfg_.tiered_kv < 0 && cfg_.max_ctx >= 131072 && cfg_.kv_qmode == 1);
-    if (use_tiered) {
-        cfg_.kv_qmode = 1;
-        cfg_.max_ctx = std::min(cfg_.max_ctx, TieredKvManager::kMaxBlocks * TieredKvManager::kBlockToks);
-        cfg_.tiered_kv_slots = std::max(TieredKvManager::kDistStart + 512, cfg_.tiered_kv_slots);
-        if (cfg_.qsa_sparse_k <= 0) cfg_.qsa_sparse_k = 101;
-        const int max_per_head_dist = std::max(1, (cfg_.tiered_kv_slots - TieredKvManager::kDistStart) / 2);
-        cfg_.qsa_sparse_k   = std::min(cfg_.qsa_sparse_k, max_per_head_dist);
-        cfg_.qsa_sparse_max = std::clamp(cfg_.qsa_sparse_max, cfg_.qsa_sparse_k, max_per_head_dist);
-    }
+    if (cfg_.tiered_kv == 1) cfg_.kv_qmode = 1;
+    cfg_.max_ctx = std::min(cfg_.max_ctx, TieredKvManager::kMaxBlocks * TieredKvManager::kBlockToks);
     auto t_start = std::chrono::steady_clock::now();
 
     // Eliminate Windows WDDM WaitForSingleObject thread-sleep wakeup jitter (~0.25-0.45 ms/round!)
@@ -1122,8 +1112,36 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     CK_RET(cudaMemcpy(d_ptr_gate_sav_,   d_gdn_gate_sav_, N_GDN * sizeof(float*), cudaMemcpyHostToDevice), "ptr H2D");
     CK_RET(cudaMemcpy(d_ptr_beta_sav_,   d_gdn_beta_sav_, N_GDN * sizeof(float*), cudaMemcpyHostToDevice), "ptr H2D");
 
+    // v11 Pillar 0: VRAM-aware Tiered KV & Auto Quest resolution (AFTER weights are loaded!)
+    // Keeps Crazy 262K/512K 100% GPU-resident with 0 PCIe DMA while keeping Lossless 262K cold_ram=0%!
+    size_t vfree_pre_kv = 0, vtot_pre_kv = 0;
+    cudaMemGetInfo(&vfree_pre_kv, &vtot_pre_kv);
+    const size_t full_kv_tot = 2ULL * N_QSA * qsa_kv_total_bytes(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
+    const size_t env_tot_est = (cfg_.kv_qmode == 1)
+                                   ? (2ULL * N_QSA * (size_t)((cfg_.max_ctx + 63) / 64) * QSA_NKV * QSA_HD * sizeof(half))
+                                   : 0ULL;
+    const size_t dense_headroom = (1152ULL << 20); // DFlash2 (408 MiB) + Scratch (56 MiB) + Prefill-1024 (175 MiB) + WDDM guard (512 MiB)
+    const bool use_tiered = (cfg_.tiered_kv == 1) ||
+                            (cfg_.tiered_kv < 0 && cfg_.kv_qmode == 1 && cfg_.max_ctx >= 65536 &&
+                             vfree_pre_kv < full_kv_tot + env_tot_est + dense_headroom);
+    if (use_tiered) {
+        cfg_.kv_qmode = 1;
+        cfg_.tiered_kv_slots = std::max(TieredKvManager::kDistStart + 512, cfg_.tiered_kv_slots);
+        if (cfg_.qsa_sparse_k <= 0) cfg_.qsa_sparse_k = 101;
+        const int max_per_head_dist = std::max(1, (cfg_.tiered_kv_slots - TieredKvManager::kDistStart) / 2);
+        cfg_.qsa_sparse_k   = std::min(cfg_.qsa_sparse_k, max_per_head_dist);
+        cfg_.qsa_sparse_max = std::clamp(cfg_.qsa_sparse_max, cfg_.qsa_sparse_k, max_per_head_dist);
+    } else if (cfg_.qsa_sparse_k < 0) {
+        // Auto-enable 10-layer Quest Sparse (K_top=101, adapt=1) at >= 131K for 100% GPU-resident Crazy 262K/512K flatline!
+        cfg_.qsa_sparse_k = (cfg_.max_ctx >= 131072 && cfg_.kv_qmode == 1) ? 101 : 0;
+    }
+
     const int kv_alloc_toks = use_tiered ? (cfg_.tiered_kv_slots * TieredKvManager::kBlockToks) : cfg_.max_ctx;
     const size_t kv_bytes = qsa_kv_total_bytes(kv_alloc_toks, QSA_NKV, QSA_HD, cfg_.kv_qmode);
+    if (!use_tiered && cfg_.max_ctx >= 131072) {
+        std::fprintf(stderr, "[qwen4-sm75] v11 Pillar 0: 100%% GPU-Resident %dK KV (%.2f GiB KV fits in %.2f GiB free VRAM -> 0 PCIe DMA!)\n",
+                     cfg_.max_ctx / 1024, (2.0 * N_QSA * kv_bytes) / 1073741824.0, vfree_pre_kv / 1073741824.0);
+    }
     for (int i = 0; i < N_QSA; ++i) {
         CK_RET(cudaMalloc(&d_qsa_k_[i], kv_bytes), "qsa_k");
         CK_RET(cudaMalloc(&d_qsa_v_[i], kv_bytes), "qsa_v");
@@ -1286,15 +1304,21 @@ void Qwen4Sm75Engine::reset() {
     if (d_qsa_sparse_page_) {
         cudaMemsetAsync(d_qsa_sparse_page_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
     }
+    if (d_qsa_n_blks_) {
+        cudaMemsetAsync(d_qsa_n_blks_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
+    }
     if (tiered_kv_.is_ready()) {
         tiered_kv_.reset_sequence();
         tiered_last_page_   = -1;
         tiered_flushed_blk_ = 0;
+        if (d_qsa_slot_n_blks_) {
+            cudaMemsetAsync(d_qsa_slot_n_blks_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
+        }
     }
     cudaStreamSynchronize(s_);
 }
 
-void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse, bool tiered_resolve) {
+void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse, bool tiered_resolve, bool warm_lru) {
     // skip_mask bits (ONLY used by graph ablation profiler; 0 in all normal runs!):
     //  bit 0: skip HC, bit 1: skip GDN proj, bit 2: skip GDN rec, bit 3: skip QSA,
     //  bit 4: skip Router, bit 5: skip SharedExp, bit 6: skip MoE GU/Sw/DN, bit 7: skip Combine, bit 8: skip LMHead
@@ -1421,7 +1445,7 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
                                        QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, td, cfg_.kv_qmode, tring);
             if (tiered_kv_.is_ready() && !allow_sparse) {
                 run_qsa_prefill_tiered(qi, pos_, T, d_qsa_qrot_, d_qsa_qkv_, d_pos0_,
-                                       d_qsa_scr_, d_qsa_out_, act_4096_, st);
+                                       d_qsa_scr_, d_qsa_out_, act_4096_, st, warm_lru);
             } else {
                 const int32_t* bl_ptr = nullptr;
                 const int32_t* nb_ptr = nullptr;
@@ -1644,16 +1668,18 @@ bool Qwen4Sm75Engine::ensure_graph_spec(int T, std::string& err) {
     cudaGraphDestroy(g);
     CK_RET(cudaGraphUpload(graph_ver_[T], s_), "upload spec");
 
-    // Capture Commit Graph (2 kernels total!)
-    CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture commit");
-    record_commit(s_);
-    cudaGraph_t gc = nullptr;
-    CK_RET(cudaStreamEndCapture(s_, &gc), "end capture commit");
-    CK_RET(cudaGraphInstantiate(&graph_com_[T], gc, 0), "instantiate commit");
-    cudaGraphDestroy(gc);
-    CK_RET(cudaGraphUpload(graph_com_[T], s_), "upload commit");
+    // Capture shared Commit Graph once (independent of T -> saves 7-14 redundant WDDM CUDA Graph Execs!)
+    if (!graph_com_) {
+        CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture commit");
+        record_commit(s_);
+        cudaGraph_t gc = nullptr;
+        CK_RET(cudaStreamEndCapture(s_, &gc), "end capture commit");
+        CK_RET(cudaGraphInstantiate(&graph_com_, gc, 0), "instantiate commit");
+        cudaGraphDestroy(gc);
+        CK_RET(cudaGraphUpload(graph_com_, s_), "upload commit");
+    }
     CK_RET(cudaStreamSynchronize(s_), "sync spec upload");
-    std::fprintf(stderr, "[qwen4-sm75] Captured T=%d Verify+Commit CUDA Graphs (%zu nodes)\n", T, nnodes);
+    std::fprintf(stderr, "[qwen4-sm75] Captured T=%d Verify CUDA Graph (%zu nodes)\n", T, nnodes);
     return true;
 }
 
@@ -1812,7 +1838,7 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
                                              const float* q_rot, const float* qkv_all,
                                              const int32_t* pos_ptr,
                                              float* qsa_scr, float* qsa_out, QuantAct& out_act4096,
-                                             cudaStream_t st) {
+                                             cudaStream_t st, bool warm_lru) {
     const int pool_toks = tiered_kv_.pool_toks();
     const int tring     = TieredKvManager::kLocalRing;
     const int b_start   = sub_pos0 >> 6;
@@ -1939,11 +1965,31 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
     op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
                                0, 0, /*pass_mode=*/1, /*accumulate=*/has_past,
                                QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+    // v11 Pillar 0: Warm LRU pre-population using final prompt token's query BEFORE merge aliases q_rot -> qsa_out!
+    const bool do_warm = warm_lru && (past_blks > TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing);
+    int32_t* bl_qi = d_qsa_blk_list_    + (size_t)qi * QSA_NKV * 512;
+    int32_t* nb_qi = d_qsa_n_blks_      + (size_t)qi * QSA_NKV;
+    int32_t* pg_qi = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
+    if (do_warm) {
+        cudaMemsetAsync(pg_qi, 0xFF, (size_t)QSA_NKV * sizeof(int32_t), st);
+        const float* q_last = q_rot + (size_t)(tc - 1) * QSA_NH * QSA_HD;
+        op_qsa_sparse_select(q_last, d_qsa_kmin_[qi], d_qsa_kmax_[qi], pos_ptr,
+                             pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi,
+                             cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
+                             cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
+    }
     op_qsa_prefill_tiered_merge(qsa_scr, qkv_all, qsa_out, out_act4096, pos_ptr, tc,
                                 QSA_NH, QSA_NKV, QSA_HD, st);
+    if (do_warm) {
+        int32_t* sl_qi = d_qsa_slot_list_   + (size_t)qi * QSA_NKV * 512;
+        int32_t* sn_qi = d_qsa_slot_n_blks_ + (size_t)qi * QSA_NKV;
+        tiered_kv_.invalidate_lru_layer(qi);
+        tiered_kv_.resolve_decode_layer(qi, sub_pos0, bl_qi, nb_qi, sl_qi, sn_qi, st);
+        tiered_lru_warmed_ = true;
+    }
 }
 
-void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val) {
+void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val, bool is_last_chunk) {
     bool hc_norm_done = true;
     op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, layers_[0].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, st);
 
@@ -2036,8 +2082,9 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
                                            d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, kv_cap,
                                            QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode, tring);
                 if (tiered_kv_.is_ready()) {
+                    const bool is_last_sub = is_last_chunk && (t0 + tc >= T);
                     run_qsa_prefill_tiered(qi, pos0_val + t0, tc, pf_qsa_qrot_, pf_qsa_qkv_, pos_ptr,
-                                           pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, st);
+                                           pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, st, is_last_sub);
                 } else {
                     op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr,
                                                    tc, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
@@ -2134,6 +2181,7 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
     };
 
     auto t0 = std::chrono::steady_clock::now();
+    tiered_lru_warmed_ = false;
     const int prefill_blk_start = pos_ >> 6;
     const int tap_start_tok = std::max(0, n_tokens - 2048); // DFlash2 ring window = 2048!
     const bool use_pf128 = (cfg_.prefill_chunk > MAX_T) && (n_tokens > MAX_T) && ensure_prefill_slab();
@@ -2157,10 +2205,10 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                 cudaMemcpyAsync(d_x0_, h_x0_pin_, (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
                 if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
                 if (is_last && want_samp) {
-                    record_forward(chunk, true, false, false, s_, 0, /*allow_sparse=*/false);
+                    record_forward(chunk, true, false, false, s_, 0, /*allow_sparse=*/false, false, /*warm_lru=*/true);
                     run_last_samp_from_dR(chunk - 1);
                 } else {
-                    record_forward(chunk, true, is_last, false, s_, 0, /*allow_sparse=*/false);
+                    record_forward(chunk, true, is_last, false, s_, 0, /*allow_sparse=*/false, false, /*warm_lru=*/is_last);
                     if (is_last) cudaMemcpyAsync(h_meta_pin_ + 32, d_argmax_ + (chunk - 1), 4, cudaMemcpyDeviceToHost, s_);
                 }
                 cudaStreamSynchronize(s_);
@@ -2190,7 +2238,7 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                     }
                 }
                 if (!used_graph) {
-                    record_prefill_chunk(chunk, need_taps, s_, pos_);
+                    record_prefill_chunk(chunk, need_taps, s_, pos_, is_last);
                 }
 
                 if (is_last) {
@@ -2229,7 +2277,9 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
             done += chunk;
         }
         if (tiered_kv_.is_ready()) {
-            tiered_kv_.invalidate_lru();
+            if (!tiered_lru_warmed_) {
+                tiered_kv_.invalidate_lru();
+            }
             tiered_flushed_blk_ = pos_ >> 6;
             tiered_last_page_   = -1;
             if (d_qsa_sparse_page_) {
@@ -2276,10 +2326,10 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
             cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
         }
         if (is_last && want_samp) {
-            record_forward(chunk, true, false, false, s_, 0, /*allow_sparse=*/false);
+            record_forward(chunk, true, false, false, s_, 0, /*allow_sparse=*/false, false, /*warm_lru=*/true);
             run_last_samp_from_dR(chunk - 1);
         } else {
-            record_forward(chunk, true, is_last, false, s_, 0, /*allow_sparse=*/false);
+            record_forward(chunk, true, is_last, false, s_, 0, /*allow_sparse=*/false, false, /*warm_lru=*/is_last);
             if (is_last) {
                 cudaMemcpyAsync(h_meta_pin_ + 32, d_argmax_ + (chunk - 1), 4, cudaMemcpyDeviceToHost, s_);
             }
@@ -2297,7 +2347,9 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
         done += chunk;
     }
     if (tiered_kv_.is_ready()) {
-        tiered_kv_.invalidate_lru();
+        if (!tiered_lru_warmed_) {
+            tiered_kv_.invalidate_lru();
+        }
         tiered_flushed_blk_ = pos_ >> 6;
         tiered_last_page_   = -1;
         if (d_qsa_sparse_page_) {
@@ -2357,7 +2409,8 @@ bool Qwen4Sm75Engine::step_t1(int32_t tok, int32_t& next_token, StepTiming* tm, 
     if (!cfg_.ple_gguf.empty()) {
         cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, D * 4, cudaMemcpyHostToDevice, s_);
     }
-    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
+    const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_t1_, s_);
     } else {
@@ -2435,7 +2488,8 @@ bool Qwen4Sm75Engine::verify_tree(const int32_t* draft_ids, const int32_t* paren
     if (!cfg_.ple_gguf.empty()) {
         cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     }
-    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
+    const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_ver_[T], s_);
     } else {
@@ -2447,15 +2501,15 @@ bool Qwen4Sm75Engine::verify_tree(const int32_t* draft_ids, const int32_t* paren
     cudaMemcpyAsync(h_meta_pin_ + 34, d_win_path_, T * 4, cudaMemcpyDeviceToHost, s_);
     if (cfg_.commit_mode == 2) {
         // Serial Commit on s_ before returning (zero SM contention with next round's DFlash2!)
-        if (cfg_.use_graphs) cudaGraphLaunch(graph_com_[T], s_);
+        if (cfg_.use_graphs && graph_com_) cudaGraphLaunch(graph_com_, s_);
         else record_commit(s_);
         commit_pending_ = false;
     } else {
         // Fork Commit Graph onto s_sh_ asynchronously — runs concurrently with CPU gather & next round's DFlash2!
         cudaEventRecord(ev_fork_, s_);
         cudaStreamWaitEvent(s_sh_, ev_fork_, 0);
-        if (cfg_.use_graphs) {
-            cudaGraphLaunch(graph_com_[T], s_sh_);
+        if (cfg_.use_graphs && graph_com_) {
+            cudaGraphLaunch(graph_com_, s_sh_);
         } else {
             record_commit(s_sh_);
         }
@@ -2994,7 +3048,8 @@ bool Qwen4Sm75Engine::eval_ppl(const int32_t* tokens, int n_tokens, double& out_
         cudaMemcpyAsync(d_tgt,   h_meta_pin_ + 1, 4, cudaMemcpyHostToDevice, s_);
         cudaMemcpyAsync(d_x0_, h_x0_pin_, D * 4, cudaMemcpyHostToDevice, s_);
         if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, D * 4, cudaMemcpyHostToDevice, s_);
-        const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+        static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
+        const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
         if (use_g && !need_tiered_res) {
             cudaGraphLaunch(ge_ppl, s_);
         } else {
@@ -3247,7 +3302,8 @@ bool Qwen4Sm75Engine::step_t1_stochastic(int32_t tok, float temp, float rep_pena
         cudaMemcpyAsync(d_samp_rep_ids_, h_samp_rep_pin_, (size_t)n_rep_eff * sizeof(int32_t), cudaMemcpyHostToDevice, s_);
     }
 
-    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
+    const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_t1_samp_, s_);
     } else {
@@ -3328,7 +3384,8 @@ bool Qwen4Sm75Engine::verify_window_stochastic(const int32_t* draft_ids, int T, 
         cudaMemcpyAsync(d_samp_rep_ids_, h_samp_rep_pin_, (size_t)n_rep_eff * sizeof(int32_t), cudaMemcpyHostToDevice, s_);
     }
 
-    const bool need_tiered_res = tiered_kv_.is_ready() && ((pos_ >> 4) != tiered_last_page_);
+    static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
+    const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_ver_samp_[T], s_);
     } else {
@@ -3368,8 +3425,8 @@ bool Qwen4Sm75Engine::commit_stochastic(const int32_t* draft_ids, int T, int kee
     for (int i = 0; i < keep; ++i) h_meta_pin_[34 + i] = i;
     cudaMemcpyAsync(d_keep_,     h_meta_pin_ + 32, 4,        cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(d_win_path_, h_meta_pin_ + 34, keep * 4, cudaMemcpyHostToDevice, s_);
-    if (cfg_.use_graphs && graph_com_[T]) {
-        cudaGraphLaunch(graph_com_[T], s_);
+    if (cfg_.use_graphs && graph_com_) {
+        cudaGraphLaunch(graph_com_, s_);
     } else {
         record_commit(s_);
     }

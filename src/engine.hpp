@@ -45,7 +45,7 @@ struct EngineConfig {
     int coop_hc_mode = 1;     // v7 Pillar 2: 0=off, 1=T1..3 (optimal default!), 2=T1..16, 3=T4..16
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
-    int qsa_sparse_k = 0;     // v9/v10 Pillar 3B: 10-layer Quest Min/Max block-sparse QSA base top-K blocks (0=dense exact)
+    int qsa_sparse_k = -1;    // v11: -1=auto (101 when max_ctx>=131072 && kv_qmode==1 or tiered, else 0), 0=dense exact, >0=base K_top
     int qsa_sparse_max = 478; // v10 Pillar 3B: Entropy-Adaptive Quest max K_top ceiling (up to 478 distant blocks = 30.6K active tok!)
     bool qsa_sparse_adapt = true; // v10 Pillar 3B: Zero-extra-DRAM query peak-sharpness adaptive K_top expansion!
     int cold_exp_ram_pct = 0; // v9 Track I: pin coldest pct% of MoE experts in host RAM (0=100% GPU, e.g. 15-18 frees 2.5-3.0 GiB with 0 weight loss!)
@@ -311,6 +311,7 @@ private:
     int32_t* h_pf_sp_n_           = nullptr; // pinned [2]
     int      tiered_last_page_    = -1;
     int      tiered_flushed_blk_  = 0;
+    bool     tiered_lru_warmed_   = false;
     float* d_ple_hist_          = nullptr; // [8192, 9]
 
     // Saved per-GDN-layer buffers for speculative commit (T <= 16)
@@ -428,8 +429,8 @@ private:
                                 const float* q_rot, const float* qkv_all,
                                 const int32_t* pos_ptr,
                                 float* qsa_scr, float* qsa_out, QuantAct& out_act4096,
-                                cudaStream_t st);
-    void record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val = 0);
+                                cudaStream_t st, bool warm_lru = false);
+    void record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val = 0, bool is_last_chunk = false);
 
     cudaStream_t s_ = nullptr;
     cudaStream_t s_sh_ = nullptr; // secondary stream for overlapping async Commit Graph with next round's DFlash2!
@@ -437,10 +438,10 @@ private:
     bool commit_pending_ = false;
     void flush_pending_commit();
 
-    // Captured CUDA Graphs: T=1 (bare decode) and T=2..MAX_T (speculative verify + commit)
+    // Captured CUDA Graphs: T=1 (bare decode) and T=2..MAX_T (speculative verify + shared commit)
     cudaGraphExec_t graph_t1_ = nullptr;
     cudaGraphExec_t graph_ver_[MAX_T + 1] = {};
-    cudaGraphExec_t graph_com_[MAX_T + 1] = {};
+    cudaGraphExec_t graph_com_ = nullptr;
 
     // v8 Pillar 5: Lazy stochastic sampling slab & captured full-logits CUDA Graphs (0 bytes in greedy mode!)
     static constexpr int MAX_REP_IDS = 512;
@@ -467,7 +468,7 @@ private:
     int32_t ple_ctx_[2] = {-1, -1};
 
     void record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st,
-                        uint32_t skip_mask = 0, bool allow_sparse = true, bool tiered_resolve = false);
+                        uint32_t skip_mask = 0, bool allow_sparse = true, bool tiered_resolve = false, bool warm_lru = false);
     void record_commit(cudaStream_t st);
     bool ensure_graph_t1(std::string& err);
     bool ensure_graph_spec(int T, std::string& err);

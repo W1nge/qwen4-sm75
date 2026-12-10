@@ -94,8 +94,9 @@ public:
     void record_flush_done_on_dma();
     void wait_flush_done_on_compute(cudaStream_t compute_stream);
 
-    // Invalidate all Distant LRU entries (called after prefill uses slots 36..547 as streaming staging buffers!).
+    // Invalidate all (or one layer's) Distant LRU entries (called after prefill uses slots 36..547 as streaming staging buffers!).
     void invalidate_lru();
+    void invalidate_lru_layer(int qi);
 
     // Per-layer decode page-boundary resolver (called inside eager forward pass for layer qi on 1/16 steps!):
     // Reads GPU Quest logical block list [2][512] + counts [2] for layer `qi`, resolves every requested block

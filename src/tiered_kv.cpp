@@ -128,12 +128,15 @@ void TieredKvManager::reset_sequence() {
     invalidate_lru();
 }
 
+void TieredKvManager::invalidate_lru_layer(int qi) {
+    if (qi < 0 || qi >= kNLayers) return;
+    std::fill(slot_of_blk_[qi].begin(), slot_of_blk_[qi].end(), (int16_t)-1);
+    std::fill(blk_of_slot_[qi].begin(), blk_of_slot_[qi].end(), -1);
+    std::fill(lru_tick_[qi].begin(), lru_tick_[qi].end(), 0ULL);
+}
+
 void TieredKvManager::invalidate_lru() {
-    for (int qi = 0; qi < kNLayers; ++qi) {
-        std::fill(slot_of_blk_[qi].begin(), slot_of_blk_[qi].end(), (int16_t)-1);
-        std::fill(blk_of_slot_[qi].begin(), blk_of_slot_[qi].end(), -1);
-        std::fill(lru_tick_[qi].begin(), lru_tick_[qi].end(), 0ULL);
-    }
+    for (int qi = 0; qi < kNLayers; ++qi) invalidate_lru_layer(qi);
     tick_ = 1;
 }
 
