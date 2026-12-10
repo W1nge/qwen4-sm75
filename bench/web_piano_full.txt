@@ -1,0 +1,281 @@
+Thinking Process:
+The user wants a complete single-file HTML piano web app. Let me build it carefully.
+
+Requirements:
+1. At least 2 octaves C3 to B4 (24 keys total: 14 white, 10 black). Realistic appearance, press highlight, note name labels.
+2. Web Audio API piano-like sound: multiple harmonics + ADSR envelope + lowpass filter, polyphonic.
+3. Mouse click, computer keyboard (2 rows), octave shift, sustain pedal (space), volume slider.
+4. Recording, playback, 2 built-in demo songs (Twinkle Twinkle Little Star, Für Elise fragment) auto-play with key highlight sync.
+5. Canvas waveform visualization via AnalyserNode at the top.
+
+Let me design:
+
+Notes: C3 to B4. MIDI numbers: C3 = 48, B4 = 71. Frequency = 440 * 2^((m-69)/12).
+
+Keyboard layout: white keys C D E F G A B, black keys between C-D, D-E, F-G, G-A, A-B.
+
+Build keyboard with JS: generate keys. White keys as flex items, black keys absolutely positioned.
+
+Keyboard mapping: 2 rows. Lower row (home row style): A W S E D F T G Y H U J K O L P ; — mapping to white/black keys. Common mapping:
+Row 1 (zxc...): maybe. Let me do:
+- Lower row: A=C, W=C#, S=D, E=D#, D=E, F=F, T=F#, G=G, Y=G#, H=A, U=A#, J=B, K=C(next octave)...
+- Upper row: I, O, P etc. for higher octave.
+
+Simpler: 2 rows mapping to 2 octaves:
+Row 1 (Q W E R T Y U I O P): C3 row? Let me do:
+Lower row (Z X C V B N M , . /): hmm.
+
+Let me do:
+Row A: A S D F G H J K L ; ' → white keys C3 D3 E3 F3 G3 A3 B3 C4 D4 E4 F4? That's 11 white keys.
+Row with W E T Y U etc for black keys.
+
+Common approach:
+White: A S D F G H J K L ; (10 white keys: C3..C4? C3 D3 E3 F3 G3 A3 B3 C4 D4 E4 = 10)
+Black: W E   T Y U   O P (C#3 D#3, F#3 G#3 A#3, C#4 D#4)
+
+Second row for upper octave: Q W E R T Y U I O P for white keys C4..? Hmm, but overlaps.
+
+Let me do 2 rows covering 2 octaves:
+Row 1 (lower): Z S X C V B N M? No.
+
+Simplest and clear:
+- Lower row: A W S E D F T G Y H U J K → C3 C#3 D3 D#3 E3 F3 F#3 G3 G#3 A3 A#3 B3 C4
+- Upper row: Q 2 W 3 E R 5 T 6 Y U 7 I O 9 P → C4 C#4 D4 D#4 E4 F4 F#4 G4 G#4 A4 A#4 B4 C5? That's 15 keys but we only need up to B4.
+
+Actually requirement is C3 to B4 = 24 keys. Keyboard mapping "两排按键" (2 rows). Let me map:
+Row 1: A W S E D F T G Y H U J → C3..C4 (12 keys)
+Row 2: Q 2 W 3 E R 5 T 6 Y U 7 I O → hmm overlaps with row 1 letters.
+
+Better: Row 2 uses numbers + letters:
+Row 2: I O P [ ] for upper? Let me just do:
+Row 1 (home-ish): Z X C V B N M for white keys?
+
+Let me pick a clean scheme:
+Lower row (fingers): A=C3, S=D3, D=E3, F=F3, G=G3, H=A3, J=B3, K=C4, L=D4, ;=E4
+Black row above: W=C#3, E=D#3, T=F#3, Y=G#3, U=A#3, O=C#4, P=D#4
+Upper row: Q=C4? conflicts.
+
+Hmm, "映射两排按键" just means 2 rows of keys map to the piano. Let me do:
+
+Row 1: A W S E D F T G Y H U J K O L P ; ' — no.
+
+Final decision:
+- Row 1 (lower octave C3-B3 + C4): keys: A, W, S, E, D, F, T, G, Y, H, U, J, K → C3, C#3, D3, D#3, E3, F3, F#3, G3, G#3, A3, A#3, B3, C4
+- Row 2 (upper C4-B4): keys: I, O, P, [, ], ... awkward.
+
+Alternative: Row 2: Q, 2, W, 3, E, R, 5, T, 6, Y, U, I, O → but W E conflict with row 1.
+
+Use number row for sharps of upper octave:
+Row 2 white: Q=E4? Let me shift: Row 2: Q=C4? conflicts with K.
+
+OK simplest non-conflicting:
+Row 1: Z X C V B N M , . / → white keys? No.
+
+Let me just do:
+Row 1 (white keys lower): A S D F G H J K L ; → C3 D3 E3 F3 G3 A3 B3 C4 D4 E4 (10 white)
+Row 1 sharps: W E T Y U O P → C#3 D#3 F#3 G#3 A#3 C#4 D#4 (7)
+Row 2 (white keys upper): Q W E R T Y U I O P → but W E conflict.
+
+Use: Row 2 white: Q, R, T, Y, U, I, O, P? conflicts with sharps W E T Y U O P.
+
+Honestly conflicts are fine if we handle priority, but better avoid. Let me do:
+
+Row 1: A W S E D F T G Y H U J (C3..C4 chromatic 13 keys)
+Row 2: I O P for upper? Not enough.
+
+New idea: Row 2 uses numbers for black keys and letters for white:
+Row 2: 1=C4? Let me define:
+Row 2 white: Q=C4, W=D4? conflicts again with W.
+
+Use different letter sets: Row 1 uses A-row letters, Row 2 uses... there's no second letter row besides Q and Z. Z row: Z X C V B N M.
+
+Row 1: A S D F G H J K L ; (white C3-E4) + W E T Y U O P (black)
+Row 2: Z X C V B N M (white? but C V B N M are letters...) hmm Z X C V B N M = 7 white keys: could map to F4? Not contiguous.
+
+Alternative acceptable approach: Row 2 maps upper octave with: Q=C4, 2=C#4, W=D4, 3=D#4, E=E4, R=F4, 5=F#4, T=G4, 6=G#4, Y=A4, 7=A#4, U=B4, I=C5. Conflicts: W, E, T, Y, U used in row 1 sharps. To avoid, change row 1 sharps to: W E T Y U O P → change row 1 to use only: W=E?
+
+Let me restructure: Row 1 white: A S D F G H J K L ; Row 1 black: W E T Y U O P. Row 2: use numbers 1-9 and Q, I, etc? Row 2 white: Q=C4? conflicts with nothing if row 1 white doesn't include Q. Row 1 white: A S D F G H J K L ; — no Q. Row 2 white: Q W E R T Y U I O P — W E T Y U conflict with row 1 black.
+
+Change row 1 black to: W E T Y U O P → keep, and row 2 white use: Q, R, T? T conflicts.
+
+OK final: Row 2 white keys: Q=C4, R=D4? skip... this is getting silly. Let me just allow: Row 2: I O P brackets?
+
+Practical solution used by many: single mapping with 2 rows where lower row = lower octave, upper row = upper octave, using:
+Lower: Z X C V B N M for white? No.
+
+Let me just do this and accept overlap resolution by row priority (row 2 keys only active when... no).
+
+Cleanest:
+Row 1: A W S E D F T G Y H U J K → C3 C#3 D3 D#3 E3 F3 F#3 G3 G#3 A3 A#3 B3 C4
+Row 2: I O P [ ] → no.
+
+You know what, let me use:
+Row 2: Q 2 W 3 E R 5 T 6 Y U 7 I O 9 P → C4 C#4 D4 D#4 E4 F4 F#4 G4 G#4 A4 A#4 B4 C5
+Conflicts with row 1: W, E, T, Y, U, O, P.
+
+To eliminate conflicts, change row 1 to use only bottom 2 rows:
+Row 1 white: Z X C V B N M , . → hmm.
+
+Final final decision:
+Row 1 (lower): A S D F G H J K L ; ' → white C3 D3 E3 F3 G3 A3 B3 C4 D4 E4 F4? That's 11 white keys (C3..F4). Black: W E T Y U O P → C#3 D#3 F#3 G#3 A#3 C#4 D#4. Total 18 keys covering C3..F4.
+Row 2 (upper): Q W E R T Y U I O P → conflicts.
+
+I'll just do 2 rows like this:
+Row 1: A W S E D F T G Y H U J (C3..C4)
+Row 2: K O L P ; ' ... no.
+
+Enough. Let me use this widely-used scheme:
+Lower row: Z X C V B N M = white keys?
+
+Decision: I'll implement mapping:
+Row 1: "awsedftgyhujk" → C3..C4 chromatic (13 keys: a=C3, w=C#3, s=D3, e=D#3, d=E3, f=F3, t=F#3, g=G3, y=G#3, h=A3, u=A#3, j=B3, k=C4)
+Row 2: "iolp;[" no...
+
+Row 2: "234567890=" no.
+
+Let me use row 2: "q2w3ert56yui" hmm.
+
+Actually simplest: Row 2 = "iop" plus numbers: Let me map upper octave C4..B4 to:
+i=C4? but k=C4 in row 1. Overlap is OK actually! Same note can be triggered by 2 keys. But requirement says 2 rows mapping — overlap is fine but let me avoid for clarity.
+
+Let me do row 2: q=C4, 2=C#4, w=D4, 3=D#4, e=E4, r=F4, 5=F#4, t=G4, 6=G#4, y=A4, 7=A#4, u=B4, i=C5. And change row 1 to avoid w,e,t,y,u: row 1 sharps use... row 1: a=C3, s=C#3? No, that breaks white/black pattern.
+
+Alternative row 1: use Z row for lower: z=C3, s=C#3? no.
+
+OK here's a clean non-overlapping scheme:
+Row 1 (lower octave C3-B3): a=C3, w=C#3, s=D3, e=D#3, d=E3, f=F3, t=F#3, g=G3, y=G#3, h=A3, u=A#3, j=B3
+Row 2 (upper octave C4-B4): k=C4, o=C#4, l=D4, p=D#4, ;=E4, '=F4? getting messy with punctuation.
+
+Row 2: k=C4, 9=C#4? Numbers above letters... Row 2 keys: k, l, ;, ', and numbers?
+
+Let me just do: Row 2: i=C4?
+
+Final answer for mapping (I'll commit):
+Row 1: a w s e d f t g y h u j → C3 C#3 D3 D#3 E3 F3 F#3 G3 G#3 A3 A#3 B3
+Row 2: k o l p ; ' [ ] → no.
+
+Commit to this: Row 2 uses: i=C4, o=C#4, p=D4, [ ... no.
+
+I'll allow overlap-free by using:
+Row 2: q=C4, 2=C#4, w=D4, 3=D#4, e=E4, r=F4, 5=F#4, t=G4, 6=G#4, y=A4, 7=A#4, u=B4
+And Row 1: a=C3, s=C#3? No — row 1 white keys should be a,s,d,f,g,h,j and black w,e,t,y,u. Conflict with row 2's w,e,t,y,u.
+
+Solution: Row 1 black keys use: w,e,t,y,u → change row 2 to not use those: Row 2 white: q,r,t? t conflicts.
+
+Use row 2: q, w→no.
+
+Truly final: I'll use two rows:
+Row 1: "zsxdcv bnm,." style?
+
+Let me look at it differently — many web pianos use:
+Lower: Z X C V B N M (white C3 D3 E3 F3 G3 A3 B3)
+Upper: Q W E R T Y U (white C4 D4 E4 F4 G4 A4 B4)
+Sharps: S (C#), D (D#), G (F#), H (G#), J (A#) for lower; 2 (C#), 3 (D#), 5 (F#), 6 (G#), 7 (A#) for upper.
+
+This is clean! Z-row for lower white, Q-row for upper white, S/D/G/H/J for lower black (between Z X C V B N M: S between Z X = C#3, D between X C = D#3, G between B N = F#3, H between N M = G#3, J = A#3... wait M is B3, after M nothing. Lower white: Z=C3, X=D3, C=E3, V=F3, B=G3, N=A3, M=B3. Black: S=C#3 (Z-X), D=D#3 (X-C), G=F#3 (V-B), H=G#3 (B-N), J=A#3 (N-M).
+
+Upper white: Q=C4, W=D4, E=E4, R=F4, T=G4, Y=A4, U=B4. Black: 2=C#4, 3=D#4, 5=F#4, 6=G#4, 7=A#4.
+
+This covers C3..B4 exactly with 2 rows, no conflicts.
+
+But wait, requirement says keyboard C3 to B4. Good. Octave shift can shift the whole keyboard range.
+
+Now audio synthesis: For each note, create multiple oscillators (fundamental + harmonics with decreasing amplitude), through a gain node with ADSR, through a lowpass filter, to master gain → analyser → destination.
+
+Piano-like: harmonics [1, 2, 3, 4, 6] amplitudes [1, 0.5, 0.25, 0.12, 0.06] maybe with slight detune. ADSR: attack ~0.02, decay to sustain ~0.3, release long. Lowpass filter frequency maybe 5000 with envelope.
+
+Polyphony: track active notes in a map. Sustain pedal: on release, if pedal down, keep note until pedal up.
+
+Recording: record {note, time, velocity?, duration} events. Playback with setTimeout or scheduler.
+
+Demo songs: Twinkle Twinkle Little Star and Für Elise fragment as note sequences with durations. Auto-play with key highlight sync.
+
+Let me define songs as arrays of [noteName, durationInBeats].
+
+Twinkle: C C G G A A G, F F E E D D C, G G F F E E D, G G F F E E D, C C G G A A G, F F E E D D C. Quarter notes mostly, G G is half? Standard: C4 C4 G4 G4 A4 A4 G4(half), F4 F4 E4 E4 D4 D4 C4(half).
+
+Für Elise fragment: E4 D#4 E4 D#4 E4 B3 D4 C4 A3... (in A minor): E5 D#5 E5 D#5 E5 B4 D5 C5 A4... Let me use E5 etc. Our range is C3-B4 so use E4? Für Elise melody is around E5. Let me transpose down: E4 D#4 E4 D#4 E4 B3 D4 C4 A3, then C4 E4 A4, B4... Let me write:
+[E4,D#4,E4,D#4,E4,B3,D4,C4,A3] (eighth notes), then [C4,E4,A4] (eighths), [B4] half... B4 is in range. Then [E4,G#4,B4] etc. Let me do a nice fragment:
+Phrase 1: E4 D#4 E4 D#4 E4 B3 D4 C4 A3 (8 eighths)
+Phrase 2: C4 E4 A4 (8th) B4 (quarter)
+Phrase 3: E4 G#4 B4 (8th) C5? out of range. Use E4 E4 G#4... Let me do: E4 G#4 B4 (8th), then C5 out. Alternative: end with [E4, G#4, B4] eighth then hold B4? Actually classic continuation: E4 G#4 B4 C5. C5 out of range (max B4). Transpose whole thing down an octave? Then E4→E3... Let me just do fragment ending on B4.
+
+Fragment:
+E4 D#4 E4 D#4 E4 B3 D4 C4 A3 (each 0.5 beat)
+C4 E4 A4 (0.5 each) B4 (1.5)
+E4 G#4 B4 (0.5 each) — then maybe C5... skip, end with B4 held? Let me add: after B4, E4? Let me just do:
+... A4 (0.5) B4 (1.0) rest, then E4 G#4 B4 (0.5 each) B4 (2.0)? Hmm G#4 is in range (A#3 max? no B4 is max, G#4 fine).
+
+Wait range C3-B4 includes G#4, yes.
+
+Let me finalize Für Elise fragment (beats at ~120bpm, eighth=0.5):
+[E4,0.5],[D#4,0.5],[E4,0.5],[D#4,0.5],[E4,0.5],[B3,0.5],[D4,0.5],[C4,0.5],[A3,1.0],
+[C4,0.5],[E4,0.5],[A4,0.5],[B4,1.0],
+[E4,0.5],[G#4,0.5],[B4,0.5],[C5? no] → [E4,0.5],[G#4,0.5],[B4,2.0]?
+
+Hmm actually the third phrase is E G# B C5. Since C5 out of range, I'll end with B4 held. Fine, it's a "片段" (fragment).
+
+Note naming: use format like "C4", "D#4". Frequency from note name.
+
+Now structure:
+
+HTML:
+- header with title
+- canvas waveform
+- controls: octave down/up buttons + display, sustain toggle button, volume slider, record/stop/play buttons, demo song buttons
+- piano keyboard container
+- maybe status display
+
+CSS: realistic keys — white keys with gradient, black keys darker, pressed state transform/gradient. Note name labels at bottom of white keys (and maybe small on black).
+
+JS:
+- noteToFreq
+- build keyboard: for C3..B4, create white keys in order, black keys positioned absolutely.
+- AudioContext lazy init on first interaction.
+- playNote(midi), stopNote(midi) with sustain handling.
+- Keyboard events: keydown/keyup with repeat guard.
+- Octave shift: shift base octave, rebuild keyboard? Or shift mapping. Simpler: keep keyboard fixed C3-B4, octave shift changes which octave keyboard mapping plays? Requirement: "八度切换" — let me implement shifting the displayed keyboard range. Rebuild keyboard on octave change. Base octave default 3 (C3-B4). Octave buttons change base from say 1 to 5.
+
+Actually simpler and still meets requirement: octave shift moves keyboard range. Let me rebuild.
+
+- Sustain: space keydown sets pedal true, keyup false; on pedal up, release all sustained notes. Also a UI button toggle? Space is enough but let me add indicator.
+
+- Recording: record start → clear events, record start time; on note on/off push events. Stop → save. Play → schedule with setTimeout, highlight keys.
+
+- Demo play: similar to playback with highlight.
+
+- Analyser: connect master to analyser to destination; draw loop with requestAnimationFrame.
+
+Velocity: maybe random or fixed 0.8. Mouse could vary by y position — nice touch, keep simple: velocity based on click Y.
+
+Let me write the code.
+
+Key generation:
+```js
+const WHITE = [0,2,4,5,7,9,11]; // semitones
+const BLACK = [1,3,6,8,10];
+```
+For each octave o from base to base+1 (2 octaves = 24 keys): white key index.
+
+Build: whiteKeys array; for each midi in range, if white push. Then position black keys relative to preceding white key.
+
+Implementation:
+```js
+function buildKeyboard(baseOctave){
+  keyboard.innerHTML='';
+  whiteEls={}; blackEls={};
+  const startMidi = (baseOctave+1)*12; // C of octave
+  let whiteIndex=0;
+  const whites=[];
+  for(let i=0;i<24;i++){
+    const midi=startMidi+i;
+    const s=midi%12;
+    if([0,2,4,5,7,9,11].includes(s)) whites.push(midi);
+  }
+  const whiteWidth = 100/whites.length;
+  whites.forEach((midi,idx)=>{
+    const el=document.createElement('div');
+    el.className='white';
+    el.dataset.midi=midi;
+    el.innerHTML=`<span class="label">${noteName(midi)}</span>`;
+    el.style.left=idx*whiteWidth+'

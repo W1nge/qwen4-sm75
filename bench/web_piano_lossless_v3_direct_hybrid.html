@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Web Piano Studio</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: linear-gradient(135deg, #0a0a1a 0%, #1a1a2e 50%, #0f0f23 100%);
+  color: #e0e0e0; font-family: 'Segoe UI', Arial, sans-serif;
+  min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  padding: 10px; user-select: none;
+}
+h1 { font-size: 1.6em; margin: 8px 0; background: linear-gradient(90deg, #00d4ff, #7b2ff7, #ff6b9d);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent; letter-spacing: 3px; }
+.controls {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center;
+  background: rgba(255,255,255,0.05); border-radius: 12px; padding: 10px 16px;
+  margin: 8px 0; border: 1px solid rgba(255,255,255,0.08);
+}
+.ctrl-group { display: flex; align-items: center; gap: 5px; }
+.ctrl-group label { font-size: 0.78em; color: #8888aa; white-space: nowrap; }
+select, button {
+  background: rgba(255,255,255,0.08); color: #e0e0e0; border: 1px solid rgba(255,255,255,0.15);
+  border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 0.8em; transition: all 0.2s;
+}
+select:hover, button:hover { background: rgba(255,255,255,0.15); border-color: #7b2ff7; }
+button.active { background: #7b2ff7; border-color: #7b2ff7; color: #fff; }
+button.recording { background: #ff2255; border-color: #ff2255; animation: pulse 0.8s infinite; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.6} }
+input[type=range] {
+  -webkit-appearance: none; width: 80px; height: 4px; background: rgba(255,255,255,0.15);
+  border-radius: 2px; outline: none;
+}
+input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%;
+  background: #7b2ff7; cursor: pointer;
+}
+.sustain-btn { font-size: 0.75em; padding: 4px 8px; }
+.sustain-btn.on { background: #00d4ff; border-color: #00d4ff; color: #000; }
+canvas#visualizer {
+  width: 100%; max-width: 1100px; height: 120px; border-radius: 10px;
+  background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.06); margin: 6px 0;
+}
+.piano-container {
+  position: relative; width: 1100px; max-width: 98vw; margin: 6px auto;
+}
+.piano {
+  position: relative; display: flex; height: 260px; width: 100%;
+  background: linear-gradient(180deg, #1a1a1a 0%, #111 100%);
+  border-radius: 0 0 10px 10px; border: 2px solid #333; border-top: 4px solid #555;
+  box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+}
+.white-key {
+  flex: 1; position: relative; background: linear-gradient(180deg, #f5f5f0 0%, #e8e8e0 85%, #ddd 100%);
+  border: 1px solid #999; border-radius: 0 0 5px 5px; cursor: pointer; z-index: 1;
+  display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+  padding-bottom: 8px; transition: background 0.05s;
+}
+.white-key.pressed {
+  background: linear-gradient(180deg, #d0d0ff 0%, #b8b8ee 100%);
+  box-shadow: inset 0 2px 8px rgba(0,0,0,0.2);
+}
+.white-key .note-name { font-size: 0.55em; color: #888; pointer-events: none; }
+.white-key .key-bind { font-size: 0.6em; color: #aaa; background: rgba(0,0,0,0.08);
+  border-radius: 3px; padding: 1px 4px; margin-top: 2px; pointer-events: none; }
+.black-key {
+  position: absolute; width: 5.5%; height: 58%; background: linear-gradient(180deg, #222 0%, #111 70%, #1a1a1a 100%);
+  border: 1px solid #000; border-radius: 0 0 4px 4px; cursor: pointer; z-index: 2;
+  display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+  padding-bottom: 6px; transition: background 0.05s;
+  box-shadow: -2px 2px 4px rgba(0,0,0,0.5);
+}
+.black-key.pressed {
+  background: linear-gradient(180deg, #4a3a8a 0%, #3a2a6a 100%);
+  box-shadow: inset 0 2px 6px rgba(0,0,0,0.4);
+}
+.black-key .note-name { font-size: 0.5em; color: #777; pointer-events: none; }
+.black-key .key-bind { font-size: 0.55em; color: #999; pointer-events: none; }
+.songs-bar {
+  display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin: 6px 0;
+}
+.song-btn { font-size: 0.8em; padding: 6px 14px; }
+.song-btn.playing { background: #ff6b9d; border-color: #ff6b9d; color: #fff; }
+.info { font-size: 0.7em; color: #555; margin-top: 4px; text-align: center; }
+</style>
+</head>
+<body>
+<h1>🎹 Web Piano Studio</h1>
+
+<div class="controls">
+  <div class="ctrl-group">
+    <label>音色</label>
+    <select id="timbre">
+      <option value="piano">🎹 三角钢琴</option>
+      <option value="epiano">🎸 电钢琴</option>
+      <option value="synth">🎛️ 合成器</option>
+    </select>
+  </div>
+  <div class="ctrl-group">
+    <label>音量</label>
+    <input type="range" id="volume" min="0" max="1" step="0.01" value="0.7">
+  </div>
+  <div class="ctrl-group">
+    <label>混响</label>
+    <input type="range" id="reverb" min="0" max="1" step="0.01" value="0.3">
+  </div>
+  <div class="ctrl-group">
+    <label>八度</label>
+    <button id="octDown">◀</button>
+    <span id="octDisplay" style="min-width:24px;text-align:center;font-size:0.9em;">0</span>
+    <button id="octUp">▶</button>
+  </div>
+  <div class="ctrl-group">
+    <button id="sustainBtn" class="sustain-btn">延音踏板 [Space]</button>
+  </div>
+  <div class="ctrl-group">
+    <button id="recBtn">⏺ 录音</button>
+    <button id="playBtn">▶ 回放</button>
+    <button id="clearRecBtn">🗑 清除</button>
+  </div>
+</div>
+
+<canvas id="visualizer"></canvas>
+
+<div class="piano-container">
+  <div class="piano" id="piano"></div>
+</div>
+
+<div class="songs-bar">
+  <button class="song-btn" data-song="star">⭐ 小星星</button>
+  <button class="song-btn" data-song="ode">🎵 欢乐颂</button>
+  <button class="song-btn" data-song="canon">💕 卡农片段</button>
+  <button class="song-btn" id="stopSong">⏹ 停止</button>
+</div>
+
+<div class="info">键盘映射: 下排 A S D F G H J K L ; 对应 C4-D5 | 上排 W E T Y U O P 对应升/降音 | Z/X 切换八度 | Space 延音</div>
+
+<script>
+// ==================== 音频引擎 ====================
+let audioCtx = null;
+let masterGain = null;
+let reverbNode = null;
+let reverbGain = null;
+let dryGain = null;
+let analyser = null;
+let convolverNode = null;
+
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.7;
+  
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  
+  // Reverb via convolver
+  convolverNode = audioCtx.createConvolver();
+  reverbGain = audioCtx.createGain();
+  reverbGain.gain.value = 0.3;
+  dryGain = audioCtx.createGain();
+  dryGain.gain.value = 0.7;
+  
+  generateReverbIR(2, 2.5);
+  
+  masterGain.connect(dryGain);
+  masterGain.connect(convolverNode);
+  convolverNode.connect(reverbGain);
+  dryGain.connect(analyser);
+  reverbGain.connect(analyser);
+  analyser.connect(audioCtx.destination);
+}
+
+function generateReverbIR(duration, decay) {
+  const rate = audioCtx.sampleRate;
+  const len = rate * duration;
+  const impulse = audioCtx.createBuffer(2, len, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = impulse.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+  }
+  convolverNode.buffer = impulse;
+}
+
+// ==================== 音符合成 ====================
+const activeNotes = {};
+let sustainOn = false;
+let sustainedNotes = [];
+let currentTimbre = 'piano';
+let octaveShift = 0;
+
+const NOTE_FREQS = {};
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+
+function midiToFreq(midi) {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+// Build frequency table for C3(48) to C6(84)
+for (let m = 48; m <= 84; m++) {
+  const name = NOTE_NAMES[m % 12] + (Math.floor(m / 12) - 1);
+  NOTE_FREQS[name] = midiToFreq(m);
+}
+
+function getTimbreParams(timbre) {
+  switch(timbre) {
+    case 'piano': return {
+      harmonics: [1, 0.5, 0.35, 0.2, 0.12, 0.06, 0.03, 0.015],
+      attack: 0.005, decay: 0.4, sustain: 0.3, release: 0.8,
+      filterBase: 6000, filterQ: 1, noiseVol: 0.06, noiseDecay: 0.04,
+      waveType: null, useOsc: true
+    };
+    case 'epiano': return {
+      harmonics: [1, 0.3, 0.15, 0.05, 0.02],
+      attack: 0.003, decay: 0.6, sustain: 0.4, release: 0.5,
+      filterBase: 4000, filterQ: 2, noiseVol: 0.03, noiseDecay: 0.02,
+      waveType: 'triangle', useOsc: true
+    };
+    case 'synth': return {
+      harmonics: [1, 0.7, 0.5, 0.3, 0.2, 0.15, 0.1, 0.05],
+      attack: 0.02, decay: 0.2, sustain: 0.7, release: 0.3,
+      filterBase: 8000, filterQ: 3, noiseVol: 0.01, noiseDecay: 0.01,
+      waveType: 'sawtooth', useOsc: true
+    };
+  }
+}
+
+function playNote(noteName) {
+  initAudio();
+  if (activeNotes[noteName]) stopNote(noteName);
+  
+  const freq = NOTE_FREQS[noteName];
+  if (!freq) return;
+  
+  const params = getTimbreParams(currentTimbre);
+  const now = audioCtx.currentTime;
+  const noteGain = audioCtx.createGain();
+  noteGain.connect(masterGain);
+  
+  const oscillators = [];
+  const gains = [];
+  
+  // Create harmonic oscillators
+  params.harmonics.forEach((amp, i) => {
+    const hFreq = freq * (i + 1);
+    if (hFreq > 20000) return;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    
+    if (params.waveType && i === 0) {
+      osc.type = params.waveType;
+    } else {
+      osc.type = 'sine';
+    }
+    osc.frequency.value = hFreq;
+    // Slight detune for richness
+    osc.detune.value = (Math.random() - 0.5) * 6;
+    
+    g.gain.value = amp * 0.15;
+    osc.connect(g);
+    g.connect(noteGain);
+    osc.start(now);
+    oscillators.push(osc);
+    gains.push(g);
+  });
+  
+  // Low-pass filter
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = params.filterBase;
+  filter.Q.value = params.filterQ;
+  
+  // ADSR envelope
+  const peak = 0.8;
+  noteGain.gain.setValueAtTime(0, now);
+  noteGain.gain.linearRampToValueAtTime(peak, now + params.attack);
+  noteGain.gain.linearRampToValueAtTime(peak * params.sustain, now + params.attack + params.decay);
+  
+  // Filter envelope (brightness decay)
+  filter.frequency.setValueAtTime(params.filterBase, now);
+  filter.frequency.exponentialRampToValueAtTime(Math.max(freq * 2, 200), now + params.decay + 0.5);
+  
+  // Hammer noise transient
+  if (params.noiseVol > 0) {
+    const bufSize = audioCtx.sampleRate * 0.1;
+    const noiseBuffer = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+    const noiseData = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufSize; i++) {
+      noiseData[i] = (Math.random() * 2 - 1) * Math.exp(-i / (audioCtx.sampleRate * params.noiseDecay));
+    }
+    const noiseSrc = audioCtx.createBufferSource();
+    noiseSrc.buffer = noiseBuffer;
+    const noiseGain = audioCtx.createGain();
+    noiseGain.gain.value = params.noiseVol;
+    const noiseFilter = audioCtx.createBiquadFilter();
+    noiseFilter.type = 'highpass';
+    noiseFilter.frequency.value = 2000;
+    noiseSrc.connect(noiseFilter);
+    noiseFilter.connect(noiseGain);
+    noiseGain.connect(noteGain);
+    noiseSrc.start(now);
+  }
+  
+  activeNotes[noteName] = { oscillators, noteGain, filter, params, startTime: now };
+}
+
+function stopNote(noteName) {
+  const note = activeNotes[noteName];
+  if (!note) return;
+  
+  const now = audioCtx.currentTime;
+  const rel = note.params.release;
+  
+  note.noteGain.gain.cancelScheduledValues(now);
+  note.noteGain.gain.setValueAtTime(note.noteGain.gain.value, now);
+  note.noteGain.gain.exponentialRampToValueAtTime(0.001, now + rel);
+  
+  const oscs = note.oscillators;
+  oscs.forEach(osc => osc.stop(now + rel + 0.05));
+  
+  delete activeNotes[noteName];
+}
+
+function releaseNote(noteName) {
+  if (sustainOn) {
+    sustainedNotes.push(noteName);
+    // Visual: keep key pressed appearance handled separately
+    return;
+  }
+  stopNote(noteName);
+}
+
+function engageSustain() {
+  sustainOn = true;
+  document.getElementById('sustainBtn').classList.add('on');
+}
+
+function disengageSustain() {
+  sustainOn = false;
+  document.getElementById('sustainBtn').classList.remove('on');
+  sustainedNotes.forEach(n => stopNote(n));
+  sustainedNotes = [];
+}
+
+// ==================== 键盘布局 ====================
+// C3=48 to C6=84, 37 keys
+const WHITE_NOTES = ['C','D','E','F','G','A','B'];
+const BLACK_BETWEEN = {'C':'D','D':'E','F':'G','G':'A','A':'B'}; // black key after this white
+
+const KEYBOARD_MAP_LOWER = {
+  'z': 'octaveDown', 'x': 'octaveUp'
+};
+
+// Keyboard mapping: two rows
+// Lower row (C4 area): a=C4, w=C#4, s=D4, e=D#4, d=E4, f=F4, t=F#4, g=G4, y=G#4, h=A4, u=A#4, j=B4, k=C5, o=D5, l=E5, p=F5
+// We'll map 2 octaves from keyboard
+const KEY_MAP = {
+  'a': {note:'C', oct:4}, 'w': {note:'C#', oct:4},
+  's': {note:'D', oct:4}, 'e': {note:'D#', oct:4},
+  'd': {note:'E', oct:4},
+  'f': {note:'F', oct:4}, 't': {note:'F#', oct:4},
+  'g': {note:'G', oct:4}, 'y': {note:'G#', oct:4},
+  'h': {note:'A', oct:4}, 'u': {note:'A#', oct:4},
+  'j': {note:'B', oct:4},
+  'k': {note:'C', oct:5}, 'o': {note:'C#', oct:5},
+  'l': {note:'D', oct:5}, 'p': {note:'D#', oct:5},
+  ';': {note:'E', oct:5},
+  "'": {note:'F', oct:5},
+};
+
+const KEY_LABELS = {};
+for (const [key, val] of Object.entries(KEY_MAP)) {
+  KEY_LABELS[val.note + val.oct] = key.toUpperCase();
+}
+
+function buildPiano() {
+  const piano = document.getElementById('piano');
+  piano.innerHTML = '';
+  
+  // Count white keys from C3 to C6
+  const whiteKeysList = [];
+  const blackKeysList = [];
+  
+  for (let midi = 48; midi <= 84; midi++) {
+    const noteInOct = midi % 12;
+    const oct = Math.floor(midi / 12) - 1;
+    const noteName = NOTE_NAMES[noteInOct];
+    const fullName = noteName + oct;
+    
+    const isBlack = noteName.includes('#');
+    
+    if (!isBlack) {
+      whiteKeysList.push({ midi, name: fullName, noteName, oct });
+    } else {
+      blackKeysList.push({ midi, name: fullName, noteName, oct });
+    }
+  }
+  
+  const totalWhite = whiteKeysList.length;
+  const whiteWidth = 100 / totalWhite;
+  
+  // Create white keys
+  whiteKeysList.forEach((wk, idx) => {
+    const el = document.createElement('div');
+    el.className = 'white-key';
+    el.dataset.note = wk.name;
+    el.style.position = 'relative';
+    
+    const noteLabel = document.createElement('span');
+    noteLabel.className = 'note-name';
+    noteLabel.textContent = wk.name;
+    el.appendChild(noteLabel);
+    
+    const keyLabel = document.createElement('span');
+    keyLabel.className = 'key-bind';
+    const kl = KEY_LABELS[wk.name];
+    keyLabel.textContent = kl || '';
+    el.appendChild(keyLabel);
+    
+    piano.appendChild(el);
+  });
+  
+  // Position black keys
+  // Black key sits between two white keys
+  // We need to figure out position based on which white keys it's between
+  let whiteIdx = 0;
+  const

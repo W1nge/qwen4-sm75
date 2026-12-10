@@ -1,0 +1,1094 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Web Piano Studio</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:linear-gradient(135deg,#0d0d1a 0%,#1a1a2e 50%,#16213e 100%);color:#e0e0e0;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;overflow-x:hidden;user-select:none}
+#app{width:100%;max-width:1100px;padding:10px 15px 20px}
+header{text-align:center;padding:12px 0 8px}
+header h1{font-size:1.6em;background:linear-gradient(90deg,#00d4ff,#7b2ff7,#ff6b9d);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;letter-spacing:2px}
+header p{font-size:.75em;color:#666;margin-top:2px}
+.panel{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:12px 16px;margin-bottom:10px;backdrop-filter:blur(10px)}
+.controls-row{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center}
+.ctrl-group{display:flex;align-items:center;gap:6px;font-size:.8em}
+.ctrl-group label{color:#888;white-space:nowrap}
+select,button{background:rgba(255,255,255,.08);color:#ccc;border:1px solid rgba(255,255,255,.15);border-radius:6px;padding:5px 10px;font-size:.8em;cursor:pointer;transition:all .2s}
+select:hover,button:hover{background:rgba(255,255,255,.15);border-color:rgba(255,255,255,.3)}
+button.active{background:rgba(0,212,255,.2);border-color:#00d4ff;color:#00d4ff}
+button.rec-active{background:rgba(255,50,50,.3);border-color:#ff4444;color:#ff4444;animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.6}}
+input[type=range]{-webkit-appearance:none;appearance:none;width:80px;height:4px;background:rgba(255,255,255,.15);border-radius:2px;outline:none}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#00d4ff;cursor:pointer}
+.val-display{min-width:28px;text-align:center;color:#00d4ff;font-size:.75em}
+#viz-container{display:flex;gap:10px;margin-bottom:10px}
+#viz-container canvas{flex:1;border-radius:10px;background:rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.06)}
+#piano-wrapper{position:relative;padding:0 2px}
+#piano{position:relative;height:220px;margin:0 auto}
+.key{position:absolute;top:0;cursor:pointer;border-radius:0 0 5px 5px;transition:background .06s,box-shadow .06s,transform .04s}
+.key.white{background:linear-gradient(180deg,#f8f8f8 0%,#fff 15%,#f0f0f0 85%,#e8e8e8 100%);border:1px solid #999;border-top:none;z-index:1;box-shadow:0 4px 6px rgba(0,0,0,.3),inset 0 -1px 2px rgba(0,0,0,.05)}
+.key.white:hover{background:linear-gradient(180deg,#e8e8ff 0%,#f0f0ff 15%,#e0e0f0 100%)}
+.key.white.pressed{background:linear-gradient(180deg,#c8c8e8 0%,#d0d0f0 15%,#b8b8d8 100%);transform:translateY(2px);box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.key.white.highlight{background:linear-gradient(180deg,#ffeaa7 0%,#fff5cc 15%,#ffeaa7 100%);box-shadow:0 0 12px rgba(255,234,167,.5)}
+.key.black{background:linear-gradient(180deg,#333 0%,#1a1a1a 40%,#111 100%);border:1px solid #000;border-top:none;z-index:2;box-shadow:0 4px 8px rgba(0,0,0,.5),inset 0 -2px 4px rgba(0,0,0,.3);border-radius:0 0 4px 4px}
+.key.black:hover{background:linear-gradient(180deg,#444 0%,#2a2a2a 40%,#222 100%)}
+.key.black.pressed{background:linear-gradient(180deg,#222 0%,#1a1a2a 40%,#151520 100%);transform:translateY(2px);box-shadow:0 1px 4px rgba(0,0,0,.5)}
+.key.black.highlight{background:linear-gradient(180deg,#554400 0%,#443300 40%,#332200 100%);box-shadow:0 0 12px rgba(255,234,167,.4)}
+.key-label{position:absolute;bottom:6px;left:50%;transform:translateX(-50%);font-size:9px;color:#999;pointer-events:none;text-align:center;line-height:1.2}
+.key.black .key-label{color:#666;bottom:8px;font-size:8px}
+.kb-hint{position:absolute;bottom:22px;left:50%;transform:translateX(-50%);font-size:8px;color:#bbb;pointer-events:none;background:rgba(0,0,0,.15);padding:1px 4px;border-radius:3px;white-space:nowrap}
+.key.black .kb-hint{color:#888;bottom:26px;background:rgba(255,255,255,.08)}
+#songs-panel{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+#songs-panel button{padding:6px 14px;font-size:.8em}
+#status{text-align:center;font-size:.75em;color:#555;padding:4px;min-height:20px}
+#recording-indicator{display:none;position:fixed;top:15px;right:15px;background:rgba(255,0,0,.8);color:#fff;padding:6px 14px;border-radius:20px;font-size:.8em;z-index:100;animation:pulse 1s infinite}
+</style>
+</head>
+<body>
+<div id="recording-indicator">● REC</div>
+<div id="app">
+<header>
+<h1>🎹 Web Piano Studio</h1>
+<p>纯原生 Web Audio API 合成 · 3 个八度 · 鼠标/键盘/自动演奏</p>
+</header>
+
+<div class="panel">
+<div class="controls-row">
+<div class="ctrl-group">
+<label>音色</label>
+<select id="timbre-select">
+<option value="grand">🎹 三角钢琴</option>
+<option value="epiano">🎸 电钢琴</option>
+<option value="synth">🎛️ 合成器</option>
+</select>
+</div>
+<div class="ctrl-group">
+<label>音量</label>
+<input type="range" id="volume-slider" min="0" max="100" value="70">
+<span class="val-display" id="volume-val">70</span>
+</div>
+<div class="ctrl-group">
+<label>混响</label>
+<input type="range" id="reverb-slider" min="0" max="100" value="30">
+<span class="val-display" id="reverb-val">30</span>
+</div>
+<div class="ctrl-group">
+<label>八度</label>
+<button id="oct-down">◀</button>
+<span class="val-display" id="octave-val">0</span>
+<button id="oct-up">▶</button>
+</div>
+<div class="ctrl-group">
+<button id="sustain-btn">🦶 延音踏板</button>
+</div>
+</div>
+</div>
+
+<div class="panel">
+<div class="controls-row">
+<button id="record-btn">⏺ 录音</button>
+<button id="play-btn">▶ 回放</button>
+<button id="stop-btn">⏹ 停止</button>
+<span id="rec-status" style="font-size:.75em;color:#666"></span>
+</div>
+</div>
+
+<div id="viz-container">
+<canvas id="waveform-canvas" width="540" height="120"></canvas>
+<canvas id="spectrum-canvas" width="540" height="120"></canvas>
+</div>
+
+<div class="panel" id="piano-wrapper">
+<div id="piano"></div>
+</div>
+
+<div class="panel">
+<div id="songs-panel">
+<button data-song="twinkle">⭐ 小星星</button>
+<button data-song="ode">🎵 欢乐颂</button>
+<button data-song="canon">💕 卡农片段</button>
+<button id="stop-song-btn">⏹ 停止演奏</button>
+</div>
+</div>
+
+<div id="status">点击琴键或使用键盘演奏 | 空格键=延音踏板 | 按任意键开始</div>
+</div>
+
+<script>
+// ==================== CONSTANTS ====================
+const WHITE_W = 30, BLACK_W = 18, KEY_H = 210, BLACK_H = 130;
+const START_MIDI = 48, END_MIDI = 84; // C3 to C6
+
+const KEYBOARD_MAP = {
+  'z':48,'s':49,'x':50,'d':51,'c':52,'v':53,'g':54,'b':55,'h':56,'n':57,'j':58,
+  'm':59,',':60,'l':61,'.':62,';':63,'/':64,
+  'q':65,'2':66,'w':67,'3':68,'e':69,'r':70,'5':71,'t':72,'y':73,'7':74,
+  'u':75,'i':76,'9':77,'o':78,'0':79,'p':80,'[':81,"'":82
+};
+
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const WHITE_OFFSETS = [0,2,4,5,7,9,11]; // semitones from C for each white key type
+
+// ==================== AUDIO ENGINE ====================
+class AudioEngine {
+  constructor() {
+    this.ctx = null;
+    this.masterGain = null;
+    this.dryGain = null;
+    this.wetGain = null;
+    this.convolver = null;
+    this.analyser = null;
+    this.activeNotes = new Map(); // midi -> {oscillators, gainNode, startTime}
+    this.sustain = false;
+    this.sustainedNotes = new Set();
+    this.volume = 0.7;
+    this.reverbMix = 0.3;
+    this.timbre = 'grand';
+    this.initialized = false;
+  }
+
+  init() {
+    if (this.initialized) return;
+    this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    
+    this.masterGain = this.ctx.createGain();
+    this.masterGain.gain.value = this.volume;
+    
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 8192;
+    this.analyser.smoothingTimeConstant = 0.8;
+    
+    this.dryGain = this.ctx.createGain();
+    this.dryGain.gain.value = 1 - this.reverbMix;
+    this.wetGain = this.ctx.createGain();
+    this.wetGain.gain.value = this.reverbMix;
+    
+    this.convolver = this.ctx.createConvolver();
+    this.convolver.buffer = this.createReverbIR(2.5, 2.5);
+    
+    // Routing: source -> masterGain -> analyser -> dryGain -> destination
+    //                                   -> wetGain -> convolver -> destination
+    this.masterGain.connect(this.analyser);
+    this.analyser.connect(this.dryGain);
+    this.analyser.connect(this.wetGain);
+    this.dryGain.connect(this.ctx.destination);
+    this.wetGain.connect(this.convolver);
+    this.convolver.connect(this.ctx.destination);
+    
+    this.initialized = true;
+  }
+
+  createReverbIR(duration, decay) {
+    const sr = this.ctx.sampleRate;
+    const len = sr * duration;
+    const ir = this.ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = ir.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+      }
+    }
+    return ir;
+  }
+
+  setVolume(v) {
+    this.volume = v;
+    if (this.masterGain) this.masterGain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.05);
+  }
+
+  setReverb(v) {
+    this.reverbMix = v;
+    if (this.dryGain) this.dryGain.gain.setTargetAtTime(1 - v, this.ctx.currentTime, 0.05);
+    if (this.wetGain) this.wetGain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.05);
+  }
+
+  setTimbre(t) { this.timbre = t; }
+
+  setSustain(on) {
+    this.sustain = on;
+    if (!on) {
+      // Release all sustained notes
+      for (const midi of this.sustainedNotes) {
+        this.releaseNote(midi);
+      }
+      this.sustainedNotes.clear();
+    }
+  }
+
+  noteOn(midi, velocity = 0.8) {
+    this.init();
+    if (this.ctx.state === 'suspended') this.ctx.resume();
+    
+    // Release existing note on same pitch
+    if (this.activeNotes.has(midi)) {
+      this.releaseNote(midi);
+    }
+    
+    const freq = 440 * Math.pow(2, (midi - 69) / 12);
+    const now = this.ctx.currentTime;
+    
+    const noteGain = this.ctx.createGain();
+    noteGain.gain.setValueAtTime(0, now);
+    noteGain.connect(this.masterGain);
+    
+    const oscillators = [];
+    const filters = [];
+    
+    if (this.timbre === 'grand') {
+      this.createGrandPiano(oscillators, filters, noteGain, freq, velocity, now);
+    } else if (this.timbre === 'epiano') {
+      this.createEPiano(oscillators, filters, noteGain, freq, velocity, now);
+    } else {
+      this.createSynth(oscillators, filters, noteGain, freq, velocity, now);
+    }
+    
+    // Hammer transient noise
+    this.addTransient(noteGain, freq, velocity, now, this.timbre);
+    
+    this.activeNotes.set(midi, { oscillators, gainNode: noteGain, startTime: now, filters });
+  }
+
+  createGrandPiano(oscs, filters, outGain, freq, vel, now) {
+    const harmonics = [
+      { mult: 0.5, amp: 0.12, type: 'sine' },
+      { mult: 1, amp: 0.45, type: 'sine' },
+      { mult: 2, amp: 0.22, type: 'sine' },
+      { mult: 3, amp: 0.12, type: 'sine' },
+      { mult: 4, amp: 0.07, type: 'sine' },
+      { mult: 5, amp: 0.04, type: 'sine' },
+      { mult: 6, amp: 0.025, type: 'sine' },
+      { mult: 7, amp: 0.015, type: 'sine' },
+      { mult: 8, amp: 0.01, type: 'sine' },
+      { mult: 9, amp: 0.006, type: 'sine' },
+      { mult: 10, amp: 0.004, type: 'sine' },
+      { mult: 12, amp: 0.002, type: 'sine' },
+    ];
+    
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(Math.min(freq * 12, 16000), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(freq * 2.5, 400), now + 1.5);
+    filter.Q.value = 0.7;
+    filter.connect(outGain);
+    filters.push(filter);
+    
+    // ADSR for grand piano
+    const peak = vel * 0.35;
+    outGain.gain.setValueAtTime(0, now);
+    outGain.gain.linearRampToValueAtTime(peak, now + 0.005);
+    outGain.gain.exponentialRampToValueAtTime(peak * 0.4, now + 0.15);
+    outGain.gain.exponentialRampToValueAtTime(peak * 0.15, now + 1.0);
+    outGain.gain.exponentialRampToValueAtTime(0.001, now + 5);
+    
+    for (const h of harmonics) {
+      const f = freq * h.mult;
+      if (f > 20000) continue;
+      const osc = this.ctx.createOscillator();
+      osc.type = h.type;
+      osc.frequency.setValueAtTime(f, now);
+      // Slight detune for richness
+      if (h.mult > 1) osc.detune.setValueAtTime((Math.random() - 0.5) * 4, now);
+      
+      const hGain = this.ctx.createGain();
+      hGain.gain.setValueAtTime(h.amp * vel, now);
+      // Higher harmonics decay faster
+      const decayTime = 5 / (1 + h.mult * 0.3);
+      hGain.gain.exponentialRampToValueAtTime(0.001, now + decayTime);
+      
+      osc.connect(hGain);
+      hGain.connect(filter);
+      osc.start(now);
+      osc.stop(now + 6);
+      oscs.push(osc);
+    }
+  }
+
+  createEPiano(oscs, filters, outGain, freq, vel, now) {
+    // FM synthesis for electric piano
+    const carrier = this.ctx.createOscillator();
+    carrier.type = 'sine';
+    carrier.frequency.setValueAtTime(freq, now);
+    
+    const modulator = this.ctx.createOscillator();
+    modulator.type = 'sine';
+    modulator.frequency.setValueAtTime(freq * 2, now); // 2x for bell-like
+    
+    const modGain = this.ctx.createGain();
+    const modPeak = freq * 3 * vel;
+    modGain.gain.setValueAtTime(modPeak, now);
+    modGain.gain.exponentialRampToValueAtTime(freq * 0.5, now + 0.3);
+    modGain.gain.exponentialRampToValueAtTime(0.1, now + 1.5);
+    
+    modulator.connect(modGain);
+    modGain.connect(carrier.frequency);
+    
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(Math.min(freq * 8, 12000), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.5, 300), now + 2);
+    filter.Q.value = 1;
+    filter.connect(outGain);
+    filters.push(filter);
+    
+    // Add a subtle second harmonic
+    const osc2 = this.ctx.createOscillator();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(freq * 2, now);
+    const g2 = this.ctx.createGain();
+    g2.gain.setValueAtTime(vel * 0.08, now);
+    g2.gain.exponentialRampToValueAtTime(0.001, now + 2);
+    osc2.connect(g2);
+    g2.connect(filter);
+    osc2.start(now);
+    osc2.stop(now + 5);
+    oscs.push(osc2);
+    
+    const peak = vel * 0.4;
+    outGain.gain.setValueAtTime(0, now);
+    outGain.gain.linearRampToValueAtTime(peak, now + 0.008);
+    outGain.gain.exponentialRampToValueAtTime(peak * 0.5, now + 0.2);
+    outGain.gain.exponentialRampToValueAtTime(peak * 0.15, now + 1.5);
+    outGain.gain.exponentialRampToValueAtTime(0.001, now + 5);
+    
+    carrier.connect(filter);
+    carrier.start(now);
+    carrier.stop(now + 5);
+    modulator.start(now);
+    modulator.stop(now + 5);
+    oscs.push(carrier, modulator);
+  }
+
+  createSynth(oscs, filters, outGain, freq, vel, now) {
+    const waveforms = ['sawtooth', 'square', 'triangle', 'sine'];
+    const amps = [0.2, 0.08, 0.15, 0.3];
+    
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(Math.min(freq * 10, 14000), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.2, 200), now + 2.5);
+    filter.Q.value = 2;
+    filter.connect(outGain);
+    filters.push(filter);
+    
+    // ADSR with sustain
+    const peak = vel * 0.25;
+    outGain.gain.setValueAtTime(0, now);
+    outGain.gain.linearRampToValueAtTime(peak, now + 0.02);
+    outGain.gain.linearRampToValueAtTime(peak * 0.7, now + 0.15);
+    // Sustain - hold until release
+    outGain.gain.setValueAtTime(peak * 0.7, now + 3);
+    outGain.gain.exponentialRampToValueAtTime(0.001, now + 5);
+    
+    for (let i = 0; i < waveforms.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = waveforms[i];
+      osc.frequency.setValueAtTime(freq, now);
+      osc.detune.setValueAtTime((i - 1.5) * 7, now); // slight detune for thickness
+      
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(amps[i] * vel, now);
+      
+      osc.connect(g);
+      g.connect(filter);
+      osc.start(now);
+      osc.stop(now + 6);
+      oscs.push(osc);
+    }
+  }
+
+  addTransient(outGain, freq, vel, now, timbre) {
+    const bufSize = Math.floor(this.ctx.sampleRate * 0.04);
+    const buf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < bufSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufSize * 0.15));
+    }
+    
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = buf;
+    
+    const noiseFilter = this.ctx.createBiquadFilter();
+    noiseFilter.type = 'bandpass';
+    noiseFilter.frequency.value = Math.min(freq * 4, 8000);
+    noiseFilter.Q.value = 1.5;
+    
+    const noiseGain = this.ctx.createGain();
+    const noiseAmp = timbre === 'grand' ? 0.15 : timbre === 'epiano' ? 0.08 : 0.05;
+    noiseGain.gain.setValueAtTime(noiseAmp * vel, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.03);
+    
+    noise.connect(noiseFilter);
+    noiseFilter.connect(noiseGain);
+    noiseGain.connect(outGain);
+    noise.start(now);
+    noise.stop(now + 0.05);
+  }
+
+  releaseNote(midi) {
+    const note = this.activeNotes.get(midi);
+    if (!note) return;
+    
+    const now = this.ctx.currentTime;
+    const g = note.gainNode.gain;
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(g.value, now);
+    g.exponentialRampToValueAtTime(0.001, now + 0.3);
+    
+    for (const osc of note.oscillators) {
+      try { osc.stop(now + 0.4); } catch(e) {}
+    }
+    
+    this.activeNotes.delete(midi);
+  }
+
+  noteOff(midi) {
+    if (this.sustain) {
+      this.sustainedNotes.add(midi);
+      return;
+    }
+    this.releaseNote(midi);
+  }
+
+  allNotesOff() {
+    for (const [midi] of this.activeNotes) {
+      this.releaseNote(midi);
+    }
+    this.activeNotes.clear();
+    this.sustainedNotes.clear();
+  }
+}
+
+// ==================== PIANO ====================
+class Piano {
+  constructor(audioEngine) {
+    this.audio = audioEngine;
+    this.container = document.getElementById('piano');
+    this.keys = new Map(); // midi -> element
+    this.octaveShift = 0;
+    this.isMouseDown = false;
+    this.lastMidi = null;
+    this.buildKeys();
+    this.setupMouseEvents();
+    this.updateWidth();
+  }
+
+  buildKeys() {
+    this.container.innerHTML = '';
+    let whiteIndex = 0;
+    
+    for (let midi = START_MIDI; midi <= END_MIDI; midi++) {
+      const noteInOctave = midi % 12;
+      const isBlack = [1,3,6,8,10].includes(noteInOctave);
+      const el = document.createElement('div');
+      el.className = `key ${isBlack ? 'black' : 'white'}`;
+      el.dataset.midi = midi;
+      
+      const octave = Math.floor(midi / 12) - 1;
+      const noteName = NOTE_NAMES[noteInOctave];
+      
+      if (!isBlack) {
+        el.style.left = (whiteIndex * WHITE_W) + 'px';
+        el.style.width = (WHITE_W - 2) + 'px';
+        el.style.height = KEY_H + 'px';
+        whiteIndex++;
+      } else {
+        // Position black key relative to previous white key
+        const prevWhiteLeft = (whiteIndex - 1) * WHITE_W;
+        el.style.left = (prevWhiteLeft + WHITE_W - BLACK_W / 2 - 1) + 'px';
+        el.style.width = BLACK_W + 'px';
+        el.style.height = BLACK_H + 'px';
+      }
+      
+      // Note label
+      const label = document.createElement('div');
+      label.className = 'key-label';
+      label.textContent = noteName + octave;
+      el.appendChild(label);
+      
+      // Keyboard hint
+      const hint = this.getKeyHint(midi);
+      if (hint) {
+        const hintEl = document.createElement('div');
+        hintEl.className = 'kb-hint';
+        hintEl.textContent = hint;
+        el.appendChild(hintEl);
+      }
+      
+      this.container.appendChild(el);
+      this.keys.set(midi, el);
+    }
+    
+    this.container.style.width = (whiteIndex * WHITE_W) + 'px';
+  }
+
+  getKeyHint(midi) {
+    for (const [key, m] of Object.entries(KEYBOARD_MAP)) {
+      if (m === midi) return key.toUpperCase();
+    }
+    return null;
+  }
+
+  updateWidth() {
+    const totalWhite = this.keys.size;
+    let whiteCount = 0;
+    for (let midi = START_MIDI; midi <= END_MIDI; midi++) {
+      if (![1,3,6,8,10].includes(midi % 12)) whiteCount++;
+    }
+    this.container.style.width = (whiteCount * WHITE_W) + 'px';
+    this.container.style.margin = '0 auto';
+  }
+
+  setupMouseEvents() {
+    const self = this;
+    
+    this.container.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      self.isMouseDown = true;
+      const key = e.target.closest('.key');
+      if (key) {
+        const midi = parseInt(key.dataset.midi);
+        self.playNote(midi);
+        self.lastMidi = midi;
+      }
+    });
+    
+    this.container.addEventListener('mousemove', (e) => {
+      if (!self.isMouseDown) return;
+      const key = e.target.closest('.key');
+      if (key) {
+        const midi = parseInt(key.dataset.midi);
+        if (midi !== self.lastMidi) {
+          if (self.lastMidi !== null) self.stopNote(self.lastMidi);
+          self.playNote(midi);
+          self.lastMidi = midi;
+        }
+      }
+    });
+    
+    document.addEventListener('mouseup', () => {
+      if (self.isMouseDown && self.lastMidi !== null) {
+        self.stopNote(self.lastMidi);
+        self.lastMidi = null;
+      }
+      self.isMouseDown = false;
+    });
+    
+    // Touch support
+    this.container.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      for (const touch of e.changedTouches) {
+        const key = document.elementFromPoint(touch.clientX, touch.clientY)?.closest('.key');
+        if (key) {
+          const midi = parseInt(key.dataset.midi);
+          self.playNote(midi);
+        }
+      }
+    }, { passive: false });
+    
+    this.container.addEventListener('touchend', (e) => {
+      e.preventDefault();
+      // Release all currently pressed notes on touch end
+      for (const touch of e.changedTouches) {
+        const key = document.elementFromPoint(touch.clientX, touch.clientY)?.closest('.key');
+        if (key) {
+          const midi = parseInt(key.dataset.midi);
+          self.stopNote(midi);
+        }
+      }
+    });
+  }
+
+  playNote(midi) {
+    const shifted = midi + this.octaveShift * 12;
+    if (shifted < 0 || shifted > 127) return;
+    this.audio.noteOn(shifted);
+    const el = this.keys.get(midi);
+    if (el) el.classList.add('pressed');
+    Recorder.onNoteOn(midi);
+  }
+
+  stopNote(midi) {
+    const shifted = midi + this.octaveShift * 12;
+    this.audio.noteOff(shifted);
+    const el = this.keys.get(midi);
+    if (el) el.classList.remove('pressed');
+    Recorder.onNoteOff(midi);
+  }
+
+  pressKey(midi) {
+    const el = this.keys.get(midi);
+    if (el) el.classList.add('pressed');
+    this.playNote(midi);
+  }
+
+  releaseKey(midi) {
+    const el = this.keys.get(midi);
+    if (el) el.classList.remove('pressed');
+    this.stopNote(midi);
+  }
+
+  highlightKey(midi, on) {
+    const el = this.keys.get(midi);
+    if (el) {
+      if (on) el.classList.add('highlight');
+      else el.classList.remove('highlight');
+    }
+  }
+
+  clearHighlights() {
+    this.keys.forEach(el => el.classList.remove('highlight'));
+  }
+}
+
+// ==================== RECORDER ====================
+const Recorder = {
+  isRecording: false,
+  isPlaying: false,
+  events: [],
+  startTime: 0,
+  playTimeouts: [],
+
+  onNoteOn(midi) {
+    if (!this.isRecording) return;
+    const now = performance.now() - this.startTime;
+    this.events.push({ type: 'on', midi, time: now });
+  },
+
+  onNoteOff(midi) {
+    if (!this.isRecording) return;
+    const now = performance.now() - this.startTime;
+    this.events.push({ type: 'off', midi, time: now });
+  },
+
+  start() {
+    this.isRecording = true;
+    this.events = [];
+    this.startTime = performance.now();
+    document.getElementById('record-btn').classList.add('rec-active');
+    document.getElementById('record-btn').textContent = '⏹ 停止录音';
+    document.getElementById('recording-indicator').style.display = 'block';
+    document.getElementById('rec-status').textContent = '录音中...';
+  },
+
+  stop() {
+    this.isRecording = false;
+    document.getElementById('record-btn').classList.remove('rec-active');
+    document.getElementById('record-btn').textContent = '⏺ 录音';
+    document.getElementById('recording-indicator').style.display = 'none';
+    document.getElementById('rec-status').textContent = `已录制 ${this.events.length} 个事件`;
+  },
+
+  play(piano) {
+    if (this.events.length === 0) return;
+    this.stopPlayback();
+    this.isPlaying = true;
+    document.getElementById('rec-status').textContent = '回放中...';
+    
+    for (const evt of this.events) {
+      const t = setTimeout(() => {
+        if (!this.isPlaying) return;
+        if (evt.type === 'on') {
+          piano.playNote(evt.midi);
+          piano.highlightKey(evt.midi, true);
+        } else {
+          piano.stopNote(evt.midi);
+          piano.highlightKey(evt.midi, false);
+        }
+      }, evt.time);
+      this.playTimeouts.push(t);
+    }
+    
+    const lastTime = this.events[this.events.length - 1].time;
+    const endT = setTimeout(() => {
+      this.isPlaying = false;
+      document.getElementById('rec-status').textContent = '回放完成';
+      piano.clearHighlights();
+    }, lastTime + 500);
+    this.playTimeouts.push(endT);
+  },
+
+  stopPlayback() {
+    this.isPlaying = false;
+    for (const t of this.playTimeouts) clearTimeout(t);
+    this.playTimeouts = [];
+  }
+};
+
+// ==================== SONGS ====================
+const SONGS = {
+  twinkle: {
+    name: '小星星',
+    tempo: 500,
+    notes: [
+      // Twinkle Twinkle Little Star in C major
+      [60,1],[60,1],[67,1],[67,1],[69,1],[69,1],[67,2], // C C G G A A G-
+      [65,1],[65,1],[64,1],[64,1],[62,1],[62,1],[60,2], // F F E E D D C-
+      [67,1],[67,1],[65,1],[65,1],[64,1],[64,1],[62,2], // G G F F E E D-
+      [67,1],[67,1],[65,1],[65,1],[64,1],[64,1],[62,2], // G G F F E E D-
+      [60,1],[60,1],[67,1],[67,1],[69,1],[69,1],[67,2], // C C G G A A G-
+      [65,1],[65,1],[64,1],[64,1],[62,1],[62,1],[60,2], // F F E E D D C-
+    ]
+  },
+  ode: {
+    name: '欢乐颂',
+    tempo: 450,
+    notes: [
+      // Ode to Joy in C major
+      [64,1],[64,1],[65,1],[67,1], // E E F G
+      [67,1],[65,1],[64,1],[62,1], // G F E D
+      [60,1],[60,1],[62,1],[64,1], // C C D E
+      [64,1.5],[62,0.5],[62,2],   // E. D D-
+      [64,1],[64,1],[65,1],[67,1], // E E F G
+      [67,1],[65,1],[64,1],[62,1], // G F E D
+      [60,1],[60,1],[62,1],[64,1], // C C D E
+      [62,1.5],[60,0.5],[60,2],   // D. C C-
+      [62,1],[62,1],[64,1],[60,1], // D D E C
+      [62,1],[64,1.5],[60,0.5],[62,1], // D E. C D
+      [60,1],[64,1.5],[62,0.5],[60,1], // C E. D C
+      [64,1],[62,1],[60,1],[62,1], // E D C D  (simplified ending)
+      [60,3]                       // C-
+    ]
+  },
+  canon: {
+    name: '卡农片段',
+    tempo: 400,
+    notes: [
+      // Canon in D - simplified melody (key of C for easier playing)
+      [64,2],[62,2],   // E D (half notes)
+      [60,2],[62,2],   // C D
+      [64,2],[62,2],   // E D
+      [64,1],[65,1],[64,1],[62,1], // E F E D
+      [60,2],[62,2],   // C D
+      [64,2],[62,2],   // E D
+      [60,1],[62,1],[64,1],[65,1], // C D E F
+      [64,2],[62,2],   // E D
+      [60,2],[59,2],   // C B
+      [60,1],[62,1],[64,1],[62,1], // C D E D
+      [60,4]           // C-
+    ]
+  }
+};
+
+// ==================== VISUALIZER ====================
+class Visualizer {
+  constructor(audioEngine) {
+    this.audio = audioEngine;
+    this.waveCanvas = document.getElementById('waveform-canvas');
+    this.specCanvas = document.getElementById('spectrum-canvas');
+    this.waveCtx = this.waveCanvas.getContext('2d');
+    this.specCtx = this.specCanvas.getContext('2d');
+    this.animId = null;
+    this.start();
+  }
+
+  resize() {
+    const rect1 = this.waveCanvas.parentElement.getBoundingClientRect();
+    // Keep canvas sizes reasonable
+  }
+
+  start() {
+    const draw = () => {
+      this.animId = requestAnimationFrame(draw);
+      if (!this.audio.initialized) {
+        this.drawIdle();
+        return;
+      }
+      this.drawWaveform();
+      this.drawSpectrum();
+    };
+    draw();
+  }
+
+  drawIdle() {
+    const w = this.waveCanvas.width, h = this.waveCanvas.height;
+    this.waveCtx.fillStyle = 'rgba(0,0,0,0.3)';
+    this.waveCtx.fillRect(0, 0, w, h);
+    this.waveCtx.strokeStyle = '#333';
+    this.waveCtx.beginPath();
+    this.waveCtx.moveTo(0, h/2);
+    this.waveCtx.lineTo(w, h/2);
+    this.waveCtx.stroke();
+    
+    const w2 = this.specCanvas.width, h2 = this.specCanvas.height;
+    this.specCtx.fillStyle = 'rgba(0,0,0,0.3)';
+    this.specCtx.fillRect(0, 0, w2, h2);
+  }
+
+  drawWaveform() {
+    const analyser = this.audio.analyser;
+    const bufLen = analyser.fftSize;
+    const data = new Uint8Array(bufLen);
+    analyser.getByteTimeDomainData(data);
+    
+    const w = this.waveCanvas.width;
+    const h = this.waveCanvas.height;
+    const ctx = this.waveCtx;
+    
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(0, 0, w, h);
+    
+    // Center line
+    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.beginPath();
+    ctx.moveTo(0, h/2);
+    ctx.lineTo(w, h/2);
+    ctx.stroke();
+    
+    // Waveform
+    const gradient = ctx.createLinearGradient(0, 0, w, 0);
+    gradient.addColorStop(0, '#00d4ff');
+    gradient.addColorStop(0.5, '#7b2ff7');
+    gradient.addColorStop(1, '#ff6b9d');
+    
+    ctx.strokeStyle = gradient;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    
+    const sliceW = w / bufLen;
+    for (let i = 0; i < bufLen; i++) {
+      const v = data[i] / 128.0;
+      const y = (v * h / 2);
+      if (i === 0) ctx.moveTo(0, y);
+      else ctx.lineTo(i * sliceW, y);
+    }
+    ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+
+  drawSpectrum() {
+    const analyser = this.audio.analyser;
+    const bufLen = analyser.frequencyBinCount;
+    const data = new Uint8Array(bufLen);
+    analyser.getByteFrequencyData(data);
+    
+    const w = this.specCanvas.width;
+    const h = this.specCanvas.height;
+    const ctx = this.specCtx;
+    
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(0, 0, w, h);
+    
+    const barCount = 128;
+    const barW = w / barCount;
+    const step = Math.floor(bufLen / barCount);
+    
+    for (let i = 0; i < barCount; i++) {
+      let sum = 0;
+      for (let j = 0; j < step; j++) {
+        sum += data[i * step + j];
+      }
+      const avg = sum / step;
+      const barH = (avg / 255) * h;
+      
+      const hue = (i / barCount) * 200 + 180; // cyan to purple range
+      ctx.fillStyle = `hsla(${hue}, 80%, 60%, 0.8)`;
+      ctx.fillRect(i * barW, h - barH, barW - 1, barH);
+    }
+  }
+}
+
+// ==================== SONG PLAYER ====================
+class SongPlayer {
+  constructor(piano) {
+    this.piano = piano;
+    this.isPlaying = false;
+    this.timeouts = [];
+    this.currentSong = null;
+  }
+
+  play(songKey) {
+    this.stop();
+    const song = SONGS[songKey];
+    if (!song) return;
+    
+    this.isPlaying = true;
+    this.currentSong = songKey;
+    this.piano.clearHighlights();
+    
+    let time = 0;
+    const tempo = song.tempo;
+    
+    for (const [midi, beats] of song.notes) {
+      const duration = beats * tempo;
+      const startTime = time;
+      
+      // Highlight
+      const hlTimeout = setTimeout(() => {
+        if (!this.isPlaying) return;
+        this.piano.highlightKey(midi, true);
+        this.piano.playNote(midi);
+      }, startTime);
+      this.timeouts.push(hlTimeout);
+      
+      // Unhighlight and stop
+      const offTimeout = setTimeout(() => {
+        if (!this.isPlaying) return;
+        this.piano.highlightKey(midi, false);
+        this.piano.stopNote(midi);
+      }, startTime + duration * 0.85);
+      this.timeouts.push(offTimeout);
+      
+      time += duration;
+    }
+    
+    // End
+    const endTimeout = setTimeout(() => {
+      this.isPlaying = false;
+      this.piano.clearHighlights();
+      this.currentSong = null;
+    }, time + 200);
+    this.timeouts.push(endTimeout);
+  }
+
+  stop() {
+    this.isPlaying = false;
+    for (const t of this.timeouts) clearTimeout(t);
+    this.timeouts = [];
+    this.piano.clearHighlights();
+    this.currentSong = null;
+  }
+}
+
+// ==================== MAIN APP ====================
+const audio = new AudioEngine();
+const piano = new Piano(audio);
+const visualizer = new Visualizer(audio);
+const songPlayer = new SongPlayer(piano);
+
+// Keyboard state
+const pressedKeys = new Set();
+
+// ==================== KEYBOARD INPUT ====================
+document.addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  
+  // Sustain pedal
+  if (e.code === 'Space') {
+    e.preventDefault();
+    audio.setSustain(true);
+    document.getElementById('sustain-btn').classList.add('active');
+    return;
+  }
+  
+  const key = e.key.toLowerCase();
+  if (KEYBOARD_MAP[key] !== undefined && !pressedKeys.has(key)) {
+    e.preventDefault();
+    pressedKeys.add(key);
+    piano.pressKey(KEYBOARD_MAP[key]);
+  }
+});
+
+document.addEventListener('keyup', (e) => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    audio.setSustain(false);
+    document.getElementById('sustain-btn').classList.remove('active');
+    return;
+  }
+  
+  const key = e.key.toLowerCase();
+  if (KEYBOARD_MAP[key] !== undefined) {
+    pressedKeys.delete(key);
+    piano.releaseKey(KEYBOARD_MAP[key]);
+  }
+});
+
+// ==================== UI CONTROLS ====================
+// Timbre
+document.getElementById('timbre-select').addEventListener('change', (e) => {
+  audio.setTimbre(e.target.value);
+});
+
+// Volume
+document.getElementById('volume-slider').addEventListener('input', (e) => {
+  const v = parseInt(e.target.value);
+  document.getElementById('volume-val').textContent = v;
+  audio.setVolume(v / 100);
+});
+
+// Reverb
+document.getElementById('reverb-slider').addEventListener('input', (e) => {
+  const v = parseInt(e.target.value);
+  document.getElementById('reverb-val').textContent = v;
+  audio.setReverb(v / 100);
+});
+
+// Octave
+document.getElementById('oct-down').addEventListener('click', () => {
+  if (piano.octaveShift > -2) {
+    piano.octaveShift--;
+    document.getElementById('octave-val').textContent = piano.octaveShift;
+  }
+});
+document.getElementById('oct-up').addEventListener('click', () => {
+  if (piano.octaveShift < 2) {
+    piano.octaveShift++;
+    document.getElementById('octave-val').textContent = piano.octaveShift;
+  }
+});
+
+// Sustain button
+document.getElementById('sustain-btn').addEventListener('click', () => {
+  const btn = document.getElementById('sustain-btn');
+  const isOn = !btn.classList.contains('active');
+  audio.setSustain(isOn);
+  btn.classList.toggle('active');
+});
+
+// Record
+document.getElementById('record-btn').addEventListener('click', () => {
+  if (Recorder.isRecording) {
+    Recorder.stop();
+  } else {
+    Recorder.start();
+  }
+});
+
+// Playback
+document.getElementById('play-btn').addEventListener('click', () => {
+  Recorder.play(piano);
+});
+
+// Stop
+document.getElementById('stop-btn').addEventListener('click', () => {
+  Recorder.stopPlayback();
+  Recorder.stop();
+  songPlayer.stop();
+  audio.allNotesOff();
+  piano.clearHighlights();
+  document.getElementById('rec-status').textContent = '';
+});
+
+// Songs
+document.querySelectorAll('[data-song]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const songKey = btn.dataset.song;
+    if (songPlayer.currentSong === songKey) {
+      songPlayer.stop();
+    } else {
+      songPlayer.play(songKey);
+    }
+  });
+});
+
+document.getElementById('stop-song-btn').addEventListener('click', () => {
+  songPlayer.stop();
+});
+
+// ==================== RESPONSIVE ====================
+function resizeCanvases() {
+  const container = document.getElementById('viz-container');
+  const w = Math.floor((container.clientWidth - 10) / 2);
+  document.getElementById('waveform-canvas').width = Math.max(w, 200);
+  document.getElementById('spectrum-canvas').width = Math.max(w, 200);
+}
+window.addEventListener('resize', resizeCanvases);
+resizeCanvases();
+
+// ==================== INIT ====================
+document.getElementById('status').textContent = '🎹 准备就绪 — 点击琴键或按键盘按键开始演奏！';
+</script>
+</body>
+</html>

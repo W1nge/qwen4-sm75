@@ -1,0 +1,767 @@
+{
+  "prompt_tokens": 249,
+  "qwen4_sm75_lossless": {
+    "hybrid": {
+      "n_tokens": 5500,
+      "ttft_ms": 311.1,
+      "decode_sec": 28.26,
+      "total_sec": 28.57,
+      "decode_tps": 194.6,
+      "think_phase": {
+        "tokens": 3048,
+        "sec": 17.28,
+        "tok_s": 176.4
+      },
+      "code_phase": {
+        "tokens": 2451,
+        "sec": 10.98,
+        "tok_s": 223.2
+      },
+      "segments_1k": [
+        {
+          "range": "0-1000",
+          "tokens": 1000,
+          "tok_s": 170.5,
+          "max_gap_ms": 27.03,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "1000-2000",
+          "tokens": 1000,
+          "tok_s": 185.9,
+          "max_gap_ms": 22.57,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "2000-3000",
+          "tokens": 1000,
+          "tok_s": 177.3,
+          "max_gap_ms": 23.18,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "3000-4000",
+          "tokens": 1000,
+          "tok_s": 211.1,
+          "max_gap_ms": 23.71,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "4000-5000",
+          "tokens": 1000,
+          "tok_s": 227.0,
+          "max_gap_ms": 24.27,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "5000-5499",
+          "tokens": 499,
+          "tok_s": 223.3,
+          "max_gap_ms": 24.44,
+          "gt50": 0,
+          "gt100": 0
+        }
+      ],
+      "round_count_obs": 1776,
+      "gap_p50_ms": 16.42,
+      "gap_p95_ms": 21.08,
+      "gap_p99_ms": 23.77,
+      "max_gap_ms": 27.03,
+      "gt50": 0,
+      "gt100": 0,
+      "engine_stats": {
+        "n_gen": 5500,
+        "pp_ms": 310.625,
+        "gen_ms": 28260.27,
+        "tok_s": 194.58,
+        "rounds": 1776,
+        "avg_acc": 3.096,
+        "draft_ms": 3390.774,
+        "ver_ms": 24824.665,
+        "ple_ms": 28.6422,
+        "max_gap_ms": 27.009,
+        "gt20": 104,
+        "gt50": 0,
+        "gt100": 0,
+        "df2_rounds": 1609,
+        "cur_rounds": 167,
+        "t1_rounds": 0
+      },
+      "temp_c": 57,
+      "vram_free_mib": 402
+    },
+    "dflash2": {
+      "n_tokens": 5500,
+      "ttft_ms": 314.6,
+      "decode_sec": 29.47,
+      "total_sec": 29.79,
+      "decode_tps": 186.6,
+      "think_phase": null,
+      "code_phase": null,
+      "segments_1k": [
+        {
+          "range": "0-1000",
+          "tokens": 1000,
+          "tok_s": 169.6,
+          "max_gap_ms": 18.06,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "1000-2000",
+          "tokens": 1000,
+          "tok_s": 172.0,
+          "max_gap_ms": 18.74,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "2000-3000",
+          "tokens": 1000,
+          "tok_s": 186.7,
+          "max_gap_ms": 19.17,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "3000-4000",
+          "tokens": 1000,
+          "tok_s": 154.2,
+          "max_gap_ms": 19.94,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "4000-5000",
+          "tokens": 1000,
+          "tok_s": 247.2,
+          "max_gap_ms": 20.68,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "5000-5499",
+          "tokens": 499,
+          "tok_s": 266.1,
+          "max_gap_ms": 20.92,
+          "gt50": 0,
+          "gt100": 0
+        }
+      ],
+      "round_count_obs": 1911,
+      "gap_p50_ms": 15.71,
+      "gap_p95_ms": 18.82,
+      "gap_p99_ms": 19.88,
+      "max_gap_ms": 20.92,
+      "gt50": 0,
+      "gt100": 0,
+      "engine_stats": {
+        "n_gen": 5500,
+        "pp_ms": 314.162,
+        "gen_ms": 29472.261,
+        "tok_s": 186.58,
+        "rounds": 1911,
+        "avg_acc": 2.878,
+        "draft_ms": 4024.642,
+        "ver_ms": 25409.206,
+        "ple_ms": 26.4213,
+        "max_gap_ms": 20.913,
+        "gt20": 16,
+        "gt50": 0,
+        "gt100": 0,
+        "df2_rounds": 1911,
+        "cur_rounds": 0,
+        "t1_rounds": 0
+      },
+      "temp_c": 64,
+      "vram_free_mib": 379,
+      "parity_diffs_vs_hybrid": 3794
+    },
+    "none": {
+      "n_tokens": 5500,
+      "ttft_ms": 322.1,
+      "decode_sec": 48.17,
+      "total_sec": 48.5,
+      "decode_tps": 114.2,
+      "think_phase": null,
+      "code_phase": null,
+      "segments_1k": [
+        {
+          "range": "0-1000",
+          "tokens": 1000,
+          "tok_s": 115.5,
+          "max_gap_ms": 10.8,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "1000-2000",
+          "tokens": 1000,
+          "tok_s": 115.4,
+          "max_gap_ms": 10.49,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "2000-3000",
+          "tokens": 1000,
+          "tok_s": 114.8,
+          "max_gap_ms": 10.11,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "3000-4000",
+          "tokens": 1000,
+          "tok_s": 113.8,
+          "max_gap_ms": 10.29,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "4000-5000",
+          "tokens": 1000,
+          "tok_s": 112.6,
+          "max_gap_ms": 10.15,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "5000-5499",
+          "tokens": 499,
+          "tok_s": 111.8,
+          "max_gap_ms": 10.04,
+          "gt50": 0,
+          "gt100": 0
+        }
+      ],
+      "round_count_obs": 5499,
+      "gap_p50_ms": 8.6,
+      "gap_p95_ms": 9.61,
+      "gap_p99_ms": 9.91,
+      "max_gap_ms": 10.8,
+      "gt50": 0,
+      "gt100": 0,
+      "engine_stats": {
+        "n_gen": 5500,
+        "pp_ms": 321.607,
+        "gen_ms": 48173.05,
+        "tok_s": 114.15,
+        "rounds": 5499,
+        "avg_acc": 1.0,
+        "draft_ms": 0.0,
+        "ver_ms": 48129.266,
+        "ple_ms": 19.8021,
+        "max_gap_ms": 10.792,
+        "gt20": 0,
+        "gt50": 0,
+        "gt100": 0,
+        "df2_rounds": 0,
+        "cur_rounds": 0,
+        "t1_rounds": 5499
+      },
+      "temp_c": 66,
+      "vram_free_mib": 364,
+      "parity_diffs_vs_hybrid": 5418
+    }
+  },
+  "strata_lowstall_df4": {
+    "n_tokens": 5500,
+    "ttft_ms": 554.0,
+    "decode_sec": 38.24,
+    "total_sec": 38.79,
+    "decode_tps": 143.8,
+    "think_phase": null,
+    "code_phase": null,
+    "segments_1k": [
+      {
+        "range": "0-1000",
+        "tokens": 1000,
+        "tok_s": 133.7,
+        "max_gap_ms": 116.23,
+        "gt50": 2,
+        "gt100": 1
+      },
+      {
+        "range": "1000-2000",
+        "tokens": 1000,
+        "tok_s": 148.9,
+        "max_gap_ms": 109.65,
+        "gt50": 2,
+        "gt100": 1
+      },
+      {
+        "range": "2000-3000",
+        "tokens": 1000,
+        "tok_s": 146.6,
+        "max_gap_ms": 104.49,
+        "gt50": 2,
+        "gt100": 1
+      },
+      {
+        "range": "3000-4000",
+        "tokens": 1000,
+        "tok_s": 151.7,
+        "max_gap_ms": 19.87,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "4000-5000",
+        "tokens": 1000,
+        "tok_s": 143.6,
+        "max_gap_ms": 40.99,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "5000-5499",
+        "tokens": 499,
+        "tok_s": 135.9,
+        "max_gap_ms": 36.21,
+        "gt50": 0,
+        "gt100": 0
+      }
+    ],
+    "round_count_obs": 2219,
+    "gap_p50_ms": 17.31,
+    "gap_p95_ms": 19.71,
+    "gap_p99_ms": 21.1,
+    "max_gap_ms": 116.23,
+    "gt50": 6,
+    "gt100": 3,
+    "strata_done": "DONE 5500 249 542.9 38247.1 length 3280 4463 0 1889319 2138560 168777 0 0.0 249 0 chunk=248 experts_streamed=942",
+    "prefill_ms": 542.9,
+    "decode_ms_reported": 38247.1,
+    "accepted": 3280,
+    "offered": 4463,
+    "temp_c": 76,
+    "vram_free_mib": 1696
+  },
+  "strata_df8_lookup8": {
+    "n_tokens": 5500,
+    "ttft_ms": 541.1,
+    "decode_sec": 41.85,
+    "total_sec": 42.39,
+    "decode_tps": 131.4,
+    "think_phase": null,
+    "code_phase": null,
+    "segments_1k": [
+      {
+        "range": "0-1000",
+        "tokens": 1000,
+        "tok_s": 126.3,
+        "max_gap_ms": 45.19,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "1000-2000",
+        "tokens": 1000,
+        "tok_s": 137.5,
+        "max_gap_ms": 50.14,
+        "gt50": 1,
+        "gt100": 0
+      },
+      {
+        "range": "2000-3000",
+        "tokens": 1000,
+        "tok_s": 135.2,
+        "max_gap_ms": 40.73,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "3000-4000",
+        "tokens": 1000,
+        "tok_s": 138.8,
+        "max_gap_ms": 37.21,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "4000-5000",
+        "tokens": 1000,
+        "tok_s": 126.5,
+        "max_gap_ms": 40.58,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "5000-5499",
+        "tokens": 499,
+        "tok_s": 120.1,
+        "max_gap_ms": 40.7,
+        "gt50": 0,
+        "gt100": 0
+      }
+    ],
+    "round_count_obs": 1967,
+    "gap_p50_ms": 19.0,
+    "gap_p95_ms": 32.89,
+    "gap_p99_ms": 36.37,
+    "max_gap_ms": 50.14,
+    "gt50": 1,
+    "gt100": 0,
+    "strata_done": "DONE 5500 249 519.9 41873.3 length 3532 5238 0 2036942 2305920 164473 0 0.0 249 0 chunk=248 experts_streamed=942",
+    "prefill_ms": 519.9,
+    "decode_ms_reported": 41873.3,
+    "accepted": 3532,
+    "offered": 5238,
+    "temp_c": 76,
+    "vram_free_mib": 1156
+  },
+  "qwen4_sm75_lossless_v1_before_gqa_qsa": {
+    "hybrid": {
+      "n_tokens": 5500,
+      "ttft_ms": 311.4,
+      "decode_sec": 40.4,
+      "total_sec": 40.72,
+      "decode_tps": 136.1,
+      "think_phase": null,
+      "code_phase": null,
+      "segments_1k": [
+        {
+          "range": "0-1000",
+          "tokens": 1000,
+          "tok_s": 179.8,
+          "max_gap_ms": 25.87,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "1000-2000",
+          "tokens": 1000,
+          "tok_s": 154.1,
+          "max_gap_ms": 30.9,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "2000-3000",
+          "tokens": 1000,
+          "tok_s": 146.3,
+          "max_gap_ms": 35.68,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "3000-4000",
+          "tokens": 1000,
+          "tok_s": 127.5,
+          "max_gap_ms": 41.47,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "4000-5000",
+          "tokens": 1000,
+          "tok_s": 109.1,
+          "max_gap_ms": 45.72,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "5000-5499",
+          "tokens": 499,
+          "tok_s": 110.5,
+          "max_gap_ms": 49.98,
+          "gt50": 0,
+          "gt100": 0
+        }
+      ],
+      "round_count_obs": 1898,
+      "gap_p50_ms": 19.92,
+      "gap_p95_ms": 31.46,
+      "gap_p99_ms": 43.15,
+      "max_gap_ms": 49.98,
+      "gt50": 0,
+      "gt100": 0,
+      "engine_stats": {
+        "n_gen": 5500,
+        "pp_ms": 310.843,
+        "gen_ms": 40404.82,
+        "tok_s": 136.1,
+        "rounds": 1898,
+        "avg_acc": 2.897,
+        "draft_ms": 4033.116,
+        "ver_ms": 36299.112,
+        "ple_ms": 46.3967,
+        "max_gap_ms": 49.967,
+        "gt20": 937,
+        "gt50": 0,
+        "gt100": 0,
+        "df2_rounds": 1667,
+        "cur_rounds": 231,
+        "t1_rounds": 0
+      },
+      "temp_c": 64,
+      "vram_free_mib": 361
+    },
+    "dflash2": {
+      "n_tokens": 5500,
+      "ttft_ms": 321.6,
+      "decode_sec": 38.96,
+      "total_sec": 39.28,
+      "decode_tps": 141.2,
+      "think_phase": null,
+      "code_phase": null,
+      "segments_1k": [
+        {
+          "range": "0-1000",
+          "tokens": 1000,
+          "tok_s": 176.5,
+          "max_gap_ms": 20.99,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "1000-2000",
+          "tokens": 1000,
+          "tok_s": 164.5,
+          "max_gap_ms": 23.2,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "2000-3000",
+          "tokens": 1000,
+          "tok_s": 156.5,
+          "max_gap_ms": 26.28,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "3000-4000",
+          "tokens": 1000,
+          "tok_s": 132.7,
+          "max_gap_ms": 28.82,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "4000-5000",
+          "tokens": 1000,
+          "tok_s": 114.7,
+          "max_gap_ms": 31.74,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "5000-5499",
+          "tokens": 499,
+          "tok_s": 109.2,
+          "max_gap_ms": 32.68,
+          "gt50": 0,
+          "gt100": 0
+        }
+      ],
+      "round_count_obs": 1899,
+      "gap_p50_ms": 19.55,
+      "gap_p95_ms": 30.69,
+      "gap_p99_ms": 31.81,
+      "max_gap_ms": 32.68,
+      "gt50": 0,
+      "gt100": 0,
+      "engine_stats": {
+        "n_gen": 5500,
+        "pp_ms": 321.024,
+        "gen_ms": 38956.18,
+        "tok_s": 141.16,
+        "rounds": 1899,
+        "avg_acc": 2.896,
+        "draft_ms": 4592.949,
+        "ver_ms": 34303.961,
+        "ple_ms": 41.7644,
+        "max_gap_ms": 32.68,
+        "gt20": 886,
+        "gt50": 0,
+        "gt100": 0,
+        "df2_rounds": 1899,
+        "cur_rounds": 0,
+        "t1_rounds": 0
+      },
+      "temp_c": 75,
+      "vram_free_mib": 368
+    },
+    "none": {
+      "n_tokens": 5500,
+      "ttft_ms": 319.7,
+      "decode_sec": 52.24,
+      "total_sec": 52.56,
+      "decode_tps": 105.3,
+      "think_phase": null,
+      "code_phase": null,
+      "segments_1k": [
+        {
+          "range": "0-1000",
+          "tokens": 1000,
+          "tok_s": 114.6,
+          "max_gap_ms": 10.16,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "1000-2000",
+          "tokens": 1000,
+          "tok_s": 110.4,
+          "max_gap_ms": 10.25,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "2000-3000",
+          "tokens": 1000,
+          "tok_s": 106.4,
+          "max_gap_ms": 10.64,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "3000-4000",
+          "tokens": 1000,
+          "tok_s": 102.5,
+          "max_gap_ms": 11.2,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "4000-5000",
+          "tokens": 1000,
+          "tok_s": 98.9,
+          "max_gap_ms": 11.38,
+          "gt50": 0,
+          "gt100": 0
+        },
+        {
+          "range": "5000-5499",
+          "tokens": 499,
+          "tok_s": 96.3,
+          "max_gap_ms": 11.56,
+          "gt50": 0,
+          "gt100": 0
+        }
+      ],
+      "round_count_obs": 5499,
+      "gap_p50_ms": 9.48,
+      "gap_p95_ms": 10.75,
+      "gap_p99_ms": 11.12,
+      "max_gap_ms": 11.56,
+      "gt50": 0,
+      "gt100": 0,
+      "engine_stats": {
+        "n_gen": 5500,
+        "pp_ms": 319.226,
+        "gen_ms": 52240.477,
+        "tok_s": 105.26,
+        "rounds": 5499,
+        "avg_acc": 1.0,
+        "draft_ms": 0.0,
+        "ver_ms": 52179.038,
+        "ple_ms": 27.9137,
+        "max_gap_ms": 11.552,
+        "gt20": 0,
+        "gt50": 0,
+        "gt100": 0,
+        "df2_rounds": 0,
+        "cur_rounds": 0,
+        "t1_rounds": 5499
+      },
+      "temp_c": 74,
+      "vram_free_mib": 359
+    }
+  },
+  "qwen4_sm75_direct_piano": {
+    "n_tokens": 5500,
+    "ttft_ms": 320.1,
+    "decode_sec": 23.12,
+    "total_sec": 23.44,
+    "decode_tps": 237.9,
+    "think_phase": null,
+    "code_phase": null,
+    "segments_1k": [
+      {
+        "range": "0-1000",
+        "tokens": 1000,
+        "tok_s": 237.5,
+        "max_gap_ms": 22.48,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "1000-2000",
+        "tokens": 1000,
+        "tok_s": 236.1,
+        "max_gap_ms": 23.04,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "2000-3000",
+        "tokens": 1000,
+        "tok_s": 230.9,
+        "max_gap_ms": 22.56,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "3000-4000",
+        "tokens": 1000,
+        "tok_s": 229.8,
+        "max_gap_ms": 24.03,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "4000-5000",
+        "tokens": 1000,
+        "tok_s": 234.5,
+        "max_gap_ms": 24.57,
+        "gt50": 0,
+        "gt100": 0
+      },
+      {
+        "range": "5000-5499",
+        "tokens": 499,
+        "tok_s": 289.0,
+        "max_gap_ms": 24.74,
+        "gt50": 0,
+        "gt100": 0
+      }
+    ],
+    "round_count_obs": 1358,
+    "gap_p50_ms": 17.23,
+    "gap_p95_ms": 22.01,
+    "gap_p99_ms": 23.98,
+    "max_gap_ms": 24.74,
+    "gt50": 0,
+    "gt100": 0,
+    "engine_stats": {
+      "n_gen": 5500,
+      "pp_ms": 319.619,
+      "gen_ms": 23118.886,
+      "tok_s": 237.86,
+      "rounds": 1358,
+      "avg_acc": 4.049,
+      "draft_ms": 2530.826,
+      "ver_ms": 20550.016,
+      "ple_ms": 24.5082,
+      "max_gap_ms": 24.74,
+      "gt20": 114,
+      "gt50": 0,
+      "gt100": 0,
+      "df2_rounds": 1168,
+      "cur_rounds": 190,
+      "t1_rounds": 0
+    },
+    "temp_c": 76,
+    "vram_free_mib": 340,
+    "html_bytes": 14327,
+    "complete_html": false
+  }
+}

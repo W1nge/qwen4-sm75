@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🎹 Web Piano Studio</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:linear-gradient(135deg,#0a0a1a 0%,#1a1a2e 50%,#0d0d20 100%);color:#e0e0e0;font-family:'Segoe UI',Arial,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:10px;user-select:none}
+h1{text-align:center;padding:12px 0 4px;font-size:1.6em;background:linear-gradient(90deg,#ff6b6b,#feca57,#48dbfb,#ff9ff3);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+.subtitle{text-align:center;font-size:.75em;color:#666;margin-bottom:8px}
+.panel{background:rgba(20,20,40,.85);border:1px solid rgba(80,80,120,.3);border-radius:12px;padding:12px;margin:6px 0;width:100%;max-width:1100px}
+.panel-title{font-size:.8em;color:#888;margin-bottom:8px;text-transform:uppercase;letter-spacing:2px}
+canvas{width:100%;border-radius:8px;background:#0a0a15;display:block}
+#visualizer{height:180px}
+#spectrumCanvas{height:120px}
+.controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center}
+.ctrl-group{display:flex;flex-direction:column;align-items:center;gap:3px}
+.ctrl-group label{font-size:.7em;color:#888}
+select,input[type=range]{cursor:pointer}
+select{background:#1a1a2e;color:#e0e0e0;border:1px solid #333;border-radius:6px;padding:4px 8px;font-size:.8em}
+input[type=range]{-webkit-appearance:none;width:100px;height:6px;border-radius:3px;background:#333}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#48dbfb;cursor:pointer}
+.btn{background:linear-gradient(135deg,#2a2a4a,#3a3a5a);color:#e0e0e0;border:1px solid rgba(100,100,150,.3);border-radius:8px;padding:6px 14px;cursor:pointer;font-size:.8em;transition:all .2s}
+.btn:hover{background:linear-gradient(135deg,#3a3a5a,#4a4a6a);border-color:rgba(100,100,200,.5)}
+.btn.active{background:linear-gradient(135deg,#48dbfb33,#0abde333);border-color:#48dbfb;color:#48dbfb}
+.btn.rec{border-color:#ff6b6b}
+.btn.rec.active{background:rgba(255,50,50,.2);color:#ff6b6b;animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 5 rgba(255,50,50,.3)}50%{box-shadow:0 0 15 rgba(255,50,50,.6)}}
+.piano-container{position:relative;width:100%;max-width:1100px;margin:8px 0}
+.piano{position:relative;height:220px;display:flex;justify-content:center}
+.white-keys{display:flex;height:100%;position:relative}
+.white-key{width:calc(100%/22);height:100%;background:linear-gradient(180deg,#f8f8f8 0%,#e8e8e8 85%,#d0d0d0 100%);border:1px solid #999;border-radius:0 0 6px 6px;cursor:pointer;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding-bottom:6px;transition:background .05s}
+.white-key:hover{background:linear-gradient(180deg,#fff 0%,#f0f0f0 85%,#ddd 100%)}
+.white-key.pressed{background:linear-gradient(180deg,#ddd 0%,#ccc 50%,#bbb 100%);transform:scaleY(.99);transform-origin:top}
+.white-key.guide{box-shadow:inset 0 -4px 12px rgba(72,219,251,.5)}
+.white-key.guide-current{box-shadow:inset 0 -4px 15px rgba(255,107,107,.7);background:linear-gradient(180deg,#f8f8f8,#e0f0ff)}
+.black-keys{position:absolute;top:0;left:0;width:100%;height:60%;pointer-events:none}
+.black-key{position:absolute;width:calc(100%/22*0.6);height:100%;background:linear-gradient(180deg,#2a2a2a 0%,#111 70%,#222 100%);border:1px solid #000;border-radius:0 0 4px 4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding-bottom:4px;pointer-events:all;z-index:2;transition:background .05s}
+.black-key:hover{background:linear-gradient(180deg,#3a3a3a 0%,#222 70%,#333 100%)}
+.black-key.pressed{background:linear-gradient(180deg,#1a1a1a 0%,#0a0a0a 70%,#151515 100%);transform:scaleY(.98);transform-origin:top}
+.black-key.guide{box-shadow:inset 0 -3px 10px rgba(72,219,251,.5)}
+.black-key.guide-current{box-shadow:inset 0 -3px 12px rgba(255,107,107,.7)}
+.key-label{font-size:.55em;color:#666;pointer-events:none;line-height:1.1}
+.black-key .key-label{color:#999}
+.key-name{font-size:.5em;color:#999;pointer-events:none}
+.black-key .key-name{color:#aaa}
+.songs-panel{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.song-btn{position:relative}
+.song-btn .progress{position:absolute;bottom:0;left:0;height:3px;background:#48dbfb;border-radius:0 0 8px 8px;transition:width .1s}
+.status{text-align:center;font-size:.75em;color:#666;padding:4px}
+.octave-display{font-size:1.2em;color:#48dbfb;font-weight:bold;min-width:40px;text-align:center}
+</style>
+</head>
+<body>
+<h1>🎹 Web Piano Studio</h1>
+<p class="subtitle">纯原生 Web Audio API · 37键 · 多音色 · 录音回放 · 内置曲目</p>
+
+<div class="panel">
+<canvas id="visualizer"></canvas>
+<canvas id="spectrumCanvas"></canvas>
+</div>
+
+<div class="panel">
+<div class="controls">
+<div class="ctrl-group">
+<label>音色</label>
+<select id="timbreSelect">
+<option value="grand">🎹 三角钢琴</option>
+<option value="ep">🎸 电钢琴</option>
+<option value="synth">🎛️ 合成器</option>
+</select>
+</div>
+<div class="ctrl-group">
+<label>音量</label>
+<input type="range" id="volumeSlider" min="0" max="1" step="0.01" value="0.7">
+</div>
+<div class="ctrl-group">
+<label>混响</label>
+<input type="range" id="reverbSlider" min="0" max="1" step="0.01" value="0.3">
+</div>
+<div class="ctrl-group">
+<label>八度偏移</label>
+<div style="display:flex;align-items:center;gap:4px">
+<button class="btn" id="octDown">◀</button>
+<span class="octave-display" id="octaveDisplay">0</span>
+<button class="btn" id="octUp">►</button>
+</div>
+</div>
+<div class="ctrl-group">
+<label>延音踏板</label>
+<button class="btn" id="sustainBtn">OFF</button>
+</div>
+<div class="ctrl-group">
+<label>录音</label>
+<div style="display:flex;gap:4px">
+<button class="btn rec" id="recBtn">⏺ 录音</button>
+<button class="btn" id="playBtn">► 回放</button>
+<button class="btn" id="clearBtn">✕ 清除</button>
+</div>
+</div>
+</div>
+</div>
+
+<div class="panel">
+<div class="songs-panel">
+<button class="btn song-btn" data-song="twinkle">🌟 小星星</button>
+<button class="btn song-btn" data-song="ode">🎵 欢乐颂</button>
+<button class="btn song-btn" data-song="canon">💕 卡农片段</button>
+<button class="btn" id="stopSong">⏹ 停止</button>
+</div>
+</div>
+
+<div class="piano-container">
+<div class="piano" id="pianoContainer"></div>
+</div>
+
+<div class="status" id="status">点击任意键或按键盘开始演奏 | 键盘映射: A-; = 白键, W-P = 黑键, Z/X 切换八度</div>
+
+<script>
+// ==================== CONFIGURATION ====================
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const WHITE_NOTES = ['C','D','E','F','G','A','B'];
+const BLACK_NOTE_SET = new Set(['C#','D#','F#','G#','A#']);
+
+const KEY_MAP = {
+  'a':{note:'C',oct:4},'w':{note:'C#',oct:4},'s':{note:'D',oct:4},'e':{note:'D#',oct:4},
+  'd':{note:'E',oct:4},'f':{note:'F',oct:4},'t':{note:'F#',oct:4},'g':{note:'G',oct:4},
+  'y':{note:'G#',oct:4},'h':{note:'A',oct:4},'u':{note:'A#',oct:4},'j':{note:'B',oct:4},
+  'k':{note:'C',oct:5},'o':{note:'C#',oct:5},'l':{note:'D',oct:5},'p':{note:'D#',oct:5},
+  ';':{note:'E',oct:5}
+};
+
+const REVERSE_KEY_MAP = {};
+for(const[k,v] of Object.entries(KEY_MAP)){
+  REVERSE_KEY_MAP[v.note+v.oct]=k;
+}
+
+// ==================== AUDIO ENGINE ====================
+let audioCtx = null;
+let masterGain = null;
+let reverbNode = null;
+let reverbGain = null;
+let dryGain = null;
+let analyser = null;
+let freqData = null;
+let timeData = null;
+let sustainOn = false;
+let sustainedNotes = [];
+let activeNotes = {};
+let volume = 0.7;
+let reverbMix = 0.3;
+let octaveShift = 0;
+let currentTimbre = 'grand';
+
+function initAudio(){
+  if(audioCtx) return;
+  audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = volume;
+  
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  freqData = new Uint8Array(analyser.frequencyBinCount);
+  timeData = new Uint8Array(analyser.fftSize);
+  
+  dryGain = audioCtx.createGain();
+  dryGain.gain.value = 1 - reverbMix;
+  reverbGain = audioCtx.createGain();
+  reverbGain.gain.value = reverbMix;
+  
+  reverbNode = createReverb();
+  
+  masterGain.connect(dryGain);
+  masterGain.connect(reverbGain);
+  reverbGain.connect(reverbNode);
+  reverbNode.connect(analyser);
+  analyser.connect(audioCtx.destination);
+}
+
+function createReverb(){
+  const len = audioCtx.sampleRate * 2.5;
+  const buf = audioCtx.createBuffer(2, len, audioCtx.sampleRate);
+  for(let ch=0;ch<2;ch++){
+    const d = buf.getChannelData(ch);
+    for(let i=0;i<len;i++){
+      d[i]=(Math.random()*2-1)*Math.pow(1-i/len,2.5);
+    }
+  }
+  const conv = audioCtx.createConvolver();
+  conv.buffer = buf;
+  return conv;
+}
+
+function midiToFreq(midi){
+  return 440*Math.pow(2,(midi-69)/12);
+}
+
+function noteToMidi(note,oct){
+  const ni = NOTE_NAMES.indexOf(note);
+  return (oct+1)*12+ni;
+}
+
+// ==================== SYNTHESIS ====================
+function createGrandPiano(midi){
+  const freq = midiToFreq(midi);
+  const now = audioCtx.currentTime;
+  const gain = audioCtx.createGain();
+  
+  // ADSR
+  const attack = 0.005;
+  const decay = 0.3;
+  const sustainLevel = 0.4;
+  const release = 1.5;
+  
+  gain.gain.setValueAtTime(0,now);
+  gain.gain.linearRampToValueAtTime(0.8,now+attack);
+  gain.gain.exponentialRampToValueAtTime(sustainLevel*0.8,now+attack+decay);
+  
+  // Harmonics with inharmonic detuning for realism
+  const harmonics = [
+    {mult:1,amp:1,type:'sine'},
+    {mult:2.001,amp:0.5,type:'sine'},
+    {mult:2.998,amp:0.3,type:'sine'},
+    {mult:4.003,amp:0.15,type:'sine'},
+    {mult:5.99,amp:0.08,type:'sine'},
+    {mult:8.01,amp:0.04,type:'sine'},
+    {mult:10.02,amp:0.02,type:'sine'},
+  ];
+  
+  const oscList = [];
+  const merger = audioCtx.createGain();
+  merger.gain.value = 1;
+  
+  // Low brightness for low notes, brighter for high
+  const brightness = Math.min(1, 0.3 + (midi-48)/36);
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = 800 + brightness * 6000;
+  filter.Q.value = 0.7;
+  
+  harmonics.forEach(h=>{
+    const f = freq*h.mult;
+    if(f > audioCtx.sampleRate/2) return;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = h.type;
+    osc.frequency.setValueAtTime(f, now);
+    // Slight detune for warmth
+    osc.detune.setValueAtTime((Math.random()-0.5)*4, now);
+    g.gain.value = h.amp * brightness;
+    osc.connect(g);
+    g.connect(merger);
+    osc.start(now);
+    oscList.push({osc,g,baseFreq:f});
+  });
+  
+  // Hammer transient noise
+  const noiseLen = 0.04;
+  const noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate*noiseLen, audioCtx.sampleRate);
+  const noiseData = noiseBuf.getChannelData(0);
+  for(let i=0;i<noiseData.length;i++){
+    noiseData[i]=(Math.random()*2-1)*Math.pow(1-i/noiseData.length,3);
+  }
+  const noiseSrc = audioCtx.createBufferSource();
+  noiseSrc.buffer = noiseBuf;
+  const noiseFilter = audioCtx.createBiquadFilter();
+  noiseFilter.type='bandpass';
+  noiseFilter.frequency.value = freq*3;
+  noiseFilter.Q.value = 2;
+  const noiseGain = audioCtx.createGain();
+  noiseGain.gain.setValueAtTime(0.15*brightness,now);
+  noiseGain.gain.exponentialRampToValueAtTime(0.001,now+noiseLen);
+  noiseSrc.connect(noiseFilter);
+  noiseFilter.connect(noiseGain);
+  noiseGain.connect(merger);
+  noiseSrc.start(now);
+  
+  merger.connect(filter);
+  filter.connect(gain);
+  
+  return {gain,oscList,noiseSrc,filter,type:'grand'};
+}
+
+function createElectricPiano(midi){
+  const freq = midiToFreq(midi);
+  const now = audioCtx.currentTime;
+  const gain = audioCtx.createGain();
+  
+  gain.gain.setValueAtTime(0,now);
+  gain.gain.linearRampToValueAtTime(0.7,now+0.003);
+  gain.gain.exponentialRampToValueAtTime(0.35,now+0.2);
+  
+  const merger = audioCtx.createGain();
+  merger.gain.value = 1;
+  
+  // FM synthesis for electric piano sound
+  const carrier = audioCtx.createOscillator();
+  carrier.type = 'sine';
+  carrier.frequency.value = freq;
+  
+  const modulator = audioCtx.createOscillator();
+  modulator.type = 'sine';
+  modulator.frequency.value = freq * 2; // 2x for bell-like
+  
+  const modGain = audioCtx.createGain();
+  modGain.gain.setValueAtTime(freq*1.5, now);
+  modGain.gain.exponentialRampToValueAtTime(freq*0.3, now+0.3);
+  modGain.gain.exponentialRampToValueAtTime(freq*0.1, now+1);
+  
+  modulator.connect(modGain);
+  modGain.connect(carrier.frequency);
+  carrier.connect(merger);
+  
+  // Add a subtle triangle harmonic
+  const tri = audioCtx.createOscillator();
+  tri.type = 'triangle';
+  tri.frequency.value = freq;
+  const triGain = audioCtx.createGain();
+  triGain.gain.value = 0.15;
+  tri.connect(triGain);
+  triGain.connect(merger);
+  
+  carrier.start(now);
+  modulator.start(now);
+  tri.start(now);
+  
+  const filter = audioCtx.createBiquadFilter();
+  filter.type='lowpass';
+  filter.frequency.value = 3000;
+  filter.Q.value = 1;
+  
+  merger.connect(filter);
+  filter.connect(gain);
+  
+  return {gain,oscList:[{osc:carrier},{osc:modulator},{osc:tri}],type:'ep'};
+}
+
+function createSynth(midi){
+  const freq = midiToFreq(midi);
+  const now = audioCtx.currentTime;
+  const gain = audioCtx.createGain();
+  
+  gain.gain.setValueAtTime(0,now);
+  gain.gain.linearRampToValueAtTime(0.5,now+0.02);
+  gain.gain.linearRampToValueAtTime(0.4,now+0.1);
+  
+  const merger = audioCtx.createGain();
+  merger.gain.value = 1;
+  
+  const oscTypes = ['sawtooth','square','sawtooth','triangle'];
+  const oscList = [];
+  
+  for(let i=0;i<4;i++){
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = oscTypes[i];
+    osc.frequency.value = freq*(1+(i-1.5)*0.003); // slight detune for chorus
+    g.gain.value = 0.2/(i+1);
+    osc.connect(g);
+    g.connect(merger);
+    osc.start(now);
+    oscList.push({osc,g});
+  }
+  
+  const filter = audioCtx.createBiquadFilter();
+  filter.type='lowpass';
+  filter.frequency.setValueAtTime(500,now);
+  filter.frequency.exponentialRampToValueAtTime(4000,now+0.3);
+  filter.frequency.exponentialRampToValueAtTime(1500,now+1);
+  filter.Q.value = 5;
+  
+  // LFO for filter
+  const lfo = audioCtx.createOscillator();
+  lfo.frequency.value = 4;
+  const lfoGain = audioCtx.createGain();
+  lfoGain.gain.value = 800;
+  lfo.connect(lfoGain);
+  lfoGain.connect(filter.frequency);
+  lfo.start(now);
+  oscList.push({osc:lfo});
+  
+  merger.connect(filter);
+  filter.connect(gain);
+  
+  return {gain,oscList,type:'synth'};
+}
+
+function playNote(midi){
+  initAudio();
+  if(audioCtx.state==='suspended') audioCtx.resume();
+  
+  const key = midi+'_'+Date.now()+'_'+Math.random();
+  let sound;
+  
+  switch(currentTimbre){
+    case 'grand': sound = createGrandPiano(midi); break;
+    case 'ep': sound = createElectricPiano(midi); break;
+    case 'synth': sound = createSynth(midi); break;
+  }
+  
+  sound.gain.connect(masterGain);
+  activeNotes[key] = {midi, sound, startTime: audioCtx.currentTime};
+  
+  if(recording){
+    recordNote(midi, audioCtx.currentTime - recordStartTime);
+  }
+  
+  return key;
+}
+
+function stopNote(key){
+  if(!activeNotes[key]) return;
+  const {sound} = activeNotes[key];
+  const now = audioCtx.currentTime;
+  
+  if(sound.gain){
+    sound.gain.gain.cancelScheduledValues(now);
+    sound.gain.gain.setValueAtTime(sound.gain.gain.value, now);
+    sound.gain.gain.exponentialRampToValueAtTime(0.001, now+1.5);
+  }
+  
+  setTimeout(()=>{
+    if(sound.oscList){
+      sound.oscList.forEach(o=>{try{o.osc.stop()}catch(e){}});
+    }
+    if(sound.noiseSrc){try{sound.noiseSrc.stop()}catch(e){}}
+    if(sound.gain) try{sound.gain.disconnect()}catch(e){}
+  },2000);
+  
+  delete activeNotes[key];
+}
+
+function stopAllNotes(){
+  Object.keys(activeNotes).forEach(k=>stopNote(k));
+}
+
+// ==================== Piano UI ====================
+const pianoContainer = document.getElementById('pianoContainer');
+const pianoEl = document.createElement('div');
+pianoEl.className = 'piano';
+pianoContainer.appendChild(pianoEl);
+
+const whiteKeysEl = document.createElement('div');
+whiteKeysEl.className = 'white-keys';
+const blackKeysEl = document.createElement('div');
+blackKeysEl.className = 'black-keys';
+
+// Generate keys for C3 to C6 (3 octaves + 1 note = 37 keys)
+const allNotes = [];
+for(let oct=3;oct<=5;oct++){
+  for(const n of NOTE_NAMES){
+    allNotes.push({note:n, oct});
+  }
+}
+allNotes.push({note:'C',oct:6});
+
+const whiteNotesList = allNotes.filter(n=>!BLACK_NOTE_SET.has(n.note));
+const blackNotesList = allNotes.filter(n=>BLACK_NOTE_SET.has(n.note));
+
+const whiteKeyWidth = 100/whiteNotesList.length;
+
+// Create white keys
+whiteNotesList.forEach((n,i)=>{
+  const key = document.createElement('div');
+  key.className = 'white-key';
+  key.dataset.note = n.note;
+  key.dataset.oct = n.oct;
+  key.style.width = whiteKeyWidth+'%';
+  key.style.position = 'relative';
+  
+  const label = document.createElement('div');
+  label.className = 'key-label';
+  const km = REVERSE_KEY_MAP[n.note+n.oct];
+  label.textContent = km ? km.toUpperCase() : '';
+  
+  const name = document.createElement('div');
+  name.className = 'key-name';
+  name.textContent = n.note+(n.oct+octaveShift);
+  
+  key.appendChild(label);
+  key.appendChild(name);
+  whiteKeysEl.appendChild(key);
+});
+
+// Create black keys
+const blackKeyPositions = {};
+let whiteIdx = 0;
+for(let i=0;i<allNotes.length;i++){
+  const n = allNotes[i];
+  if(!BLACK_NOTE_SET.has(n.note)){
+    whiteIdx++;
+    continue;
+  }
+  // Position: after the previous white key
+  let prevWhite = -1;
+  for(let j=i-1;j>=0;j--){
+    if(!BLACK_NOTE_SET.has(allNotes[j].note)){
+      prevWhite = j;
+      break;
+    }
+  }
+  const pos = (allNotes.indexOf(allNotes[prevWhite])>=0 ? 
+    whiteNotesList.indexOf(allNotes[prevWhite])+1 : 0) * whiteKeyWidth;
+  
+  const key = document.createElement('div');
+  key.className = 'black-key';
+  key.dataset.note = n.note;
+  key.dataset.oct = n.oct;
+  key.style.left = (pos - whiteKeyWidth*0.3)+'%';
+  key.style.width = (whiteKeyWidth*0.6)+'%';
+  
+  const label = document.createElement('div');
+  label.className = 'key-label';
+  const km = REVERSE_KEY_MAP[n.note+n.oct];
+  label.textContent = km ? km.toUpperCase() : '';
+  
+  const name = document.createElement('div');
+  name.className = 'key-name';
+  name.textContent = n.note+(n.oct+octaveShift);
+  
+  key.appendChild(label);
+  key.appendChild(name);
+  blackKeysEl.appendChild(key);
+}
+
+pianoEl.appendChild(whiteKeysEl);
+pianoEl.appendChild(blackKeysEl);
+
+// ==================== MOUSE/TOUCH INPUT ====================
+let isMouseDown = false;
+let lastPlayedKey = null;
+
+function getNoteFromElement(el){
+  const keyEl = el.closest('.white-key,.black-key');
+  if(!keyEl) return null;
+  return {note:keyEl.dataset.note, oct:parseInt(keyEl.dataset.oct)};
+}
+
+function getMidiFromNote(note, oct){
+  return noteToMidi(note, oct) + octaveShift;
+}
+
+function pressKeyElement(el){
+  const info = getNoteFromElement(el);
+  if(!info) return null;
+  const midi = getMidiFromNote(info.note, info.oct);
+  const keyId = 'mouse_'+midi;
+  if(!activeNotes[keyId]){
+    const soundKey = playNote(midi);
+    activeNotes[keyId] = {midi, soundKey};
+    el.classList.add('pressed');
+    updateVisualKey(info.note, info.oct, true);
+  }
+  return keyId;
+}
+
+function releaseKeyElement(el){
+  const info = getNoteFromElement(el);
+  if(!info) return;
+  const midi = getMidiFromNote(info.note, info.oct);
+  const keyId = 'mouse_'+midi;
+  if(activeNotes[keyId]){
+    if(sustainOn){
+      sustainedNotes.push(midi);
+    } else {
+      stopNote(activeNotes[keyId].soundKey);
+    }
+    delete activeNotes[keyId];
+    el.classList.remove('pressed');
+    updateVisualKey(info.note, info.oct, false);
+  }
+}
+
+document.addEventListener('mousedown', e=>{
+  isMouseDown = true;
+  const el = e.target.closest('.white-key,.black-key');
+  if(el){
+    e.preventDefault();
+    lastPlayedKey = pressKeyElement(el);
+  }
+});
+
+document.addEventListener('mousemove', e=>{
+  if(!isMouseDown) return;
+  const el = e.target.closest('.white-key,.black-key');
+  if(el){
+    const info = getNoteFromElement(el);
+    if(info){
+      const midi = getMidiFromNote(info.note, info.oct);
+      const keyId = 'mouse_'+midi;
+      if(keyId !== lastPlayedKey){
+        // Release previous
+        if(lastPlayedKey && activeNotes[lastPlayedKey]){
+          const prevEl = document.querySelector(`[data-note="${activeNotes[lastPlayedKey].note}"][data-oct="${activeNotes[lastPlayedKey].oct}"]`);
+          if(prevEl) releaseKeyElement(prevEl);
+        }
+        lastPlayedKey = pressKeyElement(el);
+      }
+    }
+  }
+});
+
+document.addEventListener('mouseup', ()=>{
+  isMouseDown = false;
+  document.querySelectorAll('.white-key.pressed,.black-key.pressed').forEach(el=>{
+    releaseKeyElement(el);
+  });
+  lastPlayedKey = null;
+});
+
+// Touch support
+document.addEventListener('touchstart', e=>{
+  const el = e.target.closest('.white-key,.black-key');
+  if(el){
+    e.preventDefault();
+    pressKeyElement(el);
+  }
+},{passive:false});
+
+document.addEventListener('touchend', e=>{
+  document.querySelectorAll('.white-key.pressed,.black-key.pressed').forEach(el=>{
+    releaseKeyElement(el);
+  });
+});
+
+// ==================== KEYBOARD INPUT ====================
+const keyboardNotes = {};
+
+document.addEventListener('keydown', e=>{
+  if(e.repeat) return;
+  const k = e.key.toLowerCase();
+  
+  if(k==='z'){
+    octaveShift = Math.max(octaveShift-1,-2);
+    updateOctaveDisplay();
+    updateKeyLabels();
+    return;
+  }
+  if(k==='x'){
+    octaveShift = Math.min(octaveShift+1,2);
+    updateOctaveDisplay();
+    updateKeyLabels();
+    return;
+  }
+  
+  if(k===' '){
+    e.preventDefault();
+    toggleSustain();
+    return;
+  }
+  
+  const mapping = KEY_MAP[k];
+  if(mapping){
+    e.preventDefault();
+    const midi = noteToMidi(mapping.note, mapping.oct) + octaveShift;
+    if(midi>=36 && midi<=84){
+      const keyId = 'kb_'+midi;
+      if(!activeNotes[keyId]){
+        playNote(midi);
+        activeNotes[keyId] = {midi, note:mapping.note, oct:mapping.oct+octaveShift};
+        highlightKey(mapping.note, mapping.oct+octaveShift, true);
+      }
+    }
+  }
+});
+
+document.addEventListener('keyup', e=>{
+  const k = e.key.toLowerCase();
+  const mapping = KEY_MAP[k];
+  if(mapping){
+    const midi = noteToMidi(mapping.note, mapping.oct) + octaveShift;
+    const keyId = 'kb_'+midi;
+    if(activeNotes[keyId]){
+      if(sustainOn){
+        sustainedNotes.push(midi);
+      } else {
+        stopNote(activeNotes[keyId].soundKey || keyId);
+      }
+      delete activeNotes[keyId];
+      highlightKey(mapping.note, mapping.oct+octaveShift, false);
+    }
+  }
+});
+
+function highlightKey(note, oct, on){
+  const el = document.querySelector(`.white-key[data-note="${note}"][data-oct="${oct-octaveShift}"],.black-key[data-note="${note}"][data-oct="${oct-octaveShift}"]`);
+  if(el) el.classList.toggle('pressed', on);
+}
+
+function updateVisualKey(note, oct, on){
+  const el = document.querySelector(`[data-note="${note}"][data-oct="${oct}"]`);
+  if(el) el.classList.toggle('pressed', on);
+}
+
+function updateOctaveDisplay(){
+  document.getElementById('octaveDisplay').textContent = octaveShift>0?'+'+octaveShift:octaveShift;
+}
+
+function updateKeyLabels(){
+  document.querySelectorAll('.key-name').forEach(el=>{
+    const note = el.parentElement.dataset.note;
+    const oct = parseInt(el.parentElement.dataset.oct);
+    el.textContent = note+(oct+octaveShift);
+  });
+}
+
+// ==================== SUSTAIN PEDAL ====================
+function toggleSustain(){
+  sustainOn = !sustainOn;
+  const btn = document.getElementById('sustainBtn');
+  btn.textContent = sustainOn ? 'ON 🦶' : 'OFF';
+  btn.classList.toggle('active', sustainOn);
+  if(!sustainOn){
+    sustainedNotes.forEach(m=>stopNote(m));
+    sustainedNotes = [];
+  }
+}
+
+document.getElementById('sustainBtn').addEventListener('click', toggleSustain);
+
+// ==================== CONTROLS ====================
+document.getElementById('volumeSlider').addEventListener('input', e=>{
+  volume = parseFloat(e.target.value);
+  if(masterGain) masterGain.gain.value = volume;
+});
+
+document.getElementById('reverbSlider').addEventListener('input', e=>{
+  reverbMix = parseFloat(e.target.value);
+  if(dryGain) dryGain.gain.value = 1-reverbMix;
+  if(reverbGain) reverbGain.gain.value = reverbMix;
+});
+
+document.getElementById('timbreSelect').addEventListener('change', e=>{
+  currentTimbre = e.target.value;
+});
+
+document.getElementById('octDown').addEventListener('click',()=>{
+  octaveShift = Math.max(octaveShift-1,-2);
+  updateOctaveDisplay();
+  updateKeyLabels();
+});
+
+document.getElementById('octUp').addEventListener('click',()=>{
+  octaveShift = Math.min(octaveShift+1,2);
+  updateOctaveDisplay();
+  updateKeyLabels();
+});
+
+// ==================== VISUALIZER ====================
+const vizCanvas = document.getElementById('visualizer');
+const specCanvas = document.getElementById('spectrumCanvas');
+const vizCtx = vizCanvas.getContext('2d');
+const specCtx = specCanvas.getContext('2d');
+
+function resizeCanvases(){
+  vizCanvas.width = vizCanvas.offsetWidth * (window.devicePixelRatio||1);
+  vizCanvas.height = vizCanvas.offsetHeight * (window.devicePixelRatio||1);
+  specCanvas.width = specCanvas.offsetWidth * (window.devicePixelRatio||1);
+  specCanvas.height = specCanvas.offsetHeight * (window.devicePixelRatio||1);
+}
+resizeCanvases();
+window.addEventListener('resize', resizeCanvases);
+
+function drawVisualizer(){
+  requestAnimationFrame(drawVisualizer);
+  if(!analyser) return;
+  
+  analyser.getByteTimeDomainData(timeData);
+  analyser.getByteFrequencyData(freqData);
+  
+  // Waveform
+  const w = vizCanvas.width, h = vizCanvas.height;
+  vizCtx.fillStyle = 'rgba(10,10,21,0.3)';
+  vizCtx.fillRect(0,0,w,h);
+  
+  vizCtx.lineWidth = 2;
+  vizCtx.strokeStyle = '#48dbfb';
+  vizCtx.shadowBlur = 10;
+  vizCtx.shadowColor = '#48dbfb';
+  vizCtx.beginPath();
+  const sliceW = w / timeData.length;
+  for(let i=0;i<timeData.length;i++){
+    const v = timeData[i]/128.0;
+    const y = v*h/2;
+    if(i===0) vizCtx.moveTo(0,y);
+    else vizCtx.lineTo(i*sliceW, y);
+  }
+  vizCtx.stroke();
+  vizCtx.shadowBlur = 0;
+  
+  // Spectrum
+  const sw = specCanvas.width, sh = specCanvas.height;
+  specCtx.fillStyle = 'rgba(10,10,21,0.4)';
+  specCtx.fillRect(0,0,sw,sh);
+  
+  const barW = sw / 128;
+  for(let i=0;i<128;i++){
+    const v = freqData[i]/255;
+    const barH = v*sh;
+    const hue = 200 + v*160;
+    specCtx.fillStyle = `hsla(${hue},80%,60%,${0.5+v*0.5})`;
+    specCtx.fillRect(i*barW, sh-barH, barW-1, barH);
+  }
+}
+drawVisualizer();
+
+// ==================== RECORDING ====================
+let recording = false;
+let recordedNotes = [];
+let recordStartTime = 0;
+let playbackTimeout = [];
+
+function recordNote(midi, time){
+  recordedNotes.push({midi, time, type:'on'});
+}
+
+document.getElementById('recBtn').addEventListener('click',()=>{
+  if(!recording){
+    initAudio();
+    recording = true;
+    recordedNotes = [];
+    recordStartTime = audioCtx.currentTime;
+    document.getElementById('recBtn').classList.add('active');
+    document.getElementById('recBtn').textContent = '⏹ 停止录音';
+    document.getElementById('status').textContent = '🔴 录音中...';
+  } else {
+    recording = false;
+    document.getElementById('recBtn').classList.remove('active');
+    document.getElementById('recBtn').textContent = '⏺ 录音';
+    document.getElementById('status').textContent = `录音完成: ${recordedNotes.length} 个音符`;
+  }
+});
+
+document.getElementById('playBtn').addEventListener('click',()=>{
+  if(recordedNotes.length===0){
+    document.getElementById('status').textContent = '没有录音内容';
+    return;
+  }
+  initAudio();
+  stopPlayback();
+  
+  const baseTime = audioCtx.currentTime + 0.1;
+  recordedNotes.forEach(n=>{
+    const t = setTimeout(()=>{
+      const key = playNote(n.midi);
+      const t2 = setTimeout(()=>stopNote(key), 500);
+      playbackTimeout.push(t2);
+    }, (n.time)*1000);
+    playbackTimeout.push(t);
+  });
+  document.getElementById('status').textContent = '🎵 回放中...';
+});
+
+function stopPlayback(){
+  playbackTimeout.forEach(t=>clearTimeout(t));
+  playbackTimeout = [];
+}
+
+document.getElementById('clearBtn').addEventListener('click',()=>{
+  recordedNotes = [];
+  stopPlayback();
+  document.getElementById('status').textContent = '录音已清除';
+});
+
+// ==================== SONGS ====================
+const songs = {
+  twinkle: {
+    name: '小星星',
+    notes: [
+      // C C G G A A G - F F E E D D C
+      {note:'C',oct:4,dur:0.4},{note:'C',oct:4,dur:0.4},{note:'G',oct:4,dur:0.4},{note:'G',oct:4,dur:0.4},
+      {note:'A',oct:4,dur:0.4},{note:'A',oct:4,dur:0.4},{note:'G',oct:4,dur:0.8},
+      {note:'F',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},
+      {note:'D',oct:4,dur:0.4},{note:'D',oct:4,dur:0.4},{note:'C',oct:4,dur:0.8},
+      // G G F F E E D
+      {note:'G',oct:4,dur:0.4},{note:'G',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},
+      {note:'E',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'D',oct:4,dur:0.8},
+      // G G F F E E D
+      {note:'G',oct:4,dur:0.4},{note:'G',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},
+      {note:'E',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'D',oct:4,dur:0.8},
+      // F F E E D D C
+      {note:'F',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},
+      {note:'D',oct:4,dur:0.4},{note:'D',oct:4,dur:0.4},{note:'C',oct:4,dur:0.8},
+    ]
+  },
+  ode: {
+    name: '欢乐颂',
+    notes: [
+      {note:'E',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'G',oct:4,dur:0.4},
+      {note:'G',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'D',oct:4,dur:0.4},
+      {note:'C',oct:4,dur:0.4},{note:'C',oct:4,dur:0.4},{note:'D',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},
+      {note:'E',oct:4,dur:0.6},{note:'D',oct:4,dur:0.2},{note:'D',oct:4,dur:0.8},
+      {note:'E',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'G',oct:4,dur:0.4},
+      {note:'G',oct:4,dur:0.4},{note:'F',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},{note:'D',oct:4,dur:0.4},
+      {note:'C',oct:4,dur:0.4},{note:'C',oct:4,dur:0.4},{note:'D',oct:4,dur:0.4},{note:'E',oct:4,dur:0.4},
+      {note:'D',oct:4,dur:0.6},{note:'C',oct:4,dur:0.2},{note:'C',oct:4,dur:0.8},
+    ]
+  },
+  canon: {
+    name: '卡农片段',
+    notes: [
+      {note:'E',oct:4,dur:0.5},{note:'D',oct:4,dur:0.5},{note:'C',oct:4,dur:0.5},{note:'B',oct:3,dur:0.5},
+      {note:'C',oct:4,dur:0.5},{note:'B',oct:3,dur:0.5},{note:'A',oct:3,dur:0.5},{note:'B',oct:3,dur:0.5},
+      {note:'A',oct:3,dur:0.5},{note:'G',oct:3,dur:0.5},{note:'F',oct:3,dur:0.5},{note:'E',oct:3,dur:0.5},
+      {note:'F',oct:3,dur:0.5},{note:'E',oct:3,dur:0.5},{note:'D',oct:3,dur:0.5},{note:'E',oct:3,dur:0.5},
+      {note:'D',oct:4,dur:0.5},{note:'C',oct:4,dur:0.5},{note:'B',oct:3,dur:0.5},{note:'A',oct:3,dur:0.5},
+      {note:'G',oct:3,dur:1.0},
+    ]
+  }
+};
+
+let songTimeouts = [];
+let currentSong = null;
+let songPlaying = false;
+
+function playSong(songId){
+  initAudio();
+  stopSong();
+  
+  const song = songs[songId];
+  if(!song) return;
+  currentSong = songId;
+  songPlaying = true;
+  
+  let time = 0;
+  song.notes.forEach((n,i)=>{
+    const midi = noteToMidi(n.note, n.oct);
+    const t = setTimeout(()=>{
+      if(!songPlaying) return;
+      const key = playNote(midi);
+      // Highlight
+      highlightSongKey(n.note, n.oct, true);
+      const t2 = setTimeout(()=>{
+        stopNote(key);
+        highlightSongKey(n.note, n.oct, false);
+      }, n.dur*800);
+      songTimeouts.push(t2);
+      
+      // Update progress
+      const progress = ((i+1)/song.notes.length)*100;
+      document.querySelectorAll('.song-btn').forEach(b=>{
+        const prog = b.querySelector('.progress');
+        if(prog) prog.remove();
+      });
+      const btn = document.querySelector(`[data-song="${songId}"]`);
+      if(btn){
+        const prog = document.createElement('div');
+        prog.className = 'progress';
+        prog.style.width = progress+'%';
+        btn.appendChild(prog);
+      }
+    }, time*1000);
+    songTimeouts.push(t);
+    time += n.dur;
+  });
+  
+  // End
+  const endT = setTimeout(()=>{
+    songPlaying = false;
+    document.getElementById('status').textContent = '曲目演奏完成';
+    document.querySelectorAll('.song-btn .progress').forEach(p=>p.remove());
+    clearSongHighlights();
+  }, time*1000+100);
+  songTimeouts.push(endT);
+  
+  document.getElementById('status').textContent = `🎵 正在演奏: ${song.name}`;
+}
+
+function highlightSongKey(note, oct, on){
+  const el = document.querySelector(`[data-note="${note}"][data-oct="${oct}"]`);
+  if(el){
+    el.classList.toggle('guide-current', on);
+    el.classList.add('guide');
+  }
+}
+
+function clearSongHighlights(){
+  document.querySelectorAll('.guide,.guide-current').forEach(el=>{
+    el.classList.remove('guide','guide-current');
+  });
+}
+
+function stopSong(){
+  songPlaying = false;
+  songTimeouts.forEach(t=>clearTimeout(t));
+  songTimeouts = [];
+  clearSongHighlights();
+  document.querySelectorAll('.song-btn .progress').forEach(p=>p.remove());
+}
+
+document.querySelectorAll('.song-btn').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    playSong(btn.dataset.song);
+  });
+});
+
+document.getElementById('stopSong').addEventListener('click', stopSong);
+
+// ==================== INIT ====================
+document.addEventListener('click', ()=>initAudio(), {once:true});
+document.addEventListener('keydown', ()=>initAudio(), {once:true});
+
+// Initial status
+document.getElementById('status').textContent = '🎹 点击任意键开始演奏 | 键盘: A-;=白键 W-P=黑键 | Z/X=八度 | 空格=延音';
+</script>
+</body>
+</html>

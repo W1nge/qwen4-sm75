@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pro Web Piano Studio</title>
+    <style>
+        :root {
+            --bg-color: #121212;
+            --panel-bg: #1e1e24;
+            --text-color: #e0e0e0;
+            --accent: #00e676;
+            --white-key: #ffffff;
+            --white-key-active: #e0e0e0;
+            --black-key: #1a1a1a;
+            --black-key-active: #333333;
+            --border-radius: 8px;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            user-select: none;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        h1 {
+            margin-bottom: 20px;
+            font-weight: 300;
+            letter-spacing: 2px;
+            color: var(--accent);
+        }
+
+        /* 控制面板 */
+        .controls {
+            background-color: var(--panel-bg);
+            padding: 15px 25px;
+            border-radius: var(--border-radius);
+            display: flex;
+            flex-wrap: wrap;
+            gap: 20px;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 20px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+            width: 100%;
+            max-width: 1200px;
+        }
+
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            align-items: center;
+        }
+
+        .control-group label {
+            font-size: 12px;
+            color: #aaa;
+            text-transform: uppercase;
+        }
+
+        select, button, input[type="range"] {
+            background-color: #2a2a35;
+            color: white;
+            border: 1px solid #3a3a45;
+            padding: 8px 12px;
+            border-radius: 4px;
+            outline: none;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        select:hover, button:hover {
+            border-color: var(--accent);
+        }
+
+        button.active {
+            background-color: var(--accent);
+            color: #000;
+            border-color: var(--accent);
+        }
+
+        button.recording {
+            background-color: #ff1744;
+            color: white;
+            border-color: #ff1744;
+            animation: pulse 1s infinite;
+        }
+
+        @keyframes pulse {
+            0% { opacity: 1; }
+            50% { opacity: 0.7; }
+            100% { opacity: 1; }
+        }
+
+        input[type="range"] {
+            -webkit-appearance: none;
+            width: 100px;
+            height: 6px;
+            background: #3a3a45;
+            padding: 0;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: var(--accent);
+            cursor: pointer;
+        }
+
+        /* 可视化 Canvas */
+        .visualizer-container {
+            width: 100%;
+            max-width: 1200px;
+            height: 120px;
+            background-color: var(--panel-bg);
+            border-radius: var(--border-radius);
+            margin-bottom: 20px;
+            overflow: hidden;
+            box-shadow: inset 0 2px 5px rgba(0,0,0,0.5);
+        }
+
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        /* 钢琴键盘 */
+        .piano-container {
+            width: 100%;
+            max-width: 1200px;
+            background-color: #222;
+            padding: 20px;
+            border-radius: var(--border-radius);
+            box-shadow: 0 10px 20px rgba(0,0,0,0.5);
+            overflow-x: auto;
+        }
+
+        .piano {
+            position: relative;
+            height: 240px;
+            min-width: 1000px; /* 确保键盘不会太挤 */
+            margin: 0 auto;
+            display: flex;
+            background-color: #111;
+            border-radius: 0 0 8px 8px;
+        }
+
+        .key {
+            position: relative;
+            cursor: pointer;
+            display: flex;
+            flex-direction: column;
+            justify-content: flex-end;
+            align-items: center;
+            padding-bottom: 10px;
+            transition: background-color 0.05s;
+        }
+
+        .key .label {
+            font-size: 10px;
+            pointer-events: none;
+            opacity: 0.6;
+        }
+
+        .key .shortcut {
+            font-size: 12px;
+            font-weight: bold;
+            margin-top: 4px;
+            pointer-events: none;
+            color: #888;
+        }
+
+        .white-key {
+            flex: 1;
+            background: linear-gradient(to bottom, #fff 80%, #ddd);
+            border-radius: 0 0 5px 5px;
+            border: 1px solid #333;
+            z-index: 1;
+            color: #333;
+        }
+
+        .white-key.active {
+            background: linear-gradient(to bottom, #ddd 80%, #bbb);
+            transform: translateY(2px);
+        }
+
+        .black-key {
+            position: absolute;
+            width: 60%; /* 相对父级白键的宽度，JS中会重新计算 */
+            height: 60%;
+            background: linear-gradient(to bottom, #222 80%, #000);
+            border-radius: 0 0 3px 3px;
+            border: 1px solid #000;
+            z-index: 2;
+            color: #aaa;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.5);
+        }
+
+        .black-key.active {
+            background: linear-gradient(to bottom, #444 80%, #222);
+            transform: translateY(2px);
+            box-shadow: 0 2

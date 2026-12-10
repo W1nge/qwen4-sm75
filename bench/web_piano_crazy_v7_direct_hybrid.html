@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🎹 Web Piano Studio</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0d0d1a;color:#e0e0e0;font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh;overflow-x:hidden;user-select:none}
+#app{max-width:1100px;margin:0 auto;padding:10px}
+h1{text-align:center;font-size:1.4em;padding:8px 0;background:linear-gradient(90deg,#6c5ce7,#a855f7,#ec4899);-webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:2px}
+.panel{background:#16162a;border:1px solid #2a2a4a;border-radius:10px;padding:10px 14px;margin:8px 0}
+.panel-title{font-size:.85em;color:#888;margin-bottom:6px;font-weight:600}
+.ctrl-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.ctrl-group{display:flex;align-items:center;gap:5px}
+.ctrl-group label{font-size:.75em;color:#aaa;white-space:nowrap}
+.ctrl-group select,.ctrl-group input[type=range]{background:#1e1e3a;color:#e0e0e0;border:1px solid #3a3a5a;border-radius:5px;padding:3px 6px;font-size:.75em;outline:none}
+.ctrl-group select{cursor:pointer}
+.ctrl-group input[type=range]{width:80px;cursor:pointer;accent-color:#6c5ce7}
+.ctrl-group .val{font-size:.7em;color:#6c5ce7;min-width:28px;text-align:center}
+.btn{background:linear-gradient(135deg,#2a2a4a,#1e1e3a);color:#c0c0d0;border:1px solid #3a3a5a;border-radius:6px;padding:5px 12px;cursor:pointer;font-size:.75em;transition:all .2s}
+.btn:hover{background:linear-gradient(135deg,#3a3a6a,#2a2a4a);border-color:#6c5ce7}
+.btn.active{background:linear-gradient(135deg,#6c5ce7,#4a3abf);border-color:#8b7cf7;color:#fff}
+.btn.rec{border-color:#e74c3c}
+.btn.rec.active{background:linear-gradient(135deg,#e74c3c,#c0392b);border-color:#e74c3c;animation:pulse .5s infinite alternate}
+@keyframes pulse{to{box-shadow:0 0 8px #e74c3c}}
+#pianoWrap{position:relative;height:200px;margin:8px 0}
+#pianoCanvas{width:100%;height:100%;border-radius:8px;cursor:pointer}
+#vizWrap{display:flex;gap:8px;margin:8px 0}
+#vizWrap canvas{flex:1;height:120px;border-radius:8px;background:#0a0a18;border:1px solid #2a2a4a}
+.song-btn{cursor:pointer}
+.song-btn:hover{border-color:#a855f7}
+.song-btn.playing{background:linear-gradient(135deg,#a855f7,#7c3aed);border-color:#a855f7}
+#songInfo{font-size:.7em;color:#666;margin-top:4px}
+.key-hint{font-size:.6em;color:#555;text-align:center;padding:2px 0}
+</style>
+</head>
+<body>
+<div id="app">
+<h1>🎹 Web Piano Studio</h1>
+
+<div class="panel">
+<div class="ctrl-row">
+<div class="ctrl-group">
+<label>音色:</label>
+<select id="timbre">
+<option value="grand">三角钢琴</option>
+<option value="epiano">电钢琴</option>
+<option value="synth">合成器</option>
+</select>
+</div>
+<div class="ctrl-group">
+<label>音量:</label>
+<input type="range" id="volume" min="0" max="100" value="75">
+<span class="val" id="volumeVal">75</span>
+</div>
+<div class="ctrl-group">
+<label>混响:</label>
+<input type="range" id="reverb" min="0" max="100" value="30">
+<span class="val" id="reverbVal">30</span>
+</div>
+<div class="ctrl-group">
+<label>八度偏移:</label>
+<select id="octaveShift">
+<option value="-2">-2</option><option value="-1">-1</option>
+<option value="0" selected>0</option>
+<option value="1">+1</option><option value="2">+2</option>
+</select>
+</div>
+<button class="btn" id="sustainBtn" title="空格键切换">延音踏板 (Space)</button>
+<button class="btn rec" id="recBtn">⏺ 录音</button>
+<button class="btn" id="playBtn">► 回放</button>
+<button class="btn" id="clearBtn">🗑 清除</button>
+</div>
+</div>
+
+<div class="panel">
+<div class="panel-title">🎹 钢琴键盘 (C3 - B5, 37键)</div>
+<div id="pianoWrap"><canvas id="pianoCanvas"></canvas></div>
+<div class="key-hint" id="keyHint">点击/滑动琴键演奏 | 电脑键盘映射: Z C V B N M , K O L P ; ' 等</div>
+</div>
+
+<div class="panel">
+<div class="panel-title">🎵 内置曲目 (点击自动演奏)</div>
+<div class="ctrl-row">
+<button class="btn song-btn" data-song="star">🌟 小星星</button>
+<button class="btn song-btn" data-song="ode">🎵 欢乐颂</button>
+<button class="btn song-btn" data-song="canon">🎹 卡农片段</button>
+</div>
+<div id="songInfo"></div>
+</div>
+
+<div class="panel">
+<div class="panel-title">📊 可视化</div>
+<div id="vizWrap">
+<canvas id="waveCanvas"></canvas>
+<canvas id="specCanvas"></canvas>
+</div>
+</div>
+</div>
+
+<script>
+// ==================== 配置 ====================
+const NOTE_NAMES=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const MIDI_C3=48, MIDI_B5=83;
+const NUM_KEYS=MIDI_B5-MIDI_C3+1; // 36 keys: C3 to B5
+
+// 键盘映射 (MIDI偏移量, 相对于基准八度)
+const KEY_MAP_BASE={
+  'q':0,'2':1,'w':2,'3':3,'e':4,'4':5,'r':5,'5':6,'7':7,
+  'u':9,'8':10,'i':11,'9':12,'o':13,'0':14,'p':15,'[':16,"'":17
+};
+// 实际使用时加到 octave*12+baseOctave
+// 默认基准八度 = 4 (C4开始)
+
+// ==================== 曲目数据 ====================
+const SONGS={
+  star:{name:'小星星 (Twinkle Twinkle)',tempo:400,notes:[
+    [0,60],[1,60],[2,67],[3,67],[4,69],[5,69],[6,65],
+    [7,64],[8,64],[9,62],[10,62],[11,60],
+    [14,65],[15,65],[16,64],[17,64],[18,62],[19,62],
+    [22,60],[23,60],[24,67],[25,67],[26,69],[27,69],[28,65],
+    [29,64],[30,64],[31,62],[32,62],[33,60]
+  ]},
+  ode:{name:'欢乐颂 (Ode to Joy)',tempo:350,notes:[
+    [0,67],[1,67],[2,69],[3,71],[4,72],[5,72],[6,71],[7,69],
+    [8,67],[9,67],[10,69],[11,71],[12,71],[14,72],[15,72],
+    [16,71],[17,69],[18,71],[20,69],[21,67],[22,67],
+    [24,69],[25,71],[26,72],[27,72],[28,71],[29,69],
+    [30,67],[31,67],[32,69],[33,71],[34,71],[36,72],[37,72],
+    [38,71],[39,69],[40,71],[42,69],[43,67],[44,67]
+  ]},
+  canon:{name:'卡农片段 (Canon in D)',tempo:300,notes:[
+    [0,74],[1,73],[2,71],[3,69],[4,71],[5,73],
+    [6,74],[7,74],[8,73],[9,71],[10,69],[11,71],
+    [12,73,74],[14,74],[15,73],[16,71],[17,69],
+    [18,71],[19,73],[20,74],[21,74],[22,73],[23,71],
+    [24,69],[25,67],[26,69],[27,71],[28,72,74],
+    [30,76],[31,74],[32,73],[33,71],[34,69],
+    [36,74],[37,73],[38,71],[39,69],[40,67],
+    [42,72],[43,71],[44,69],[45,67],[46,69]
+  ]}
+};
+
+// ==================== 全局状态 ====================
+let audioCtx=null, masterGain=null, analyser=null, freqData=null;
+let reverbNode=null, reverbGain=null, dryGain=null;
+let sustainOn=false, octaveShift=0;
+let activeNotes=new Map(); // midi -> {osc, gain, ...}
+let isRecording=false, recording=[], recStartTime=0;
+let isPlayingSong=false, songTimeouts=[];
+let animFrameId=null;
+
+// ==================== 初始化音频 ====================
+function initAudio(){
+  if(audioCtx) return;
+  audioCtx=new(window.AudioContext||window.webkitAudioContext)();
+  
+  masterGain=audioCtx.createGain();
+  masterGain.gain.value=0.75;
+  
+  analyser=audioCtx.createAnalyser();
+  analyser.fftSize=2048;
+  analyser.smoothingTimeConstant=0.8;
+  freqData=new Uint8Array(analyser.frequencyBinCount);
+  
+  // 简易混响 (延迟反馈)
+  reverbGain=audioCtx.createGain();
+  reverbGain.gain.value=0.3;
+  dryGain=audioCtx.createGain();
+  dryGain.gain.value=0.9;
+  
+  let delay1=audioCtx.createDelay(0.5);
+  delay1.delayTime.value=0.04;
+  let delay2=audioCtx.createDelay(0.5);
+  delay2.delayTime.value=0.07;
+  let fb1=audioCtx.createGain(); fb1.gain.value=0.3;
+  let fb2=audioCtx.createGain(); fb2.gain.value=0.25;
+  let fb3=audioCtx.createGain(); fb3.gain.value=0.2;
+  
+  dryGain.connect(masterGain);
+  
+  dryGain.connect(delay1);
+  delay1.connect(fb1);
+  fb1.connect(delay2);
+  delay2.connect(reverbGain);
+  
+  dryGain.connect(delay2);
+  delay2.connect(fb3);
+  fb3.connect(delay1);
+  delay1.connect(reverbGain);
+  
+  reverbGain.connect(masterGain);
+  masterGain.connect(analyser);
+  analyser.connect(audioCtx.destination);
+  
+  updateReverbMix();
+}
+
+function updateReverbMix(){
+  if(!dryGain) return;
+  let v=document.getElementById('reverb').value/100;
+  reverbGain.gain.value=v*0.6;
+  dryGain.gain.value=1-v*0.3;
+}
+
+// ==================== 音符播放 ====================
+function midiToFreq(m){return 440*Math.pow(2,(m-69)/12)}
+
+function getTimbreConfig(){
+  let t=document.getElementById('timbre').value;
+  if(t==='grand') return{
+    harmonics:[1,.5,.3,.2,.15,.1,.07,.05,.03,.02],
+    attack:.003,decay:.3,sustain:.4,release:1.5,
+    filterFreq:3000,filterQ:1,
+    noiseVol:.08,noiseDecay:.04,
+    waveType:'sine'
+  };
+  if(t==='epiano') return{
+    harmonics:[1,.7,.4,.2,.1,.05],
+    attack:.005,decay:.5,sustain:.5,release:1.2,
+    filterFreq:2500,filterQ:2,
+    noiseVol:.03,noiseDecay:.02,
+    waveType:'sine'
+  };
+  return{
+    harmonics:[1,.6,.4,.3,.25,.2,.15,.1],
+    attack:.01,decay:.4,sustain:.6,release:.8,
+    filterFreq:4000,filterQ:1.5,
+    noiseVol:.05,noiseDecay:.03,
+    waveType:'sine'
+  };
+}
+
+function playNote(midi){
+  initAudio();
+  midi=Math.max(0,Math.min(127,midi));
+  if(activeNotes.has(midi)) return;
+  
+  let freq=midiToFreq(midi);
+  let cfg=getTimbreConfig();
+  let now=audioCtx.currentTime;
+  
+  let noteGain=audioCtx.createGain();
+  noteGain.gain.value=0;
+  
+  let filter=audioCtx.createBiquadFilter();
+  filter.type='lowpass';
+  filter.frequency.value=cfg.filterFreq;
+  filter.Q.value=cfg.filterQ;
+  
+  let oscillators=[];
+  let gains=[];
+  
+  // 基频 + 泛音
+  for(let i=0;i<cfg.harmonics.length;i++){
+    let osc=audioCtx.createOscillator();
+    let g=audioCtx.createGain();
+    osc.type=cfg.waveType;
+    osc.frequency.setValueAtTime(freq*(i+1),now);
+    // 轻微失谐增加真实感
+    if(i>0) osc.frequency.setValueAtTime(freq*(i+1)*(1+(Math.random()-.5)*.002),now);
+    g.gain.value=cfg.harmonics[i];
+    osc.connect(g);
+    g.connect(filter);
+    osc.start(now);
+    oscillators.push(osc);
+    gains.push(g);
+  }
+  
+  filter.connect(noteGain);
+  noteGain.connect(dryGain);
+  
+  // ADSR
+  let peak=.35;
+  noteGain.gain.setValueAtTime(0,now);
+  noteGain.gain.linearRampToValueAtTime(peak,now+cfg.attack);
+  noteGain.gain.linearRampToValueAtTime(peak*cfg.sustain,now+cfg.attack+cfg.decay);
+  
+  // 击弦噪声
+  if(cfg.noiseVol>0){
+    let bufLen=audioCtx.sampleRate*cfg.noiseDecay;
+    let buf=audioCtx.createBuffer(1,bufLen,audioCtx.sampleRate);
+    let data=buf.getChannelData(0);
+    for(let i=0;i<bufLen;i++) data[i]=(Math.random()*2-1)*Math.exp(-i/bufLen*5);
+    let noise=audioCtx.createBufferSource();
+    noise.buffer=buf;
+    let ng=audioCtx.createGain();
+    ng.gain.value=cfg.noiseVol;
+    let nf=audioCtx.createBiquadFilter();
+    nf.type='highpass';nf.frequency.value=2000;
+    noise.connect(nf);nf.connect(ng);ng.connect(noteGain.gain);
+    // 不连接到输出，仅调制增益 — 实际上需要单独路径
+    let noiseGain=audioCtx.createGain();
+    noiseGain.gain.value=cfg.noiseVol;
+    noise.disconnect(ng);
+    ng.disconnect();
+    noise.connect(nf);
+    nf.connect(noiseGain);
+    noiseGain.connect(noteGain);
+    // 重新连接
+    noiseGain.disconnect();
+    let ng2=audioCtx.createGain();
+    ng2.gain.value=cfg.noiseVol;
+    noise.disconnect();
+    noise.connect(nf);
+    nf.connect(ng2);
+    ng2.connect(dryGain);
+    noise.start(now);
+    noise.stop(now+cfg.noiseDecay+.01);
+    noise.onended=()=>{try{noise.disconnect();nf.disconnect();ng2.disconnect()}catch(e){}};
+  }
+  
+  let noteObj={oscillators,gains,filter,noteGain,midi,startTime:now,cfg};
+  activeNotes.set(midi,noteObj);
+  
+  // 录音
+  if(isRecording){
+    recording.push({midi,time:(Date.now()-recStartTime)/1000,type:'on'});
+  }
+  
+  // 视觉反馈
+  updatePianoVisual();
+}
+
+function stopNote(midi){
+  let note=activeNotes.get(midi);
+  if(!note) return;
+  let now=audioCtx.currentTime;
+  let rel=sustainOn?3:note.cfg.release;
+  
+  note.noteGain.gain.setValueAtTime(note.noteGain.gain.value,now);
+  note.noteGain.gain.linearRampToValueAtTime(0,now+rel);
+  
+  let oscs=note.oscillators;
+  let idx=0;
+  function stopNext(){
+    if(idx>=oscs.length){
+      setTimeout(()=>{
+        try{note.filter.disconnect();note.noteGain.disconnect()}catch(e){}
+      },(rel+0.1)*1000);
+      return;
+    }
+    let o=oscs[idx];
+    o.stop(now+rel+0.05);
+    o.onended=()=>{try{o.disconnect();note.gains[idx].disconnect()}catch(e){}};
+    idx++;
+    setTimeout(stopNext,5);
+  }
+  stopNext();
+  
+  activeNotes.delete(midi);
+  if(isRecording){
+    recording.push({midi,time:(Date.now()-recStartTime)/1000,type:'off'});
+  }
+  updatePianoVisual();
+}
+
+function stopAllNotes(){
+  activeNotes.forEach((_,midi)=>stopNote(midi));
+  activeNotes.clear();
+  updatePianoVisual();
+}
+
+// ==================== 键盘映射 ====================
+let baseOctave=4; // C4=64
+let keyBindings={};
+function buildKeyBindings(){
+  keyBindings={};
+  let octave=baseOctave+octaveShift;
+  let baseMidi=octave*12;
+  for(let[k,v]of Object.entries(KEY_MAP_BASE)){
+    keyBindings[k]=baseMidi+v;
+  }
+}
+buildKeyBindings();
+
+let pressedKeys=new Set();
+let mouseDownKey=null;
+
+document.addEventListener('keydown',e=>{
+  if(e.repeat) return;
+  let k=e.key.toLowerCase();
+  if(k===' '){
+    e.preventDefault();
+    sustainOn=!sustainOn;
+    document.getElementById('sustainBtn').classList.toggle('active',sustainOn);
+    return;
+  }
+  if(k==='escape'){stopAllNotes();return}
+  if(keyBindings[k]!==undefined){
+    e.preventDefault();
+    let midi=keyBindings[k];
+    if(!pressedKeys.has(k)){
+      pressedKeys.add(k);
+      playNote(midi);
+    }
+  }
+});
+
+document.addEventListener('keyup',e=>{
+  let k=e.key.toLowerCase();
+  if(pressedKeys.has(k)){
+    pressedKeys.delete(k);
+    stopNote(keyBindings[k]);
+  }
+});
+
+// ==================== 钢琴键盘绘制 ====================
+const pianoCanvas=document.getElementById('pianoCanvas');
+const pianoCtx=pianoCanvas.getContext('2d');
+let pianoKeys=[]; // {midi, x, y, w, h, isBlack, label}
+let highlightedKeys=new Set();
+
+function buildPianoKeys(){
+  pianoKeys=[];
+  let whites=[],blacks=[];
+  for(let m=MIDI_C3;m<=MIDI_B5;m++){
+    let pc=m%12;
+    let isBlack=[1,3,6,8,10].includes(pc);
+    if(isBlack) blacks.push(m);
+    else whites.push(m);
+  }
+  let totalWhites=whites.length;
+  let ww=pianoCanvas.width/totalWhites;
+  let bw=ww*0.6;
+  
+  whites.forEach((m,i)=>{
+    pianoKeys.push({midi:m,x:i*ww,y:0,w:ww,h:pianoCanvas.height,isBlack:false,label:NOTE_NAMES[m%12]+(Math.floor(m/12)-1)});
+  });
+  
+  let whiteIdx=0;
+  for(let m=MIDI_C3;m<=MIDI_B5;m++){
+    let pc=m%12;
+    if([1,3,6,8,10].includes(pc)){
+      let wi=whites.indexOf(m-1);
+      if(wi>=0){
+        let bx=whites[wi]!==undefined?wi*ww+ww-bw/2:0;
+        // 更精确的位置
+        let prevWhite=whites.filter(w=>w<m).length;
+        let bx2=prevWhite*ww+ww*0.65;
+        pianoKeys.push({midi:m,x:bx2,y:0,w:bw,h:pianoCanvas.height*0.6,isBlack:true,label:NOTE_NAMES[m%12]+(Math.floor(m/12)-1)});
+      }
+    }

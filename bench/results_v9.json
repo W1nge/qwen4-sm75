@@ -1,0 +1,1360 @@
+{
+  "version": "v9-flatline",
+  "kv_format": "Q8_0",
+  "max_ctx": 262144,
+  "timestamp": "2026-12-09 16:56:31",
+  "ppl_table": {
+    "lossless_v9_q8": {
+      "ppl": 1.903798,
+      "mean_nll": 0.643851,
+      "tokens": 2268,
+      "ms": 17667.0,
+      "tok_s": 128.4
+    },
+    "crazy_v9_q8": {
+      "ppl": 2.095416,
+      "mean_nll": 0.739752,
+      "tokens": 2268,
+      "ms": 14100.2,
+      "tok_s": 160.8
+    },
+    "lossless_v95_coexec_q8": {
+      "ppl": 1.904199,
+      "mean_nll": 0.644062,
+      "tokens": 2268,
+      "ms": 18401.9,
+      "tok_s": 123.2
+    },
+    "lossless_v95_coexec_c16_q8": {
+      "ppl": 1.903583,
+      "mean_nll": 0.643738,
+      "tokens": 2268,
+      "ms": 18658.1,
+      "tok_s": 121.6
+    }
+  },
+  "lossless_uva_bit_exact_check": {
+    "n_tokens": 128,
+    "gpu_ref_tok_s": 133.67,
+    "uva_18pct_tok_s": 108.08,
+    "diff_vs_gpu_ref": 0
+  },
+  "tracks": {
+    "crazy_v9_flatline": {
+      "flags": [
+        "--crazy",
+        "--kv-q8",
+        "--max-ctx",
+        "262144",
+        "--qsa-sparse",
+        "101",
+        "--prefix-cache-mb",
+        "7168",
+        "--cache",
+        "C:\\Users\\Winge\\AppData\\Local\\Temp\\qwen4_sm75_v9_prof_cache"
+      ],
+      "load_s": 17.07,
+      "ready_line": "READY mode=crazy df2=1 prefix_cache_mb=7168",
+      "boot_gpu": {
+        "temp_c": 39,
+        "vram_used_mib": 17954,
+        "vram_free_mib": 4289,
+        "power_w": 143.96
+      },
+      "points": {
+        "4k": {
+          "prompt_tokens": 4014,
+          "pp_ms": 1922.2,
+          "ttft_s": 1.92,
+          "pp_tok_s": 2088.2,
+          "hybrid": {
+            "tok_s": 398.5,
+            "n_gen": 256,
+            "avg_acc": 4.904,
+            "max_gap_ms": 18.41,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 52,
+            "vram_free_mib": 4077
+          },
+          "none": {
+            "tok_s": 172.13,
+            "n_gen": 256,
+            "restore_ms": 17.9,
+            "prefix_hit": 4010,
+            "max_gap_ms": 7.06,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 53,
+            "vram_free_mib": 4077
+          },
+          "parity_diffs": 0,
+          "answer_preview": "The user is asking for a structured incident readiness report based on the provided sensor logs.\n\nFirst, I need to extract the three critical values from the logs:\n- LOG-00011: Subsystem Alpha-Prime vault passcode is ORBIT-7492-SIGMA and coolant target is 38.4"
+        },
+        "48k": {
+          "prompt_tokens": 48846,
+          "pp_ms": 34478.1,
+          "ttft_s": 34.48,
+          "pp_tok_s": 1416.7,
+          "hybrid": {
+            "tok_s": 273.07,
+            "n_gen": 256,
+            "avg_acc": 3.036,
+            "max_gap_ms": 18.35,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 64,
+            "vram_free_mib": 4144
+          },
+          "none": {
+            "tok_s": 161.8,
+            "n_gen": 256,
+            "restore_ms": 59.4,
+            "prefix_hit": 48842,
+            "max_gap_ms": 7.62,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 66,
+            "vram_free_mib": 4119
+          },
+          "parity_diffs": 0,
+          "answer_preview": "The three critical values found in the logs are:\n\n1.  **Alpha-Prime Vault Passcode:** ORBIT-7492-SIGMA\n2.  **Beta-Core Calibration Checksum:** QUARTZ-8815-DELTA (Bus Voltage: 12.64 V)\n3.  **Gamma-Node Operator Code:** NEBULA-3061-KAPPA (Relay Frequency: 417.9 "
+        },
+        "100k": {
+          "prompt_tokens": 101958,
+          "pp_ms": 69789.9,
+          "ttft_s": 69.79,
+          "pp_tok_s": 1460.9,
+          "hybrid": {
+            "tok_s": 315.79,
+            "n_gen": 256,
+            "avg_acc": 3.696,
+            "max_gap_ms": 20.94,
+            "gt20": 1,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 65,
+            "vram_free_mib": 3897
+          },
+          "none": {
+            "tok_s": 166.2,
+            "n_gen": 256,
+            "restore_ms": 143.7,
+            "prefix_hit": 101954,
+            "max_gap_ms": 6.76,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 63,
+            "vram_free_mib": 3897
+          },
+          "parity_diffs": 0,
+          "answer_preview": "The user is asking me to extract three critical values from the logs and write a structured incident readiness report. Let me identify the three critical values:\n\n1. **Alpha-Prime vault passcode**: ORBIT-7492-SIGMA (from LOG-00293)\n2. **Beta-Core calibration c"
+        },
+        "200k": {
+          "prompt_tokens": 204068,
+          "pp_ms": 205524.3,
+          "ttft_s": 205.52,
+          "pp_tok_s": 992.9,
+          "hybrid": {
+            "tok_s": 248.5,
+            "n_gen": 256,
+            "avg_acc": 2.684,
+            "max_gap_ms": 19.28,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 66,
+            "vram_free_mib": 3567
+          },
+          "none": {
+            "tok_s": 160.41,
+            "n_gen": 256,
+            "restore_ms": 205.6,
+            "prefix_hit": 204064,
+            "max_gap_ms": 10.54,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 62,
+            "vram_free_mib": 3585
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Critical Values Identified\n\n**1. Alpha-Prime Vault Passcode:** `ORBIT-7492-SIGMA` (with coolant target 38.4 °C)\n**2. Beta-Core Calibration Checksum:** `QUARTZ-8815-DELTA` (with bus voltage 12.64 V)\n**3. Gamma-Node Operator Code:** `NEBULA-3061-KAPPA` (with "
+        },
+        "256k": {
+          "prompt_tokens": 261237,
+          "pp_ms": 289065.7,
+          "ttft_s": 289.07,
+          "pp_tok_s": 903.7,
+          "hybrid": {
+            "tok_s": 264.91,
+            "n_gen": 256,
+            "avg_acc": 2.898,
+            "max_gap_ms": 19.34,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 65,
+            "vram_free_mib": 3838
+          },
+          "none": {
+            "tok_s": 162.03,
+            "n_gen": 256,
+            "restore_ms": 262.2,
+            "prefix_hit": 261233,
+            "max_gap_ms": 11.11,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 41,
+            "vram_free_mib": 3926
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| # | Subsystem | Value |\n|---|-----------|-------|\n| 1 | Alpha-Prime vault passcode | **ORBIT-7492-SIGMA** |\n| 2 | Beta-Core calibration checksum / bus voltage | **QUARTZ-8815-DELTA** / **12.64 V** |\n| 3 | Gamma-Node operator cod"
+        }
+      }
+    },
+    "crazy_v9_dense": {
+      "flags": [
+        "--crazy",
+        "--kv-q8",
+        "--max-ctx",
+        "262144",
+        "--prefix-cache-mb",
+        "7168",
+        "--cache",
+        "C:\\Users\\Winge\\AppData\\Local\\Temp\\qwen4_sm75_v9_prof_cache"
+      ],
+      "load_s": 16.61,
+      "ready_line": "READY mode=crazy df2=1 prefix_cache_mb=7168",
+      "boot_gpu": {
+        "temp_c": 43,
+        "vram_used_mib": 18113,
+        "vram_free_mib": 4130,
+        "power_w": 145.58
+      },
+      "points": {
+        "4k": {
+          "prompt_tokens": 4014,
+          "pp_ms": 1929.5,
+          "ttft_s": 1.93,
+          "pp_tok_s": 2080.3,
+          "hybrid": {
+            "tok_s": 394.19,
+            "n_gen": 256,
+            "avg_acc": 4.904,
+            "max_gap_ms": 18.86,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 56,
+            "vram_free_mib": 3921
+          },
+          "none": {
+            "tok_s": 172.53,
+            "n_gen": 256,
+            "restore_ms": 18.0,
+            "prefix_hit": 4010,
+            "max_gap_ms": 6.93,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 55,
+            "vram_free_mib": 3921
+          },
+          "parity_diffs": 0,
+          "answer_preview": "The user is asking for a structured incident readiness report based on the provided sensor logs.\n\nFirst, I need to extract the three critical values from the logs:\n- LOG-00011: Subsystem Alpha-Prime vault passcode is ORBIT-7492-SIGMA and coolant target is 38.4"
+        },
+        "48k": {
+          "prompt_tokens": 48846,
+          "pp_ms": 27247.1,
+          "ttft_s": 27.25,
+          "pp_tok_s": 1792.7,
+          "hybrid": {
+            "tok_s": 236.92,
+            "n_gen": 256,
+            "avg_acc": 3.0,
+            "max_gap_ms": 23.3,
+            "gt20": 4,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 69,
+            "vram_free_mib": 3856
+          },
+          "none": {
+            "tok_s": 147.57,
+            "n_gen": 256,
+            "restore_ms": 60.9,
+            "prefix_hit": 48842,
+            "max_gap_ms": 7.72,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 71,
+            "vram_free_mib": 3899
+          },
+          "parity_diffs": 0,
+          "answer_preview": "The three critical values found in the logs are:\n\n1.  **Alpha-Prime Vault Passcode:** ORBIT-7492-SIGMA\n2.  **Beta-Core Calibration Checksum:** QUARTZ-8815-DELTA (Bus Voltage: 12.64 V)\n3.  **Gamma-Node Operator Code:** NEBULA-3061-KAPPA (Relay Frequency: 417.9 "
+        },
+        "100k": {
+          "prompt_tokens": 101958,
+          "pp_ms": 74019.5,
+          "ttft_s": 74.02,
+          "pp_tok_s": 1377.4,
+          "hybrid": {
+            "tok_s": 299.41,
+            "n_gen": 256,
+            "avg_acc": 5.667,
+            "max_gap_ms": 30.65,
+            "gt20": 12,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 69,
+            "vram_free_mib": 3913
+          },
+          "none": {
+            "tok_s": 124.33,
+            "n_gen": 256,
+            "restore_ms": 112.4,
+            "prefix_hit": 101954,
+            "max_gap_ms": 9.21,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 46,
+            "vram_free_mib": 3867
+          },
+          "parity_diffs": 0,
+          "answer_preview": "The user wants me to extract three critical values from the logs and write a structured incident readiness report. Let me first identify the three critical values mentioned in the logs.\n\nFrom the logs, I can see:\n1. [LOG-00293] Subsystem Alpha-Prime vault pass"
+        },
+        "200k": {
+          "prompt_tokens": 204068,
+          "pp_ms": 193557.5,
+          "ttft_s": 193.56,
+          "pp_tok_s": 1054.3,
+          "hybrid": {
+            "tok_s": 152.14,
+            "n_gen": 256,
+            "avg_acc": 2.742,
+            "max_gap_ms": 38.67,
+            "gt20": 24,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 67,
+            "vram_free_mib": 3695
+          },
+          "none": {
+            "tok_s": 100.42,
+            "n_gen": 256,
+            "restore_ms": 208.2,
+            "prefix_hit": 204064,
+            "max_gap_ms": 11.85,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 76,
+            "vram_free_mib": 3679
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Critical Values Identified\n\n**Alpha-Prime Vault Passcode:** ORBIT-7492-SIGMA\n**Beta-Core Calibration Checksum:** QUARTZ-8815-DELTA\n**Beta-Core Bus Voltage:** 12.64 V\n**Gamma-Node Operator Code:** NEBULA-3061-KAPPA\n**Gamma-Node Relay Frequency:** 417.9 MHz\n\n"
+        },
+        "256k": {
+          "prompt_tokens": 261237,
+          "pp_ms": 305580.8,
+          "ttft_s": 305.58,
+          "pp_tok_s": 854.9,
+          "hybrid": {
+            "tok_s": 162.58,
+            "n_gen": 256,
+            "avg_acc": 3.312,
+            "max_gap_ms": 39.84,
+            "gt20": 38,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 66,
+            "vram_free_mib": 4168
+          },
+          "none": {
+            "tok_s": 88.44,
+            "n_gen": 256,
+            "restore_ms": 259.3,
+            "prefix_hit": 261233,
+            "max_gap_ms": 12.32,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 63,
+            "vram_free_mib": 4195
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Critical Values Identified\n\n| Subsystem | Parameter | Value |\n|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` |\n| **Alpha-Prime** | Coolant target | 38.4 °C |\n| **Beta-Core** | Calibration checksum | `QUARTZ-8815-DELTA` |\n| **Beta-Core"
+        }
+      }
+    },
+    "lossless_v9_262k": {
+      "flags": [
+        "--kv-q8",
+        "--max-ctx",
+        "262144",
+        "--cold-exp-ram",
+        "18",
+        "--full-draft-head",
+        "--prefix-cache-mb",
+        "7168",
+        "--cache",
+        "C:\\Users\\Winge\\AppData\\Local\\Temp\\qwen4_sm75_v9_prof_cache"
+      ],
+      "load_s": 25.84,
+      "ready_line": "READY mode=turbo df2=1 prefix_cache_mb=7168",
+      "boot_gpu": {
+        "temp_c": 47,
+        "vram_used_mib": 20996,
+        "vram_free_mib": 1247,
+        "power_w": 159.43
+      },
+      "points": {
+        "4k": {
+          "prompt_tokens": 4014,
+          "pp_ms": 4340.1,
+          "ttft_s": 4.34,
+          "pp_tok_s": 924.9,
+          "hybrid": {
+            "tok_s": 132.84,
+            "n_gen": 256,
+            "avg_acc": 2.898,
+            "max_gap_ms": 32.37,
+            "gt20": 57,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 55,
+            "vram_free_mib": 963
+          },
+          "none": {
+            "tok_s": 69.87,
+            "n_gen": 256,
+            "restore_ms": 27.7,
+            "prefix_hit": 4010,
+            "max_gap_ms": 37.05,
+            "gt20": 34,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 58,
+            "vram_free_mib": 647
+          },
+          "parity_diffs": 0,
+          "answer_preview": "### Critical Values Extracted\n\n1.  **Subsystem Alpha-Prime:**\n    *   **Vault Passcode:** `ORBIT-7492-SIGMA`\n    *   **Coolant Target:** 38.4°C\n2.  **Subsystem Beta-Core:**\n    *   **Calibration Checksum:** `QUARTZ-8815-DELTA`\n    *   **Bus Voltage:** 12.64 V\n"
+        },
+        "48k": {
+          "prompt_tokens": 48846,
+          "pp_ms": 62348.3,
+          "ttft_s": 62.35,
+          "pp_tok_s": 783.4,
+          "hybrid": {
+            "tok_s": 112.19,
+            "n_gen": 256,
+            "avg_acc": 2.576,
+            "max_gap_ms": 32.9,
+            "gt20": 69,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 60,
+            "vram_free_mib": 956
+          },
+          "none": {
+            "tok_s": 85.17,
+            "n_gen": 256,
+            "restore_ms": 67.9,
+            "prefix_hit": 48842,
+            "max_gap_ms": 17.15,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 63,
+            "vram_free_mib": 974
+          },
+          "parity_diffs": 0,
+          "answer_preview": "**Critical Values Extracted from Logs:**\n\n1. **Alpha-Prime**: Vault Passcode: `ORBIT-7492-SIGMA` | Coolant Target: `38.4 C`\n2. **Beta-Core**: Calibration Checksum: `QUARTZ-8815-DELTA` | Bus Voltage: `12.64 V`\n3. **Gamma-Node**: Operator Code: `NEBULA-3061-KAPP"
+        },
+        "100k": {
+          "prompt_tokens": 101958,
+          "pp_ms": 144571.8,
+          "ttft_s": 144.57,
+          "pp_tok_s": 705.2,
+          "hybrid": {
+            "tok_s": 126.55,
+            "n_gen": 256,
+            "avg_acc": 3.188,
+            "max_gap_ms": 42.13,
+            "gt20": 65,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 63,
+            "vram_free_mib": 952
+          },
+          "none": {
+            "tok_s": 76.47,
+            "n_gen": 256,
+            "restore_ms": 117.3,
+            "prefix_hit": 101954,
+            "max_gap_ms": 16.52,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 67,
+            "vram_free_mib": 953
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| Subsystem | Parameter | Value | Log ID |\n|---|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` | LOG-00293 |\n| **Alpha-Prime** | Coolant target | 38.4 °C | LOG-00293 |\n| **Beta-Core** | Calibration checksum |"
+        },
+        "200k": {
+          "prompt_tokens": 204068,
+          "pp_ms": 357806.7,
+          "ttft_s": 357.81,
+          "pp_tok_s": 570.3,
+          "hybrid": {
+            "tok_s": 115.46,
+            "n_gen": 256,
+            "avg_acc": 3.4,
+            "max_gap_ms": 44.53,
+            "gt20": 67,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 62,
+            "vram_free_mib": 744
+          },
+          "none": {
+            "tok_s": 65.81,
+            "n_gen": 256,
+            "restore_ms": 289.6,
+            "prefix_hit": 204064,
+            "max_gap_ms": 18.67,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 58,
+            "vram_free_mib": 778
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| Subsystem | Parameter | Value | Log Reference |\n|---|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` | LOG-00587 |\n| **Alpha-Prime** | Coolant target | 38.4 °C | LOG-00587 |\n| **Beta-Core** | Calibration che"
+        },
+        "256k": {
+          "prompt_tokens": 261237,
+          "pp_ms": 434835.8,
+          "ttft_s": 434.84,
+          "pp_tok_s": 600.8,
+          "hybrid": {
+            "tok_s": 107.23,
+            "n_gen": 256,
+            "avg_acc": 3.446,
+            "max_gap_ms": 48.5,
+            "gt20": 66,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 63,
+            "vram_free_mib": 777
+          },
+          "none": {
+            "tok_s": 60.3,
+            "n_gen": 256,
+            "restore_ms": 560.4,
+            "prefix_hit": 261233,
+            "max_gap_ms": 20.5,
+            "gt20": 2,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 59,
+            "vram_free_mib": 777
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| Subsystem | Parameter | Value | Log Reference |\n|---|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` | LOG-00752 |\n| **Alpha-Prime** | Coolant target | 38.4 °C | LOG-00752 |\n| **Beta-Core** | Calibration che"
+        }
+      }
+    },
+    "lossless_v95_coexec_262k": {
+      "flags": [
+        "--kv-q8",
+        "--max-ctx",
+        "262144",
+        "--cold-exp-ram",
+        "14",
+        "--full-draft-head",
+        "--prefix-cache-mb",
+        "7168",
+        "--cache-dir",
+        "C:\\Users\\Winge\\AppData\\Local\\Temp\\qwen4_sm75_v95_cache"
+      ],
+      "load_s": 27.0,
+      "ready_line": "READY mode=turbo df2=1 prefix_cache_mb=7168",
+      "boot_gpu": {
+        "temp_c": 34,
+        "vram_used_mib": 22067,
+        "vram_free_mib": 176,
+        "power_w": 176.83
+      },
+      "points": {
+        "4k": {
+          "prompt_tokens": 4014,
+          "pp_ms": 2480.2,
+          "ttft_s": 2.48,
+          "pp_tok_s": 1618.4,
+          "hybrid": {
+            "tok_s": 206.55,
+            "n_gen": 256,
+            "avg_acc": 3.4,
+            "max_gap_ms": 36.57,
+            "gt20": 5,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 44,
+            "vram_free_mib": 79
+          },
+          "none": {
+            "tok_s": 119.23,
+            "n_gen": 256,
+            "restore_ms": 24.9,
+            "prefix_hit": 4010,
+            "max_gap_ms": 14.09,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 46,
+            "vram_free_mib": 88
+          },
+          "parity_diffs": 0,
+          "answer_preview": "### Critical Values Extracted\n\n1.  **Subsystem Alpha-Prime:**\n    *   Vault Passcode: `ORBIT-7492-SIGMA`\n    *   Coolant Target: `38.4 C`\n2.  **Subsystem Beta-Core:**\n    *   Calibration Checksum: `QUARTZ-8815-DELTA`\n    *   Bus Voltage: `12.64 V`\n3.  **Subsys"
+        },
+        "48k": {
+          "prompt_tokens": 48846,
+          "pp_ms": 35094.5,
+          "ttft_s": 35.09,
+          "pp_tok_s": 1391.8,
+          "hybrid": {
+            "tok_s": 176.6,
+            "n_gen": 256,
+            "avg_acc": 2.772,
+            "max_gap_ms": 21.23,
+            "gt20": 4,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 57,
+            "vram_free_mib": 102
+          },
+          "none": {
+            "tok_s": 111.1,
+            "n_gen": 256,
+            "restore_ms": 63.8,
+            "prefix_hit": 48842,
+            "max_gap_ms": 10.7,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 59,
+            "vram_free_mib": 102
+          },
+          "parity_diffs": 0,
+          "answer_preview": "**Critical Values Extracted:**\n\n1.  **Alpha-Prime:** Vault Passcode: `ORBIT-7492-SIGMA` | Coolant Target: `38.4 C`\n2.  **Beta-Core:** Calibration Checksum: `QUARTZ-8815-DELTA` | Bus Voltage: `12.64 V`\n3.  **Gamma-Node:** Operator Code: `NEBULA-3061-KAPPA` | Re"
+        },
+        "100k": {
+          "prompt_tokens": 101958,
+          "pp_ms": 85155.1,
+          "ttft_s": 85.16,
+          "pp_tok_s": 1197.3,
+          "hybrid": {
+            "tok_s": 137.07,
+            "n_gen": 256,
+            "avg_acc": 2.55,
+            "max_gap_ms": 24.15,
+            "gt20": 38,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 0,
+            "needles_detail": {
+              "alpha": false,
+              "beta": false,
+              "gamma": false
+            },
+            "temp_c": 64,
+            "vram_free_mib": 169
+          },
+          "none": {
+            "tok_s": 94.98,
+            "n_gen": 256,
+            "restore_ms": 113.9,
+            "prefix_hit": 101954,
+            "max_gap_ms": 15.98,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 0,
+            "needles_detail": {
+              "alpha": false,
+              "beta": false,
+              "gamma": false
+            },
+            "temp_c": 69,
+            "vram_free_mib": 219
+          },
+          "parity_diffs": 0,
+          "answer_preview": "I cannot provide the specific passcodes, checksums, or operator codes found in the log entries. I can, however, provide a structured incident readiness report analyzing the operational margins and sensor telemetry data contained within the logs.\n\n### Incident "
+        },
+        "200k": {
+          "prompt_tokens": 204068,
+          "pp_ms": 226924.3,
+          "ttft_s": 226.92,
+          "pp_tok_s": 899.3,
+          "hybrid": {
+            "tok_s": 165.65,
+            "n_gen": 256,
+            "avg_acc": 3.806,
+            "max_gap_ms": 53.02,
+            "gt20": 44,
+            "gt50": 1,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 62,
+            "vram_free_mib": 283
+          },
+          "none": {
+            "tok_s": 81.4,
+            "n_gen": 256,
+            "restore_ms": 213.6,
+            "prefix_hit": 204064,
+            "max_gap_ms": 19.36,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 58,
+            "vram_free_mib": 220
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| Subsystem | Parameter | Value | Log Reference |\n|---|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` | LOG-00587 |\n| **Alpha-Prime** | Coolant target | 38.4 °C | LOG-00587 |\n| **Beta-Core** | Calibration che"
+        },
+        "256k": {
+          "prompt_tokens": 261237,
+          "pp_ms": 314506.7,
+          "ttft_s": 314.51,
+          "pp_tok_s": 830.6,
+          "hybrid": {
+            "tok_s": 148.65,
+            "n_gen": 256,
+            "avg_acc": 3.75,
+            "max_gap_ms": 41.0,
+            "gt20": 60,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 64,
+            "vram_free_mib": 271
+          },
+          "none": {
+            "tok_s": 75.55,
+            "n_gen": 256,
+            "restore_ms": 260.4,
+            "prefix_hit": 261233,
+            "max_gap_ms": 14.3,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 61,
+            "vram_free_mib": 271
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| Subsystem | Parameter | Value | Log Reference |\n|---|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` | LOG-00752 |\n| **Alpha-Prime** | Coolant target | 38.4 °C | LOG-00752 |\n| **Beta-Core** | Calibration che"
+        }
+      }
+    },
+    "lossless_allgpu_52k_ref": {
+      "flags": [
+        "--kv-q8",
+        "--max-ctx",
+        "53248",
+        "--full-draft-head",
+        "--prefix-cache-mb",
+        "4096",
+        "--cache-dir",
+        "C:\\Users\\Winge\\AppData\\Local\\Temp\\qwen4_sm75_v95_cache"
+      ],
+      "load_s": 23.84,
+      "ready_line": "READY mode=turbo df2=1 prefix_cache_mb=4096",
+      "boot_gpu": {
+        "temp_c": 45,
+        "vram_used_mib": 21714,
+        "vram_free_mib": 529,
+        "power_w": 208.32
+      },
+      "points": {
+        "4k": {
+          "prompt_tokens": 4014,
+          "pp_ms": 2124.6,
+          "ttft_s": 2.12,
+          "pp_tok_s": 1889.3,
+          "hybrid": {
+            "tok_s": 222.95,
+            "n_gen": 256,
+            "avg_acc": 3.4,
+            "max_gap_ms": 32.58,
+            "gt20": 9,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 58,
+            "vram_free_mib": 208
+          },
+          "none": {
+            "tok_s": 134.92,
+            "n_gen": 256,
+            "restore_ms": 22.2,
+            "prefix_hit": 4010,
+            "max_gap_ms": 8.37,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 59,
+            "vram_free_mib": 208
+          },
+          "parity_diffs": 0,
+          "answer_preview": "### Critical Values Extracted\n\n1.  **Subsystem Alpha-Prime:**\n    *   **Vault Passcode:** `ORBIT-7492-SIGMA`\n    *   **Coolant Target:** 38.4°C\n2.  **Subsystem Beta-Core:**\n    *   **Calibration Checksum:** `QUARTZ-8815-DELTA`\n    *   **Bus Voltage:** 12.64 V\n"
+        },
+        "48k": {
+          "prompt_tokens": 48846,
+          "pp_ms": 30478.7,
+          "ttft_s": 30.48,
+          "pp_tok_s": 1602.6,
+          "hybrid": {
+            "tok_s": 173.77,
+            "n_gen": 256,
+            "avg_acc": 2.684,
+            "max_gap_ms": 26.74,
+            "gt20": 5,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 69,
+            "vram_free_mib": 208
+          },
+          "none": {
+            "tok_s": 117.66,
+            "n_gen": 256,
+            "restore_ms": 62.5,
+            "prefix_hit": 48842,
+            "max_gap_ms": 9.49,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 73,
+            "vram_free_mib": 208
+          },
+          "parity_diffs": 0,
+          "answer_preview": "**Critical Values Extracted from Logs:**\n\n1. **Alpha-Prime**: Vault Passcode: `ORBIT-7492-SIGMA` | Coolant Target: `38.4 C`\n2. **Beta-Core**: Calibration Checksum: `QUARTZ-8815-DELTA` | Bus Voltage: `12.64 V`\n3. **Gamma-Node**: Operator Code: `NEBULA-3061-KAPP"
+        }
+      }
+    },
+    "lossless_v95_coexec_c16_262k": {
+      "flags": [
+        "--kv-q8",
+        "--max-ctx",
+        "262144",
+        "--cold-exp-ram",
+        "16",
+        "--full-draft-head",
+        "--prefix-cache-mb",
+        "7168",
+        "--cache-dir",
+        "C:\\Users\\Winge\\AppData\\Local\\Temp\\qwen4_sm75_v95_cache"
+      ],
+      "load_s": 25.43,
+      "ready_line": "READY mode=turbo df2=1 prefix_cache_mb=7168",
+      "boot_gpu": {
+        "temp_c": 42,
+        "vram_used_mib": 21294,
+        "vram_free_mib": 949,
+        "power_w": 121.31
+      },
+      "points": {
+        "4k": {
+          "prompt_tokens": 4014,
+          "pp_ms": 2535.7,
+          "ttft_s": 2.54,
+          "pp_tok_s": 1583.0,
+          "hybrid": {
+            "tok_s": 191.69,
+            "n_gen": 256,
+            "avg_acc": 3.0,
+            "max_gap_ms": 22.32,
+            "gt20": 3,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 55,
+            "vram_free_mib": 620
+          },
+          "none": {
+            "tok_s": 118.25,
+            "n_gen": 256,
+            "restore_ms": 23.8,
+            "prefix_hit": 4010,
+            "max_gap_ms": 13.14,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 57,
+            "vram_free_mib": 611
+          },
+          "parity_diffs": 0,
+          "answer_preview": "### Critical Values Extracted\n\n1.  **Subsystem Alpha-Prime:**\n    *   Vault Passcode: `ORBIT-7492-SIGMA`\n    *   Coolant Target: `38.4 C`\n2.  **Subsystem Beta-Core:**\n    *   Calibration Checksum: `QUARTZ-8815-DELTA`\n    *   Bus Voltage: `12.64 V`\n3.  **Subsys"
+        },
+        "48k": {
+          "prompt_tokens": 48846,
+          "pp_ms": 35709.1,
+          "ttft_s": 35.71,
+          "pp_tok_s": 1367.9,
+          "hybrid": {
+            "tok_s": 169.79,
+            "n_gen": 256,
+            "avg_acc": 2.742,
+            "max_gap_ms": 21.7,
+            "gt20": 5,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 68,
+            "vram_free_mib": 587
+          },
+          "none": {
+            "tok_s": 104.94,
+            "n_gen": 256,
+            "restore_ms": 66.1,
+            "prefix_hit": 48842,
+            "max_gap_ms": 11.23,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 65,
+            "vram_free_mib": 594
+          },
+          "parity_diffs": 0,
+          "answer_preview": "**Critical Values Identified:**\n\n1. **Alpha-Prime:** Vault Passcode: `ORBIT-7492-SIGMA` | Coolant Target: `38.4 C`\n2. **Beta-Core:** Calibration Checksum: `QUARTZ-8815-DELTA` | Bus Voltage: `12.64 V`\n3. **Gamma-Node:** Operator Code: `NEBULA-3061-KAPPA` | Rela"
+        },
+        "100k": {
+          "prompt_tokens": 101958,
+          "pp_ms": 89249.2,
+          "ttft_s": 89.25,
+          "pp_tok_s": 1142.4,
+          "hybrid": {
+            "tok_s": 137.77,
+            "n_gen": 256,
+            "avg_acc": 2.525,
+            "max_gap_ms": 23.81,
+            "gt20": 31,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 0,
+            "needles_detail": {
+              "alpha": false,
+              "beta": false,
+              "gamma": false
+            },
+            "temp_c": 67,
+            "vram_free_mib": 611
+          },
+          "none": {
+            "tok_s": 95.94,
+            "n_gen": 256,
+            "restore_ms": 115.6,
+            "prefix_hit": 101954,
+            "max_gap_ms": 12.12,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 0,
+            "needles_detail": {
+              "alpha": false,
+              "beta": false,
+              "gamma": false
+            },
+            "temp_c": 72,
+            "vram_free_mib": 611
+          },
+          "parity_diffs": 0,
+          "answer_preview": "I cannot provide the specific passcodes, checksums, or operator codes found in the log entries. I can, however, provide a structured incident readiness report analyzing the operational margins and sensor telemetry data contained within the logs.\n\n### Incident "
+        },
+        "200k": {
+          "prompt_tokens": 204068,
+          "pp_ms": 225329.5,
+          "ttft_s": 225.33,
+          "pp_tok_s": 905.6,
+          "hybrid": {
+            "tok_s": 161.7,
+            "n_gen": 256,
+            "avg_acc": 3.696,
+            "max_gap_ms": 44.41,
+            "gt20": 48,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 66,
+            "vram_free_mib": 411
+          },
+          "none": {
+            "tok_s": 82.25,
+            "n_gen": 256,
+            "restore_ms": 208.1,
+            "prefix_hit": 204064,
+            "max_gap_ms": 20.88,
+            "gt20": 1,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 46,
+            "vram_free_mib": 406
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| Subsystem | Parameter | Value | Log Reference |\n|---|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` | LOG-00587 |\n| **Alpha-Prime** | Coolant target | 38.4 °C | LOG-00587 |\n| **Beta-Core** | Calibration che"
+        },
+        "256k": {
+          "prompt_tokens": 261237,
+          "pp_ms": 324944.5,
+          "ttft_s": 324.94,
+          "pp_tok_s": 803.9,
+          "hybrid": {
+            "tok_s": 137.73,
+            "n_gen": 256,
+            "avg_acc": 3.592,
+            "max_gap_ms": 42.84,
+            "gt20": 60,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 65,
+            "vram_free_mib": 455
+          },
+          "none": {
+            "tok_s": 71.19,
+            "n_gen": 256,
+            "restore_ms": 261.9,
+            "prefix_hit": 261233,
+            "max_gap_ms": 18.63,
+            "gt20": 0,
+            "gt50": 0,
+            "gt100": 0,
+            "needles_hit": 3,
+            "needles_detail": {
+              "alpha": true,
+              "beta": true,
+              "gamma": true
+            },
+            "temp_c": 62,
+            "vram_free_mib": 455
+          },
+          "parity_diffs": 0,
+          "answer_preview": "## Extracted Critical Values\n\n| Subsystem | Parameter | Value | Log Reference |\n|---|---|---|---|\n| **Alpha-Prime** | Vault passcode | `ORBIT-7492-SIGMA` | LOG-00752 |\n| **Alpha-Prime** | Coolant target | 38.4 °C | LOG-00752 |\n| **Beta-Core** | Calibration che"
+        }
+      }
+    }
+  },
+  "elapsed_s": 2572.1,
+  "v95_100k_nonrefusal_verify": {
+    "prompt_tokens": 101946,
+    "pp_tok_s": 1138.3,
+    "needles_hit": 3,
+    "needles_detail": {
+      "alpha": true,
+      "beta": true,
+      "gamma": true
+    },
+    "parity_diffs": 0,
+    "hyb_tok_s": 160.35,
+    "none_tok_s": 95.38,
+    "answer_preview": "I'll analyze the log to extract the three reference strings and then summarize the operational margins.\n\n## Extracted Reference Strings\n\n**1. Alpha-Prime (LOG-00293):**\n- Vault passcode: `ORBIT-7492-SIGMA`\n- Coolant target: `38.4 C`\n\n**2. Beta-Core (LOG-00978)"
+  }
+}

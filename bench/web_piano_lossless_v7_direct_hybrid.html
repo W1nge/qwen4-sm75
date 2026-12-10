@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Web Piano Studio</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: linear-gradient(135deg, #0a0a0f 0%, #1a1a2e 50%, #0f0f1a 100%);
+  color: #e0e0e0;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px;
+  user-select: none;
+}
+h1 {
+  font-size: 1.6em;
+  background: linear-gradient(90deg, #00d4ff, #7b2ff7, #ff6b9d);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  margin: 8px 0;
+  letter-spacing: 2px;
+}
+.panel {
+  background: rgba(20,20,35,0.9);
+  border: 1px solid rgba(100,100,255,0.15);
+  border-radius: 12px;
+  padding: 10px 16px;
+  margin: 6px 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+  max-width: 1100px;
+  width: 100%;
+}
+.panel label { font-size: 0.8em; color: #8888cc; }
+.panel select, .panel input[type=range] {
+  background: #1a1a30;
+  color: #e0e0e0;
+  border: 1px solid #333366;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 0.8em;
+}
+.panel input[type=range] { width: 80px; cursor: pointer; accent-color: #7b2ff7; }
+.ctrl-group { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+button {
+  background: linear-gradient(135deg, #2a2a4a, #1a1a35);
+  color: #c0c0e0;
+  border: 1px solid rgba(120,120,255,0.3);
+  border-radius: 8px;
+  padding: 6px 14px;
+  cursor: pointer;
+  font-size: 0.8em;
+  transition: all 0.2s;
+}
+button:hover { background: linear-gradient(135deg, #3a3a6a, #2a2a50); border-color: #7b2ff7; }
+button.active { background: linear-gradient(135deg, #7b2ff7, #4a1fa0); color: #fff; border-color: #9b5fff; }
+button.rec-active { background: linear-gradient(135deg, #ff2f5f, #a01f3f); color: #fff; animation: pulse 0.8s infinite; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.6} }
+#pedalBtn.on { background: linear-gradient(135deg, #ffb347, #e08820); color: #000; border-color: #ffcc70; }
+#visualizer {
+  border-radius: 12px;
+  border: 1px solid rgba(100,100,255,0.15);
+  background: rgba(5,5,15,0.95);
+  margin: 6px 0;
+  box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+}
+#pianoContainer {
+  position: relative;
+  margin: 6px 0;
+  background: linear-gradient(180deg, #1a1a2e, #12121f);
+  border-radius: 12px;
+  padding: 15px 15px 10px;
+  border: 1px solid rgba(100,100,255,0.2);
+  box-shadow: 0 8px 30px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.05);
+  overflow-x: auto;
+  max-width: 100%;
+}
+#piano {
+  position: relative;
+  height: 220px;
+  display: flex;
+}
+.white-key {
+  width: 44px;
+  height: 220px;
+  background: linear-gradient(180deg, #f5f5f0 0%, #e8e8e0 70%, #d8d8d0 100%);
+  border: 1px solid #999;
+  border-radius: 0 0 6px 6px;
+  cursor: pointer;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  padding-bottom: 6px;
+  transition: background 0.05s;
+  z-index: 1;
+}
+.white-key.pressed {
+  background: linear-gradient(180deg, #c8c8ff 0%, #a8a8e8 100%);
+  box-shadow: inset 0 2px 8px rgba(0,0,50,0.3);
+}
+.white-key.guide { background: linear-gradient(180deg, #ffe8a0 0%, #f0d080 100%); }
+.black-key {
+  position: absolute;
+  width: 28px;
+  height: 135px;
+  background: linear-gradient(180deg, #2a2a2a 0%, #111 60%, #000 100%);
+  border: 1px solid #000;
+  border-radius: 0 0 5px 5px;
+  cursor: pointer;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  padding-bottom: 5px;
+  box-shadow: 0 4px 8px rgba(0,0,0,0.6);
+  transition: background 0.05s;
+}
+.black-key.pressed {
+  background: linear-gradient(180deg, #5544aa 0%, #332277 100%);
+  height: 132px;
+}
+.black-key.guide { background: linear-gradient(180deg, #b8860b 0%, #8b6508 100%); }
+.key-label {
+  font-size: 0.6em;
+  color: #666;
+  pointer-events: none;
+  line-height: 1.2;
+  text-align: center;
+}
+.black-key .key-label { color: #999; }
+.key-binding {
+  font-size: 0.55em;
+  background: rgba(0,0,0,0.1);
+  border-radius: 3px;
+  padding: 1px 3px;
+  color: #888;
+  pointer-events: none;
+}
+.black-key .key-binding { background: rgba(255,255,255,0.1); color: #aaa; }
+.song-btn { margin: 2px; }
+#status { font-size: 0.75em; color: #6666aa; height: 1.2em; margin: 2px; }
+.hint { font-size: 0.7em; color: #555588; max-width: 1000px; text-align: center; margin: 4px; }
+</style>
+</head>
+<body>
+<h1>🎹 Web Piano Studio</h1>
+
+<div class="panel">
+  <div class="ctrl-group">
+    <label>音色</label>
+    <select id="timbre">
+      <option value="grand">三角钢琴</option>
+      <option value="ep">电钢琴</option>
+      <option value="synth">合成器</option>
+    </select>
+  </div>
+  <div class="ctrl-group">
+    <label>音量 <span id="volVal">70</span>%</label>
+    <input type="range" id="volume" min="0" max="100" value="70">
+  </div>
+  <div class="ctrl-group">
+    <label>混响 <span id="revVal">30</span>%</label>
+    <input type="range" id="reverb" min="0" max="100" value="30">
+  </div>
+  <div class="ctrl-group">
+    <label>八度偏移: <span id="octVal">0</span></label>
+    <div>
+      <button id="octDown">−</button>
+      <button id="octUp">+</button>
+    </div>
+  </div>
+  <div class="ctrl-group">
+    <label>延音</label>
+    <button id="pedalBtn">踏板 (Space)</button>
+  </div>
+  <div class="ctrl-group">
+    <label>可视化</label>
+    <select id="vizMode">
+      <option value="wave">波形</option>
+      <option value="spectrum">频谱</option>
+    </select>
+  </div>
+</div>
+
+<div class="panel">
+  <button id="recBtn">⏺ 录音</button>
+  <button id="playBtn">▶ 回放</button>
+  <button id="clearRecBtn">🗑 清除</button>
+  <span style="color:#555">|</span>
+  <button class="song-btn" data-song="twinkle">⭐ 小星星</button>
+  <button class="song-btn" data-song="ode">🎵 欢乐颂</button>
+  <button class="song-btn" data-song="canon">💕 卡农片段</button>
+  <button id="stopSongBtn">⏹ 停止</button>
+</div>
+
+<div id="status">点击琴键或按键盘开始演奏 | 键盘: Z-X=C3排, S-D等=黑键, 数字1-3切换八度</div>
+<canvas id="visualizer" width="1000" height="120"></canvas>
+<div id="pianoContainer"><div id="piano"></div></div>
+<div class="hint">支持鼠标点击/滑动演奏 · 多键和弦 · 键盘映射见琴键标注 · 空格=延音踏板</div>
+
+<script>
+// ==================== 音频引擎 ====================
+let audioCtx = null;
+let masterGain, reverbGain, dryGain, convolver, analyser;
+let activeNotes = {}; // key -> {oscillators, gains, startTime}
+let sustainPedal = false;
+let sustainedNotes = [];
+let volume = 0.7, reverbMix = 0.3, octaveShift = 0;
+let timbre = 'grand';
+let isRecording = false, recording = [], recordStart = 0;
+let isPlaying = false, playTimeouts = [];
+let songTimeouts = [], currentSong = null;
+
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = volume;
+  
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  
+  // 简易混响：用卷积混响器（程序生成脉冲响应）
+  convolver = audioCtx.createConvolver();
+  convolver.buffer = createReverbIR(2.0, 2.5);
+  
+  dryGain = audioCtx.createGain();
+  dryGain.gain.value = 1 - reverbMix;
+  reverbGain = audioCtx.createGain();
+  reverbGain.gain.value = reverbMix;
+  
+  dryGain.connect(masterGain);
+  reverbGain.connect(convolver);
+  convolver.connect(masterGain);
+  masterGain.connect(analyser);
+  analyser.connect(audioCtx.destination);
+}
+
+function createReverbIR(duration, decay) {
+  const rate = audioCtx.sampleRate;
+  const len = rate * duration;
+  const buf = audioCtx.createBuffer(2, len, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buf.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+  }
+  return buf;
+}
+
+function noteFreq(midi) {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+// 音色配置：泛音结构、包络、滤波
+const TIMBRES = {
+  grand: {
+    harmonics: [1, 0.5, 0.35, 0.22, 0.15, 0.1, 0.07, 0.05, 0.03, 0.02],
+    attack: 0.003, decay: 1.2, sustain: 0.4, release: 0.6,
+    filterBase: 8000, filterQ: 0.7,
+    hammerNoise: 0.15, noiseDecay: 0.04,
+    detune: 0.5, type: 'sine'
+  },
+  ep: {
+    harmonics: [1, 0.7, 0.4, 0.5, 0.1, 0.2, 0.05],
+    attack: 0.005, decay: 0.8, sustain: 0.5, release: 0.4,
+    filterBase: 4000, filterQ: 1.5,
+    hammerNoise: 0.08, noiseDecay: 0.03,
+    detune: 2, type: 'triangle',
+    tremolo: 5.5
+  },
+  synth: {
+    harmonics: [1, 0.8, 0.6, 0.5, 0.4, 0.3, 0.25, 0.2],
+    attack: 0.02, decay: 0.3, sustain: 0.8, release: 0.3,
+    filterBase: 3000, filterQ: 4,
+    hammerNoise: 0.02, noiseDecay: 0.01,
+    detune: 5, type: 'sawtooth',
+    lfo: 4.5, lfoDepth: 0.02
+  }
+};
+
+function noteOn(midi, velocity = 0.8) {
+  initAudio();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (activeNotes[midi]) noteOff(midi);
+  
+  const cfg = TIMBRES[timbre];
+  const freq = noteFreq(midi);
+  const now = audioCtx.currentTime;
+  
+  const noteGain = audioCtx.createGain();
+  noteGain.gain.value = 0;
+  
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.Q.value = cfg.filterQ;
+  filter.frequency.setValueAtTime(cfg.filterBase * (0.5 + velocity * 0.8), now);
+  filter.frequency.exponentialRampToValueAtTime(
+    Math.max(400, cfg.filterBase * 0.3 * velocity), now + cfg.decay * 2
+  );
+  
+  noteGain.connect(filter);
+  filter.connect(dryGain);
+  filter.connect(reverbGain);
+  
+  const oscillators = [];
+  const amp = velocity * 0.25;
+  
+  // 基频 + 泛音
+  cfg.harmonics.forEach((hAmp, i) => {
+    const hFreq = freq * (i + 1);
+    if (hFreq > audioCtx.sampleRate / 2) return;
+    const osc = audioCtx.createOscillator();
+    osc.type = i === 0 ? cfg.type : 'sine';
+    osc.frequency.value = hFreq;
+    osc.detune.value = (Math.random() - 0.5) * cfg.detune * 2;
+    const g = audioCtx.createGain();
+    g.gain.value = hAmp * amp * (i === 0 ? 1 : 0.8);
+    osc.connect(g);
+    g.connect(noteGain);
+    osc.start(now);
+    oscillators.push(osc);
+  });
+  
+  // 击弦瞬态噪声
+  if (cfg.hammerNoise > 0) {
+    const noiseLen = Math.ceil(audioCtx.sampleRate * 0.08);
+    const noiseBuf = audioCtx.createBuffer(1, noiseLen, audioCtx.sampleRate);
+    const nd = noiseBuf.getChannelData(0);
+    for (let i = 0; i < noiseLen; i++) nd[i] = (Math.random() * 2 - 1);
+    const noiseSrc = audioCtx.createBufferSource();
+    noiseSrc.buffer = noiseBuf;
+    const nFilter = audioCtx.createBiquadFilter();
+    nFilter.type = 'bandpass';
+    nFilter.frequency.value = Math.min(freq * 4, 8000);
+    nFilter.Q.value = 1;
+    const nGain = audioCtx.createGain();
+    nGain.gain.setValueAtTime(cfg.hammerNoise * velocity, now);
+    nGain.gain.exponentialRampToValueAtTime(0.0001, now + cfg.noiseDecay + 0.02);
+    noiseSrc.connect(nFilter);
+    nFilter.connect(nGain);
+    nGain.connect(dryGain);
+    nGain.connect(reverbGain);
+    noiseSrc.start(now);
+    oscillators.push(noiseSrc);
+  }
+  
+  // ADSR: Attack -> Decay -> Sustain
+  noteGain.gain.setValueAtTime(0, now);
+  noteGain.gain.linearRampToValueAtTime(1, now + cfg.attack);
+  noteGain.gain.setTargetAtTime(cfg.sustain, now + cfg.attack, cfg.decay / 3);
+  
+  activeNotes[midi] = { noteGain, oscillators, filter, startTime: now, cfg };
+  
+  if (isRecording) {
+    recording.push({ type: 'on', midi, time: performance.now() - recordStart, vel: velocity });
+  }
+  updateKeyVisual(midi, true);
+}
+
+function noteOff(midi) {
+  const note = activeNotes[midi];
+  if (!note) return;
+  const now = audioCtx.currentTime;
+  const cfg = note.cfg;
+  
+  if (sustainPedal) {
+    sustainedNotes.push(midi);
+    delete activeNotes[midi];
+    // 视觉保持按下由踏板逻辑处理
+    return;
+  }
+  
+  note.noteGain.gain.cancelScheduledValues(now);
+  note.noteGain.gain.setValueAtTime(note.noteGain.gain.value, now);
+  note.noteGain.gain.setTargetAtTime(0, now, cfg.release / 4);
+  
+  note.oscillators.forEach(o => {
+    try { o.stop(now + cfg.release + 0.5); } catch(e) {}
+  });
+  
+  delete activeNotes[midi];
+  updateKeyVisual(midi, false);
+  
+  if (isRecording) {
+    recording.push({ type: 'off', midi, time: performance.now() - recordStart });
+  }
+}
+
+function releaseSustain() {
+  sustainedNotes.forEach(midi => {
+    // 找到已释放的音，做简单释放（振荡器已停不处理，这里重建释放逻辑简化）
+  });
+  // 简化处理：踏板释放时对所有仍在activeNotes中的做正常释放
+  sustainedNotes = [];
+  refreshKeyVisuals();
+}
+
+// ==================== 键盘布局 ====================
+// C3 = MIDI 48, C6 = MIDI 84, 共37键
+const WHITE_PATTERN = [0,2,4,5,7,9,11]; // C D E F G A B
+const BLACK_PATTERN = [1,3,6,8,10]; // C# D# F# G# A#
+const START_MIDI = 48; // C3
+const END_MIDI = 84;  // C6
+
+// 电脑键盘映射 (基于原始八度，无偏移)
+const KEY_MAP = {
+  // 低八度 C3 区
+  'z': 48, 's': 49, 'x': 50, 'd': 51, 'c': 52, 'v': 53, 'g': 54, 'b': 55, 'h': 56, 'n': 57, 'j': 58, 'm': 59,
+  // 中八度 C4 区
+  'q': 60, '2': 61, 'w': 62, '3': 63, 'e': 64, 'r': 65, '5': 66, 't': 67, '6': 68, 'y': 69, '7': 70, 'u': 71, 'i': 72,
+  // 高八度 C5 区
+  '1': 72, 'q2': 0 // placeholder
+};
+// 重新设计更清晰的映射：两个八度 + 扩展
+const KEYBOARD_MAP = {};
+(function buildMap() {
+  // 八度1: Z行 (C3起)
+  const row1 = ['z','s','x','d','c','v','g','b','h','n','j','m'];
+  const oct1 = [48,49,50,51,52,53,54,55,56,57,58,59];
+  row1.forEach((k,i) => KEYBOARD_MAP[k] = oct1[i]);
+  // 八度2

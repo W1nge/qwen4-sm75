@@ -1,0 +1,17 @@
+# Binaries & MSVC build artifacts
+*.exe
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.log
+
+# Large local weight caches & Python bytecode
+*.sm75cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Temp files
+*.tmp

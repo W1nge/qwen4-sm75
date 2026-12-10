@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Neo Piano Studio · 网页钢琴</title>
+<style>
+  :root{
+    --bg:#0b0e14; --panel:#141926; --panel2:#1a2030; --line:#232b3d;
+    --txt:#dfe6f3; --dim:#8b96ad; --acc:#4f8cff; --acc2:#9d6bff;
+    --gold:#f5c542; --red:#ff5470; --green:#3ddc97;
+  }
+  *{box-sizing:border-box; margin:0; padding:0; user-select:none; -webkit-user-select:none;}
+  html,body{background:var(--bg); color:var(--txt); font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; min-height:100%;}
+  body{padding:14px 16px 30px; background:
+    radial-gradient(1200px 500px at 70% -10%, rgba(79,140,255,.08), transparent 60%),
+    radial-gradient(900px 400px at 10% 0%, rgba(157,107,255,.07), transparent 60%), var(--bg);}
+  header{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-bottom:12px;}
+  .logo{font-size:22px; font-weight:800; letter-spacing:.5px;
+    background:linear-gradient(90deg,var(--acc),var(--acc2),var(--gold));
+    -webkit-background-clip:text; background-clip:text; color:transparent;}
+  .logo small{font-size:12px; color:var(--dim); -webkit-text-fill-color:var(--dim); font-weight:400; margin-left:8px;}
+  .chip{font-size:12px; color:var(--dim); background:var(--panel); border:1px solid var(--line); border-radius:20px; padding:4px 12px;}
+  .chip b{color:var(--green);}
+  .layout{display:grid; grid-template-columns:minmax(0,1fr) 330px; gap:14px; align-items:start;}
+  @media (max-width:1080px){ .layout{grid-template-columns:1fr;} }
+  .panel{background:linear-gradient(180deg,var(--panel),#11151f); border:1px solid var(--line); border-radius:14px; padding:12px 14px; box-shadow:0 8px 24px rgba(0,0,0,.35);}
+  .panel + .panel{margin-top:12px;}
+  .ptitle{font-size:13px; font-weight:700; color:var(--dim); text-transform:uppercase; letter-spacing:1.5px; margin-bottom:10px; display:flex; align-items:center; gap:8px;}
+  .ptitle::before{content:""; width:8px; height:8px; border-radius:2px; background:linear-gradient(135deg,var(--acc),var(--acc2)); display:inline-block;}
+  canvas{display:block; width:100%; border-radius:10px; background:#0a0d13; border:1px solid #1c2333;}
+  #vizWave{height:110px; margin-bottom:10px;}
+  #vizSpec{height:110px;}
+  /* ---------- 钢琴 ---------- */
+  #pianoWrap{overflow-x:auto; padding-bottom:6px;}
+  #piano{position:relative; height:210px; min-width:900px; margin:0 auto;
+    background:linear-gradient(180deg,#171c2a 0%,#10141f 100%);
+    border:1px solid var(--line); border-radius:12px; padding:10px 10px 0;}
+  .key{position:absolute; cursor:pointer; touch-action:none;}
+  .key.white{top:0; height:190px; width:calc(100%/21); border-radius:0 0 7px 7px;
+    background:linear-gradient(180deg,#fdfdfd 0%,#f2f3f5 70%,#e2e5ea 100%);
+    border:1px solid #9aa2b1; border-top-color:#c8cdd6;
+    box-shadow:inset 0 -8px 12px rgba(0,0,0,.08), 0 4px 6px rgba(0,0,0,.45);
+    z-index:1;}
+  .key.white.active{background:linear-gradient(180deg,#dfe6f5,#c9d4ea); box-shadow:inset 0 3px 8px rgba(0,0,0,.25), 0 2px 3px rgba(0,0,0,.4);}
+  .key.black{top:0; height:118px; width:calc(100%/21*0.62); border-radius:0 0 5px 5px;
+    background:linear-gradient(180deg,#3a4152 0%,#171b26 80%,#000 100%);
+    border:1px solid #000; box-shadow:0 5px 8px rgba(0,0,0,.6), inset 0 -6px 8px rgba(255,255,255,.06);
+    z-index:2;}
+  .key.black.active{background:linear-gradient(180deg,#31456e,#101a30); box-shadow:0 2px 4px rgba(0,0,0,.6), inset 0 4px 8px rgba(0,0,0,.5);}
+  .key .nm{position:absolute; bottom:20px; left:0; right:0; text-align:center; font-size:10px; color:#8a90a0; pointer-events:none;}
+  .key.black .nm{bottom:16px; color:#7d8598; font-size:9px;}
+  .key .kb{position:absolute; bottom:4px; left:0; right:0; text-align:center; font-size:9px; color:#b9c2d6; pointer-events:none;
+    background:rgba(79,140,255,.12); border-radius:4px; margin:0 6px; padding:1px 0;}
+  .key.black .kb{color:#9fb4dd; background:rgba(79,140,255,.15);}
+  .key.lit{outline:3px solid var(--gold); outline-offset:-2px; z-index:3;}
+  .key.white.lit{background:linear-gradient(180deg,#fff3d0,#ffe49a);}
+  .key.black.lit{background:linear-gradient(180deg,#8a6d1f,#5c4a12);}
+  /* ---------- 控件 ---------- */
+  .row{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;}
+  .row:last-child{margin-bottom:0;}
+  .seg{display:flex; background:#0e1220; border:1px solid var(--line); border-radius:9px; overflow:hidden;}
+  .seg button{background:none; border:none; color:var(--dim); padding:7px 12px; font-size:12px; cursor:pointer; transition:.15s;}
+  .seg button.on{background:linear-gradient(135deg,var(--acc),var(--acc2)); color:#fff;}
+  button.btn{background:var(--panel2); border:1px solid var(--line); color:var(--txt); border-radius:9px; padding:7px 13px; font-size:12.5px; cursor:pointer; transition:.15s;}
+  button.btn:hover{border-color:var(--acc); color:#fff;}
+  button.btn.primary{background:linear-gradient(135deg,var(--acc),var(--acc2)); border:none; color:#fff; font-weight:600;}
+  button.btn.rec{color:var(--red); border-color:rgba(255,84,112,.5);}
+  button.btn.rec.on{background:var(--red); color:#fff; animation:pulse 1s infinite;}
+  @keyframes pulse{50%{opacity:.55;}}
+  label.sl{display:flex; align-items:center; gap:7px; font-size:12px; color:var(--dim); flex:1; min-width:130px;}
+  label.sl input{flex:1; accent-color:var(--acc); cursor:pointer;}
+  label.sl b{color:var(--txt); min-width:34px; text-align:right; font-variant-numeric:tabular-nums;}
+  .chk{display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--txt); cursor:pointer;}
+  .chk input{accent-color:var(--gold); width:15px; height:15px; cursor:pointer;}
+  .tracks{display:flex; flex-direction:column; gap:7px;}
+  .track{display:flex; align-items:center; gap:9px; background:#0e1220; border:1px solid var(--line); border-radius:9px; padding:7px 10px; cursor:pointer; transition:.15s;}
+  .track:hover{border-color:var(--acc);}
+  .track.on{border-color:var(--gold); background:rgba(245,197,66,.06);}
+  .track .tn{font-size:13px; font-weight:600;}
+  .track .td{font-size:11px; color:var(--dim); margin-left:auto;}
+  .play{width:30px; height:30px; border-radius:50%; border:none; background:linear-gradient(135deg,var(--acc),var(--acc2)); color:#fff; cursor:pointer; font-size:12px; flex-shrink:0;}
+  .hint{font-size:11.5px; color:var(--dim); line-height:1.7; margin-top:8px;}
+  .hint kbd{background:#0e1220; border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 5px; font-size:10.5px; color:#b9c2d6;}
+  #recInfo{font-size:12px; color:var(--dim); margin-top:8px; min-height:16px;}
+  footer{text-align:center; color:#3d465c; font-size:11px; margin-top:16px;}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">🎹 Neo Piano Studio<small>Web Audio 合成钢琴 · 纯原生实现</small></div>
+  <div class="chip">音色引擎：<b id="engInfo">就绪</b></div>
+  <div class="chip">复音数：<b id="polyInfo">0</b></div>
+</header>
+
+<div class="layout">
+  <!-- 左：钢琴 + 可视化 -->
+  <div>
+    <div class="panel">
+      <div class="ptitle">键盘 · Keyboard（支持鼠标 / 触屏 / 滑奏）</div>
+      <div id="pianoWrap"><div id="piano"></div></div>
+    </div>
+    <div class="panel">
+      <div class="ptitle">实时可视化 · Visualizer</div>
+      <canvas id="vizWave"></canvas>
+      <canvas id="vizSpec"></canvas>
+    </div>
+  </div>
+
+  <!-- 右：控制台 -->
+  <div>
+    <div class="panel">
+      <div class="ptitle">音色与效果</div>
+      <div class="seg" id="timbreSeg">
+        <button data-t="grand" class="on">🎹 三角钢琴</button>
+        <button data-t="epiano">🎸 电钢琴</button>
+        <button data-t="synth">🎛 合成器</button>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <label class="sl">音量<input type="range" id="vol" min="0" max="1" step="0.01" value="0.8"><b id="volV">80%</b></label>
+        <label class="sl">混响<input type="range" id="rev" min="0" max="1" step="0.01" value="0.3"><b id="revV">30%</b></label>
+      </div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="sustainChk"> 延音踏板（空格键）</label>
+      </div>
+      <div class="row">
+        <span style="font-size:12px;color:var(--dim);">八度偏移：</span>
+        <button class="btn" id="octDown">−</button>
+        <b id="octV" style="min-width:26px;text-align:center;">0</b>
+        <button class="btn" id="octUp">+</button>
+        <span style="font-size:11px;color:var(--dim);">（← / → 或 Z / X）</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="ptitle">录音 · Recording</div>
+      <div class="row">
+        <button class="btn rec" id="recBtn">● 录音</button>
+        <button class="btn primary" id="playBtn">► 回放</button>
+        <button class="btn" id="clearBtn">✕ 清除</button>
+      </div>
+      <div id="recInfo">点击录音后开始演奏，音符与力度将被完整记录。</div>
+    </div>
+
+    <div class="panel">
+      <div class="ptitle">曲目 · Songs（自动演奏 + 跟弹高亮）</div>
+      <div class="tracks" id="trackList"></div>
+      <div class="hint">
+        <kbd>A</kbd>~<kbd>;</kbd> 白键 · <kbd>W E T Y U O P</kbd> 黑键 · <kbd>Z</kbd>/<kbd>X</kbd> 八度 · <kbd>空格</kbd> 延音 · <kbd>1/2/3</kbd> 切换音色
+      </div>
+    </div>
+  </div>
+</div>
+<footer>Neo Piano Studio · 基频+多阶泛音合成 / ADSR / 动态低通 / 击弦噪声 / 卷积混响 · 无外部依赖</footer>
+
+<script>
+"use strict";
+/* ============================================================
+   1. 音频引擎（Web Audio 合成）
+   ============================================================ */
+const Audio_ = {
+  ctx:null, master:null, bus:null, dry:null, wet:null, comp:null,
+  noiseBuf:null, sustain:false,
+  init(){
+    if(this.ctx) return;
+    const ctx = this.ctx = new (window.AudioContext||window.webkitAudioContext)();
+    // 主链路: bus -> comp -> master -> destination
+    this.bus = ctx.createGain(); this.bus.gain.value = 0.9;
+    this.comp = ctx.createDynamicsCompressor();
+    this.comp.threshold.value=-14; this.comp.knee.value=20; this.comp.ratio.value=4;
+    this.master = ctx.createGain(); this.master.gain.value = 0.8;
+    this.bus.connect(this.comp); this.comp.connect(this.master); this.master.connect(ctx.destination);
+    // 简易卷积混响
+    this.dry = ctx.createGain(); this.dry.gain.value = 0.85;
+    this.wet = ctx.createGain(); this.wet.gain.value = 0.3;
+    const conv = ctx.createConvolver(); conv.buffer = this.makeIR(2.4, 2.6);
+    this.dry.connect(this.comp);
+    this.wet.connect(conv); conv.connect(this.comp);
+    this.bus.connect(this.dry); this.bus.connect(this.wet);
+    // 噪声缓冲（击弦瞬态）
+    const len = ctx.sampleRate|0, buf = ctx.createBuffer(1,len,ctx.sampleRate), d = buf.getChannelData(0);
+    for(let i=0;i<len;i++) d[i]=Math.random()*2-1;
+    this.noiseBuf = buf;
+    document.getElementById('engInfo').textContent = ctx.sampleRate+' Hz';
+  },
+  makeIR(dur, decay){
+    const ctx=this.ctx, len=(ctx.sampleRate*dur)|0, buf=ctx.createBuffer(2,len,ctx.sampleRate);
+    for(let ch=0; ch<2; ch++){
+      const d=buf.getChannelData(ch);
+      for(let i=0;i<len;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/len, decay);
+    }
+    return buf;
+  },
+  setVolume(v){ if(this.master) this.master.gain.setTargetAtTime(v,this.ctx.currentTime,0.02); },
+  setReverb(v){ if(this.wet){ this.wet.gain.value=v*0.9; this.dry.gain.value=1-v*0.35; } },
+  midiToFreq(m){ return 440*Math.pow(2,(m-69)/12); }
+};
+
+/* ---- 三种音色参数 ---- */
+const TIMBRES = {
+  grand:  { partials:[{f:1,g:1},{f:1,g:.55},{f:2,g:.32},{f:3,g:.18},{f:4,g:.1},{f:5,g:.06},{f:6,g:.035}],
+            detune:1.6, decay:1.0, bright:5200, brightR:1400, hammer:0.5, hCut:2600, atk:0.002, rel:0.25, tremolo:0 },
+  epiano: { partials:[{f:1,g:1},{f:2,g:.4},{f:3,g:.12},{f:4,g:.05}],
+            detune:0.4, decay:0.8, bright:2600, brightR:900, hammer:0.28, hCut:1800, atk:0.003, rel:0.3, tremolo:4.6 },
+  synth:  { partials:[{f:1,g:1},{f:1,g:.3},{f:2,g:.5},{f:3,g:.3},{f:4,g:.2},{f:6,g:.1},{f:8,g:.05}],
+            detune:5, decay:1.2, bright:7000, brightR:2500, hammer:0.15, hCut:3500, atk:0.015, rel:0.35, tremolo:0 }
+};
+
+const activeNotes = new Map(); // midi -> voice
+
+function noteOn(midi, vel){
+  Audio_.init();
+  if(Audio_.ctx.state==='suspended') Audio_.ctx.resume();
+  noteOff(midi); // 同度先释放
+  const P = TIMBRES[timbre], ctx = Audio_.ctx, t = ctx.currentTime;
+  const freq = Audio_.midiToFreq(midi);
+  const out = ctx.createGain(); out.gain.value = 0;
+  const filt = ctx.createBiquadFilter(); filt.type='lowpass'; filt.Q.value=0.5;
+  filt.connect(out); out.connect(Audio_.bus);
+
+  const oscs=[], gains=[];
+  P.partials.forEach((p,i)=>{
+    const f = freq*p.f;
+    if(f>17000) return;
+    const g = ctx.createGain();
+    g.gain.value = p.g * Math.min(1, 1.2 - i*0.08);
+    const o = ctx.createOscillator();
+    o.type = (timbre==='synth' && i>3) ? 'square' : 'sine';
+    o.frequency.value = f;
+    o.detune.value = (Math.random()-0.5)*2*P.detune;
+    o.connect(g); g.connect(filt); o.start(t);
+    oscs.push(o); gains.push(g);
+  });
+  // 击弦瞬态噪声
+  const nz = ctx.createBufferSource(); nz.buffer = Audio_.noiseBuf; nz.loop = true;
+  const nf = ctx.createBiquadFilter(); nf.type='bandpass';
+  nf.frequency.value = Math.min(9000, freq*6); nf.Q.value = 0.8;
+  const ng = ctx.createGain();
+  ng.gain.setValueAtTime(P.hammer*vel*0.5, t);
+  ng.gain.exponentialRampToValueAtTime(0.0001, t+0.09);
+  nz.connect(nf); nf.connect(ng); ng.connect(Audio_.bus);
+  nz.start(t); nz.stop(t+0.12);
+  // ADSR: 快速起音 -> 低通亮度包络 -> 长衰减
+  const peak = vel*0.5/Math.sqrt(Math.max(1,oscs.length*0.5));
+  out.gain.setValueAtTime(0,t);
+  out.gain.linearRampToValueAtTime(peak, t+P.atk);
+  out.gain.setTargetAtTime(peak*0.28, t+P.atk, P.decay*2.2);
+  filt.frequency.setValueAtTime(Math.min(16000, P.bright*(0.4+vel*0.6)+freq*2), t);
+  filt.frequency.setTargetAtTime(P.brightR+freq, t+0.05, 0.6);
+  // 电钢琴颤音 LFO
+  let lfo=null, lfoG=null;
+  if(P.tremolo>0){
+    lfo=ctx.createOscillator(); lfoG=ctx.createGain();
+    lfo.frequency.value=P.tremolo; lfoG.gain.value=peak*0.12;
+    lfo.connect(lfoG); lfoG.connect(out.gain); lfo.start(t);
+  }
+  const voice = {oscs, gains, filt, nz, lfo, midi, vel,
+    release(rel){
+      const now = ctx.currentTime;
+      out.gain.cancelScheduledValues(now);
+      out.gain.setTargetAtTime(0.0001, now, rel);
+      oscs.forEach(o=>{ try{o.stop(now+2.5

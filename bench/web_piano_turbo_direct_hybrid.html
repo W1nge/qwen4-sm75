@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🎹 Web Piano Studio</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:linear-gradient(135deg,#0d0d1a 0%,#1a1a2e 50%,#16213e 100%);color:#e0e0e0;font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:10px;user-select:none}
+h1{font-size:1.6em;margin:8px 0;background:linear-gradient(90deg,#00d4ff,#7b2ff2,#ff6b9d);-webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:2px}
+.container{width:100%;max-width:1100px;display:flex;flex-direction:column;align-items:center;gap:10px}
+.panel{background:rgba(20,20,40,0.85);border:1px solid rgba(100,100,255,0.15);border-radius:12px;padding:12px 16px;width:100%;backdrop-filter:blur(10px)}
+.panel-title{font-size:.75em;color:#8888cc;text-transform:uppercase;letter-spacing:1px;margin-bottom:8px}
+.controls-row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.ctrl-group{display:flex;flex-direction:column;gap:3px;align-items:center}
+.ctrl-group label{font-size:.7em;color:#aaa}
+.ctrl-group .val{font-size:.7em;color:#00d4ff;min-width:30px;text-align:center}
+input[type=range]{-webkit-appearance:none;width:100px;height:4px;background:#333;border-radius:2px;outline:none}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;background:#00d4ff;border-radius:50%;cursor:pointer}
+select,button{background:rgba(40,40,70,0.9);color:#e0e0e0;border:1px solid rgba(100,100,255,0.3);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:.8em;transition:all .2s}
+button:hover{background:rgba(60,60,100,0.9);border-color:#00d4ff}
+button.active{background:rgba(0,150,255,0.3);border-color:#00d4ff;color:#00d4ff}
+button.rec{color:#ff4444}
+button.rec.active{background:rgba(255,50,50,0.3);border-color:#ff4444;color:#ff4444}
+.piano-wrapper{width:100%;overflow-x:auto;padding:10px 0}
+.piano{position:relative;height:220px;margin:0 auto}
+.white-key{position:absolute;top:0;width:38px;height:210px;background:linear-gradient(180deg,#f8f8f8 0%,#fff 85%,#e8e8e8 100%);border:1px solid #999;border-radius:0 0 6px 6px;cursor:pointer;z-index:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;padding-bottom:4px;transition:background .04s}
+.white-key:active,.white-key.pressed{background:linear-gradient(180deg,#ddd 0%,#eee 100%);height:208px}
+.white-key .note-name{font-size:.55em;color:#666;pointer-events:none}
+.white-key .kb-key{font-size:.5em;color:#999;background:rgba(0,0,0,0.08);border-radius:3px;padding:0 3px;pointer-events:none}
+.black-key{position:absolute;top:0;width:24px;height:135px;background:linear-gradient(180deg,#1a1a1a 0%,#333 60%,#222 100%);border:1px solid #000;border-radius:0 0 4px 4px;cursor:pointer;z-index:2;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;padding-bottom:3px;transition:background .04s}
+.black-key:active,.black-key.pressed{background:linear-gradient(180deg,#333 0%,#444 100%);height:133px}
+.black-key .note-name{font-size:.45em;color:#888;pointer-events:none}
+.black-key .kb-key{font-size:.42em;color:#666;pointer-events:none}
+canvas{width:100%;height:120px;border-radius:8px;background:rgba(10,10,20,0.8);border:1px solid rgba(100,100,255,0.1)}
+.song-btn{font-size:.75em;padding:4px 8px}
+.stop-btn{color:#ff6b6b}
+.info{font-size:.65em;color:#666;text-align:center;margin-top:4px}
+</style>
+</head>
+<body>
+<h1>🎹 Web Piano Studio</h1>
+<div class="container">
+<div class="panel">
+<div class="panel-title">可视化 Visualizer</div>
+<canvas id="viz"></canvas>
+</div>
+<div class="panel">
+<div class="panel-title">控制面板 Controls</div>
+<div class="controls-row">
+<div class="ctrl-group">
+<label>音色 Tone</label>
+<select id="toneSelect">
+<option value="grand">三角钢琴 Grand</option>
+<option value="epiano">电钢琴 EPiano</option>
+<option value="synth">合成器 Synthesizer</option>
+</select>
+</div>
+<div class="ctrl-group">
+<label>音量 Volume</label>
+<input type="range" id="volSlider" min="0" max="100" value="70">
+<span class="val" id="volVal">70</span>
+</div>
+<div class="ctrl-group">
+<label>混响 Reverb</label>
+<input type="range" id="revSlider" min="0" max="100" value="30">
+<span class="val" id="revVal">30</span>
+</div>
+<div class="ctrl-group">
+<label>八度 Octave</label>
+<input type="range" id="octSlider" min="-2" max="2" value="0" step="1">
+<span class="val" id="octVal">0</span>
+</div>
+<div class="ctrl-group">
+<label>延音 Sustain</label>
+<button id="sustainBtn">OFF</button>
+</div>
+</div>
+</div>
+<div class="panel">
+<div class="panel-title">录音 Recording</div>
+<div class="controls-row">
+<button id="recBtn" class="rec">⏺ 录音</button>
+<button id="playBtn">► 回放</button>
+<button id="clearBtn" class="stop-btn">✕ 清除</button>
+<span id="recInfo" style="font-size:.7em;color:#888"></span>
+</div>
+</div>
+<div class="panel">
+<div class="panel-title">内置曲目 Songs</div>
+<div class="controls-row">
+<button class="song-btn" data-song="star">🌟 小星星</button>
+<button class="song-btn" data-song="ode">🎵 欢乐颂</button>
+<button class="song-btn" data-song="canon">💕 卡农</button>
+<button id="stopSongBtn" class="stop-btn">⏹ 停止</button>
+</div>
+</div>
+<div class="piano-wrapper">
+<div class="piano" id="piano"></div>
+</div>
+<div class="info">键盘映射: 2=W 3=E 4=R 5=T 6=Y 7=U | Q=W2 E=W3 ... | 空格=延音踏板 | 按任意键开始音频</div>
+</div>
+
+<script>
+// ==================== CONFIGURATION ====================
+const WHITE_W = 38, BLACK_W = 24, BLACK_H = 135, WHITE_H = 210;
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+
+// Note definitions: C3 to C6 = 37 notes
+const NOTES = [];
+for(let oct = 3; oct <= 5; oct++){
+  for(let i = 0; i < 12; i++){
+    NOTES.push({name: NOTE_NAMES[i]+oct, midi: (oct+1)*12+i, type: [1,0,1,0,1,1,0,1,0,1,0,1][i]?'white':'black'});
+  }
+}
+NOTES.push({name:'C6', midi:72+12, type:'white'}); // C6
+
+// Keyboard mapping (lowercase = octave 0, uppercase = octave +1)
+const KEY_MAP = {};
+const KEY_LABELS = {};
+// Lower row (octave offset 0)
+const lowerKeys = '1234567890-=';
+const lowerNotes = [60,62,64,65,67,69,71,72,74,76,77,79]; // C4,D4,E4,F4,G4,A4,B4,C5,D5,E5,F5,G5
+// Upper row (octave offset +1)
+const upperKeys = 'QWERTYUIOP[]';
+const upperNotes = [72,74,76,77,79,81,83,84,86,88,89,91,92,93]; // C5,D5,E5,F5,G5,A5,B5,C6,D6,E6,F6,G6,A6
+
+// Actually let me redefine more carefully for C3-C6 range
+// Let me map keys to actual MIDI notes in range 48-84
+// Lower row: C3 area, Upper row: C4 area
+// Let me use a simpler approach
+
+const KEYBOARD_MAP = {
+  // Lower octave (C3-B3) - keys: Z X C V B N M , . /
+  'z': 48, 's': 49, 'x': 50, 'd': 51, 'c': 52, 'v': 53, 'g': 54, 'b': 55, 'h': 56, 'n': 57, 'j': 58, 'm': 59,
+  // Middle octave (C4-B4) - keys: Q 2 W 3 E R 4 T 5 F 6 Y 7 U
+  'q': 60, '2': 61, 'w': 62, '3': 63, 'e': 64, 'r': 65, '5': 66, 't': 67, '6': 68, 'y': 69, '7': 70, 'u': 71,
+  // Upper octave (C5-B5) - keys: i 9 o 0 p [ ]
+  'i': 72, '9': 73, 'o': 74, '0': 75, 'p': 76,
+  // C6
+  '[': 84
+};
+
+// Reverse map
+const NOTE_TO_KEYS = {};
+for(const [k, n] of Object.entries(KEYBOARD_MAP)){
+  if(!NOTE_TO_KEYS[n]) NOTE_TO_KEYS[n] = [];
+  NOTE_TO_KEYS[n].push(k);
+}
+
+// ==================== AUDIO ENGINE ====================
+let audioCtx = null;
+let masterGain = null;
+let reverbNode = null;
+let reverbGain = null;
+let dryGain = null;
+let analyser = null;
+let sustainOn = false;
+let sustainNotes = new Set();
+let activeNotes = new Map(); // midi -> {oscillators, gain, startTime}
+let octaveShift = 0;
+let currentTone = 'grand';
+let volume = 0.7;
+let reverbAmount = 0.3;
+
+function initAudio(){
+  if(audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = volume;
+  
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  
+  // Reverb
+  reverbGain = audioCtx.createGain();
+  reverbGain.gain.value = reverbAmount;
+  dryGain = audioCtx.createGain();
+  dryGain.gain.value = 1 - reverbAmount * 0.5;
+  
+  const convolver = audioCtx.createConvolver();
+  convolver.buffer = createReverbIR(2.5, 2.5);
+  reverbNode = convolver;
+  
+  masterGain.connect(analyser);
+  analyser.connect(dryGain);
+  dryGain.connect(audioCtx.destination);
+  analyser.connect(reverbGain);
+  reverbGain.connect(convolver);
+  convolver.connect(audioCtx.destination);
+  
+  // Store convolver ref for updates
+  window._convolver = convolver;
+}
+
+function createReverbIR(duration, decay){
+  const sr = audioCtx.sampleRate;
+  const len = sr * duration;
+  const buf = audioCtx.createBuffer(2, len, sr);
+  for(let ch = 0; ch < 2; ch++){
+    const data = buf.getChannelData(ch);
+    for(let i = 0; i < len; i++){
+      data[i] = (Math.random()*2-1) * Math.pow(1 - i/len, decay);
+    }
+  }
+  return buf;
+}
+
+function midiToFreq(midi){
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+function createHammerNoise(audioCtx, duration){
+  const sr = audioCtx.sampleRate;
+  const len = Math.floor(sr * 0.03);
+  const buf = audioCtx.createBuffer(1, len, sr);
+  const data = buf.getChannelData(0);
+  for(let i = 0; i < len; i++){
+    data[i] = (Math.random()*2-1) * Math.exp(-i/(len*0.2));
+  }
+  return buf;
+}
+
+function playNote(midi){
+  initAudio();
+  if(audioCtx.state === 'suspended') audioCtx.resume();
+  midi = midi + octaveShift * 12;
+  if(midi < 21 || midi > 108) return;
+  if(activeNotes.has(midi)) return;
+  
+  const freq = midiToFreq(midi);
+  const now = audioCtx.currentTime;
+  const noteGain = audioCtx.createGain();
+  noteGain.gain.value = 0;
+  noteGain.connect(masterGain);
+  
+  const oscillators = [];
+  const gains = [];
+  
+  if(currentTone === 'grand'){
+    // Grand piano: rich harmonics with natural decay
+    const harmonics = [
+      {f: freq, g: 1.0, d: 4.0},
+      {f: freq*2, g: 0.5, d: 3.0},
+      {f: freq*3, g: 0.25, d: 2.5},
+      {f: freq*4, g: 0.12, d: 2.0},
+      {f: freq*5, g: 0.06, d: 1.5},
+      {f: freq*6, g: 0.03, d: 1.2},
+      {f: freq*7, g: 0.015, d: 1.0},
+    ];
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = Math.min(freq * 8, 12000);
+    filter.Q.value = 0.7;
+    filter.connect(noteGain);
+    
+    for(const h of harmonics){
+      if(h.f > 18000) continue;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.frequency.value = h.f;
+      osc.type = 'sine';
+      g.gain.value = h.g * 0.15;
+      osc.connect(g);
+      g.connect(filter);
+      osc.start(now);
+      oscillators.push(osc);
+      gains.push(g);
+    }
+    // ADSR
+    noteGain.gain.setValueAtTime(0, now);
+    noteGain.gain.linearRampToValueAtTime(0.8, now + 0.005);
+    noteGain.gain.exponentialRampToValueAtTime(0.4, now + 0.3);
+    noteGain.gain.exponentialRampToValueAtTime(0.2, now + 1.5);
+    noteGain.gain.setTargetAtTime(0.12, now + 2, 1.5);
+    
+    // Hammer noise
+    const noiseBuf = createHammerNoise(audioCtx, 0.03);
+    const noiseSrc = audioCtx.createBufferSource();
+    noiseSrc.buffer = noiseBuf;
+    const noiseGain = audioCtx.createGain();
+    noiseGain.gain.value = 0.03;
+    const noiseFilter = audioCtx.createBiquadFilter();
+    noiseFilter.type = 'bandpass';
+    noiseFilter.frequency.value = freq * 3;
+    noiseFilter.Q.value = 2;
+    noiseSrc.connect(noiseFilter);
+    noiseFilter.connect(noiseGain);
+    noiseGain.connect(masterGain);
+    noiseSrc.start(now);
+    noiseSrc.stop(now + 0.03);
+    
+    activeNotes.set(midi, {oscillators, gains, noteGain, filter, startTime: now});
+    
+  } else if(currentTone === 'epiano'){
+    // Electric piano: FM synthesis style
+    const modFreq = freq * 3;
+    const mod = audioCtx.createOscillator();
+    const modG = audioCtx.createGain();
+    modG.gain.value = freq * 0.8;
+    modG.gain.setValueAtTime(freq * 0.8, now);
+    modG.gain.exponentialRampToValueAtTime(freq * 0.1, now + 0.5);
+    mod.frequency.value = modFreq;
+    mod.start(now);
+    
+    const carrier = audioCtx.createOscillator();
+    carrier.frequency.value = freq;
+    carrier.type = 'sine';
+    mod.connect(modG);
+    modG.connect(carrier.frequency);
+    carrier.connect(noteGain);
+    carrier.start(now);
+    
+    // Add a subtle second harmonic
+    const osc2 = audioCtx.createOscillator();
+    const g2 = audioCtx.createGain();
+    osc2.frequency.value = freq * 2;
+    osc2.type = 'sine';
+    g2.gain.value = 0.08;
+    osc2.connect(g2);
+    g2.connect(noteGain);
+    osc2.start(now);
+    
+    noteGain.gain.setValueAtTime(0, now);
+    noteGain.gain.linearRampToValueAtTime(0.7, now + 0.003);
+    noteGain.gain.exponentialRampToValueAtTime(0.3, now + 0.5);
+    noteGain.gain.setTargetAtTime(0.15, now + 1, 2);
+    
+    activeNotes.set(midi, {oscillators: [carrier, mod, osc2], gains: [g2], noteGain, startTime: now});
+    
+  } else {
+    // Synthesizer: sawtooth + square with filter
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 2000;
+    filter.Q.value = 3;
+    filter.connect(noteGain);
+    
+    const osc1 = audioCtx.createOscillator();
+    osc1.type = 'sawtooth';
+    osc1.frequency.value = freq;
+    const osc2 = audioCtx.createOscillator();
+    osc2.type = 'square';
+    osc2.frequency.value = freq * 1.002; // slight detune
+    const g1 = audioCtx.createGain();
+    g1.gain.value = 0.3;
+    const g2 = audioCtx.createGain();
+    g2.gain.value = 0.15;
+    osc1.connect(g1); g1.connect(filter);
+    osc2.connect(g2); g2.connect(filter);
+    osc1.start(now); osc2.start(now);
+    
+    // ADSR
+    noteGain.gain.setValueAtTime(0, now);
+    noteGain.gain.linearRampToValueAtTime(0.6, now + 0.02);
+    noteGain.gain.linearRampToValueAtTime(0.4, now + 0.1);
+    noteGain.gain.setTargetAtTime(0.3, now + 0.1, 1);
+    
+    activeNotes.set(midi, {oscillators: [osc1, osc2], gains: [g1, g2], noteGain, filter, startTime: now});
+  }
+  
+  // Visual feedback
+  const keyEl = document.querySelector(`[data-midi="${midi}"]`);
+  if(keyEl) keyEl.classList.add('pressed');
+  
+  // Record
+  if(isRecording){
+    recording.push({midi, time: Date.now() - recordStartTime, type: 'on'});
+  }
+}
+
+function stopNote(midi){
+  midi = midi + octaveShift * 12;
+  const note = activeNotes.get(midi);
+  if(!note) return;
+  
+  const now = audioCtx.currentTime;
+  note.noteGain.gain.cancelScheduledValues(now);
+  note.noteGain.gain.setValueAtTime(note.noteGain.gain.value, now);
+  note.noteGain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+  
+  setTimeout(()=>{
+    try{
+      note.oscillators.forEach(o => o.stop());
+      note.noteGain.disconnect();
+    }catch(e){}
+  }, 400);
+  
+  activeNotes.delete(midi);
+  const keyEl = document.querySelector(`[data-midi="${midi}"]`);
+  if(keyEl) keyEl.classList.remove('pressed');
+  
+  if(isRecording){
+    recording.push({midi, time: Date.now() - recordStartTime, type: 'off'});
+  }
+}
+
+// ==================== Piano UI ====================
+function buildPiano(){
+  const piano = document.getElementById('piano');
+  piano

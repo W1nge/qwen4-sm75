@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio Piano · 网页钢琴</title>
+<style>
+  :root{
+    --bg:#0b0d12;
+    --bg2:#11141c;
+    --panel:#161a24;
+    --panel2:#1c2130;
+    --line:#262c3d;
+    --txt:#e8ecf5;
+    --dim:#8b95ad;
+    --acc:#4fd1c5;
+    --acc2:#a78bfa;
+    --gold:#f6c453;
+    --red:#f87171;
+    --whiteKey:#f7f8fb;
+    --whiteKeyEdge:#c9cfdd;
+    --blackKey:#15171f;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;
+    background:
+      radial-gradient(1200px 600px at 15% -10%, #1b2334 0%, transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, #241a33 0%, transparent 55%),
+      var(--bg);
+    color:var(--txt);
+    font-family:"Segoe UI",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+    padding:18px 18px 40px;
+  }
+  .wrap{max-width:1240px;margin:0 auto}
+
+  /* ---------- Header ---------- */
+  header{
+    display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+    padding:14px 18px;margin-bottom:16px;
+    background:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,0));
+    border:1px solid var(--line);border-radius:var(--radius);
+    backdrop-filter:blur(6px);
+  }
+  .logo{
+    width:42px;height:42px;border-radius:11px;flex:none;
+    background:linear-gradient(140deg,var(--acc),var(--acc2));
+    display:grid;place-items:center;font-size:22px;
+    box-shadow:0 6px 20px rgba(79,209,197,.25);
+  }
+  h1{font-size:19px;margin:0;letter-spacing:.4px}
+  h1 small{display:block;font-size:11.5px;color:var(--dim);font-weight:400;margin-top:3px;letter-spacing:.6px}
+  .spacer{flex:1}
+  .badge{
+    font-size:11px;color:var(--dim);border:1px solid var(--line);
+    padding:5px 10px;border-radius:999px;background:var(--panel);
+  }
+  .badge b{color:var(--acc);font-weight:600}
+
+  /* ---------- Panels ---------- */
+  .grid{display:grid;grid-template-columns:1fr 320px;gap:16px}
+  @media (max-width:1000px){.grid{grid-template-columns:1fr}}
+  .panel{
+    background:linear-gradient(180deg,var(--panel),var(--bg2));
+    border:1px solid var(--line);border-radius:var(--radius);
+    padding:14px;
+  }
+  .panel h2{
+    font-size:12px;text-transform:uppercase;letter-spacing:1.4px;
+    color:var(--dim);margin:0 0 12px;font-weight:600;
+    display:flex;align-items:center;gap:8px;
+  }
+  .panel h2::before{content:"";width:3px;height:13px;border-radius:2px;background:linear-gradient(var(--acc),var(--acc2))}
+
+  /* ---------- Visualizer ---------- */
+  .viz{
+    position:relative;border-radius:12px;overflow:hidden;
+    background:#080a0f;border:1px solid var(--line);
+    height:170px;
+  }
+  .viz canvas{display:block;width:100%;height:100%}
+  .viz .hint{
+    position:absolute;left:12px;bottom:9px;font-size:10.5px;color:#4a5468;
+    letter-spacing:.5px;pointer-events:none;
+  }
+
+  /* ---------- Controls ---------- */
+  .ctrls{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:14px}
+  .ctrl{
+    background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:10px 12px;
+  }
+  .ctrl label{display:block;font-size:10.5px;color:var(--dim);letter-spacing:.8px;text-transform:uppercase;margin-bottom:7px}
+  .ctrl .val{float:right;color:var(--acc);font-variant-numeric:tabular-nums;text-transform:none;letter-spacing:0}
+  input[type=range]{
+    -webkit-appearance:none;appearance:none;width:100%;height:4px;border-radius:4px;
+    background:linear-gradient(90deg,var(--acc) 0%,var(--acc) 50%,#2a3145 50%,#2a3145 100%);
+    outline:none;cursor:pointer;
+  }
+  input[type=range]::-webkit-slider-thumb{
+    -webkit-appearance:none;width:15px;height:15px;border-radius:50%;
+    background:#fff;border:3px solid var(--acc);cursor:grab;
+    box-shadow:0 2px 8px rgba(0,0,0,.5);
+  }
+  input[type=range]::-moz-range-thumb{
+    width:13px;height:13px;border-radius:50%;background:#fff;border:3px solid var(--acc);cursor:grab;
+  }
+  select,button{
+    font-family:inherit;font-size:12.5px;color:var(--txt);
+    background:var(--panel2);border:1px solid var(--line);border-radius:9px;
+    padding:8px 11px;cursor:pointer;transition:.16s;
+  }
+  select{width:100%}
+  select:focus,button:focus,input:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+  button:hover{background:#232a3c;border-color:#3a4considerable}
+  button:hover{background:#232a3c;border-color:#3a4460}
+  button:active{transform:translateY(1px)}
+  button.primary{background:linear-gradient(135deg,var(--acc),#3aa89e);border:none;color:#04211f;font-weight:600}
+  button.primary:hover{filter:brightness(1.08)}
+  button.danger{background:linear-gradient(135deg,var(--red),#c24b4b);border:none;color:#fff;font-weight:600}
+  button.ghost{background:transparent}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  .btnrow{display:flex;gap:8px;flex-wrap:wrap}
+  .btnrow button{flex:1;min-width:88px}
+
+  /* ---------- Toggle (sustain) ---------- */
+  .toggle{
+    display:flex;align-items:center;justify-content:space-between;gap:10px;
+    background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:9px 12px;cursor:pointer;
+    user-select:none;
+  }
+  .toggle span{font-size:12px}
+  .toggle small{display:block;color:var(--dim);font-size:10px;margin-top:2px}
+  .sw{width:42px;height:23px;border-radius:999px;background:#2a3145;position:relative;flex:none;transition:.2s}
+  .sw::after{content:"";position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#8b95ad;transition:.2s}
+  .toggle.on .sw{background:linear-gradient(90deg,var(--acc),var(--acc2))}
+  .toggle.on .sw::after{left:22px;background:#fff}
+
+  /* ---------- Songs ---------- */
+  .songs{display:grid;gap:8px}
+  .song{
+    display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:10px;
+    background:var(--panel2);border:1px solid var(--line);cursor:pointer;transition:.16s;
+  }
+  .song:hover{border-color:#3a4460;background:#212839}
+  .song.active{border-color:var(--acc);box-shadow:0 0 0 1px rgba(79,209,197,.25) inset}
+  .song .num{
+    width:26px;height:26px;border-radius:8px;flex:none;display:grid;place-items:center;
+    background:#232a3c;font-size:11px;color:var(--dim);font-weight:600;
+  }
+  .song.active .num{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#04211f}
+  .song .nm{font-size:12.5px}
+  .song .nm em{display:block;font-style:normal;font-size:10.5px;color:var(--dim);margin-top:2px}
+  .song .go{margin-left:auto;font-size:11px;color:var(--acc)}
+
+  /* ---------- Recorder ---------- */
+  .rec{display:flex;align-items:center;gap:9px}
+  .dot{width:9px;height:9px;border-radius:50%;background:#3a4460;flex:none}
+  .dot.live{background:var(--red);animation:pulse 1s infinite}
+  @keyframes pulse{50%{opacity:.25}}
+  .recinfo{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+
+  /* ---------- Piano ---------- */
+  .pianoShell{
+    margin-top:16px;padding:16px 16px 12px;
+    background:linear-gradient(180deg,#1a1f2c,#0d1017);
+    border:1px solid var(--line);border-radius:var(--radius);
+    box-shadow:0 20px 50px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.05);
+  }
+  .pianoTop{
+    display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;
+  }
+  .pianoTop .ttl{font-size:12px;color:var(--dim);letter-spacing:1px;text-transform:uppercase}
+  .octbtns{display:flex;align-items:center;gap:6px}
+  .octbtns button{padding:5px 10px;font-size:13px;line-height:1}
+  .octbtns .cur{
+    font-size:12px;color:var(--gold);min-width:74px;text-align:center;
+    font-variant-numeric:tabular-nums;
+  }
+  .activeNotes{
+    margin-left:auto;font-size:11px;color:var(--dim);
+    display:flex;gap:5px;flex-wrap:wrap;max-width:520px;justify-content:flex-end;
+  }
+  .activeNotes i{
+    font-style:normal;background:#232a3c;border:1px solid var(--line);
+    padding:2px 7px;border-radius:6px;color:var(--acc);font-size:10.5px;
+  }
+
+  .piano{
+    position:relative;height:230px;user-select:none;touch-action:none;
+    background:#05070b;border-radius:10px;padding:0;overflow:hidden;
+    border:1px solid #000;
+  }
+  .keys{position:absolute;inset:0}
+  .key{
+    position:absolute;top:0;cursor:pointer;
+    display:flex;flex-direction:column;justify-content:flex-end;align-items:center;
+    padding-bottom:8px;
+  }
+  .key.white{
+    height:100%;background:linear-gradient(180deg,#fff 0%,var(--whiteKey) 78%,#dfe3ec 100%);
+    border-left:1px solid var(--whiteKeyEdge);border-right:1px solid #aeb6c6;
+    border-bottom:2px solid #9aa3b5;border-radius:0 0 7px 7px;
+    box-shadow:inset 0 -12px 14px -10px rgba(0,0,0,.28), 0 3px 6px rgba(0,0,0,.4);
+    z-index:1;
+  }
+  .key.black{
+    height:62%;background:linear-gradient(180deg,#3a4054 0%,#1b1f2b 12%,var(--blackKey) 60%,#000 100%);
+    border:1px solid #000;border-radius:0 0 6px 6px;
+    box-shadow:0 5px 9px rgba(0,0,0,.65), inset 0 -6px 8px -4px rgba(255,255,255,.12);
+    z-index:3;
+  }
+  .key.white.down{
+    background:linear-gradient(180deg,#dfe6f2 0%,#c3ccdd 100%);
+    box-shadow:inset 0 6px 12px -4px rgba(0,0,0,.35);
+    transform:translateY(1px);
+  }
+  .key.black.down{
+    background:linear-gradient(180deg,#2b3550 0%,#141824 100%);
+    box-shadow:inset 0 5px 10px -3px rgba(0,0,0,.7);
+    transform:translateY(1px);
+  }
+  .key.white.down,.key.black.down{transition:transform .04s}
+  .key.hint{outline:2px solid var(--gold);outline-offset:-2px;z-index:4}
+  .key.hint.white{background:linear-gradient(180deg,#fff6dd,#f2d98f)}
+  .key.hint.black{background:linear-gradient(180deg,#6b5a2a,#2a2410)}
+  .key .lbl{
+    font-size:9.5px;color:#8a93a6;pointer-events:none;line-height:1.25;text-align:center;
+    font-weight:600;letter-spacing:.3px;
+  }
+  .key.black .lbl{color:#9aa6bd}
+  .key .kb{
+    font-size:9px;color:#5d6579;pointer-events:none;margin-top:2px;
+    background:rgba(0,0,0,.06);border-radius:4px;padding:1px 4px;
+  }
+  .key.black .kb{background:rgba(255,255,255,.07);color:#8f9ab1}
+  .key.white.down .lbl,.key.black.down .lbl{color:#111}
+
+  footer{margin-top:18px;text-align:center;font-size:11px;color:#4d566b;line-height:1.7}
+  footer kbd{
+    background:var(--panel2);border:1px solid var(--line);border-bottom-width:2px;
+    border-radius:5px;padding:1px 6px;font-family:inherit;font-size:10.5px;color:var(--dim);
+  }
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="logo">🎹</div>
+    <h1>Studio Piano
+      <small>Web Audio 合成钢琴 · 3 八度 · 录音 / 回放 / 曲目跟弹</small>
+    </h1>
+    <div class="spacer"></div>
+    <div class="badge">音频引擎 <b id="engineState">待启动</b></div>
+    <div class="badge">复音 <b id="polyCount">0</b></div>
+    <div class="badge">采样率 <b id="srText">—</b></div>
+  </header>
+
+  <div class="grid">
+    <!-- 左：可视化 + 琴 -->
+    <div>
+      <div class="panel">
+        <h2>波形 / 频谱</h2>
+        <div class="viz">
+          <canvas id="viz"></canvas>
+          <div class="hint" id="vizHint">示波器 · 按下琴键开始</div>
+        </div>
+
+        <div class="ctrls">
+          <div class="ctrl">
+            <label>音色 Timbre</label>
+            <select id="timbre">
+              <option value="grand">三角钢琴 Grand</option>
+              <option value="ep">电钢琴 Electric</option>
+              <option value="synth">合成器 Synthesizer</option>
+            </select>
+          </div>
+          <div class="ctrl">
+            <label>主音量 <span class="val" id="volVal">75%</span></label>
+            <input type="range" id="volume" min="0" max="100" value="75">
+          </div>
+          <div class="ctrl">
+            <label>混响 <span class="val" id="revVal">32%</span></label>
+            <input type="range" id="reverb" min="0" max="100" value="32">
+          </div>
+          <div class="ctrl">
+            <label>亮度 Tone <span class="val" id="toneVal">60%</span></label>
+            <input type="range" id="tone" min="0" max="100" value="60">
+          </div>
+          <div class="ctrl">
+            <label>可视化模式</label>
+            <select id="vizMode">
+              <option value="wave">示波器 Waveform</option>
+              <option value="spectrum">频谱 Spectrum</option>
+              <option value="bars">频谱柱 Bars</option>
+            </select>
+          </div>
+          <div class="ctrl">
+            <label>延音踏板 Sustain</label>
+            <div class="toggle on" id="sustainToggle" role="switch" aria-checked="true" tabindex="0">
+              <span>开启<small>踩下 (Shift)</small></span>
+              <div class="sw"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pianoShell">
+        <div class="pianoTop">
+          <div class="ttl">键盘 37 键 · C3 – C6</div>
+          <div class="octbtns">
+            <button id="octDown" title="降低八度">−</button>
+            <div class="cur" id="octCur">八度偏移 0</div>
+            <button id="octUp" title="升高八度">+</button>
+            <button class="ghost" id="octReset" title="复位">复位</button>
+          </div>
+          <div class="activeNotes" id="activeNotes"></div>
+        </div>
+        <div class="piano" id="piano">
+          <div class="keys" id="keys"></div>
+        </div>
+      </div>
+
+      <footer>
+        电脑键盘：<kbd>Z</kbd><kbd>S</kbd><kbd>X</kbd><kbd>D</kbd><kbd>C</kbd><kbd>V</kbd><kbd>G</kbd><kbd>B</kbd><kbd>H</kbd><kbd>N</kbd><kbd>J</kbd><kbd>M</kbd> 等对应白键，
+        <kbd>2</kbd><kbd>3</kbd><kbd>5</kbd><kbd>6</kbd><kbd>7</kbd> 对应黑键 · <kbd>Shift</kbd> 延音 · <kbd>←</kbd><kbd>→</kbd> 八度 · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切换音色（配合 <kbd>Ctrl</kbd>）<br>
+        支持鼠标按住滑动演奏、多点触控与复音。
+      </footer>
+    </div>
+
+    <!-- 右：曲目 + 录音 -->
+    <div style="display:grid;gap:16px;align-content:start">
+      <div class="panel">
+        <h2>内置曲目</h2>
+        <div class="songs" id="songs"></div>
+        <div class="btnrow" style="margin-top:10px">
+          <button id="playSong" class="primary">自动演奏</button>
+          <button id="followSong">跟弹高亮</button>
+          <button id="stopSong" disabled>停止</button>
+        </div>
+        <div style="margin-top:10px;font-size:11px;color:var(--dim);line-height:1.6" id="songInfo">
+          选择一首曲目，点击「自动演奏」聆听，或开启「跟弹高亮」跟着琴键提示练习。
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>录音 / 回放</h2>
+        <div class="rec">
+          <div class="dot" id="recDot"></div>
+          <div class="recinfo" id="recInfo">未录音</div>
+        </div>
+        <div class="btnrow" style="margin-top:11px">
+          <button id="recBtn" class="danger">● 录音</button>
+          <button id="playRec" class="primary" disabled>回放</button>
+          <button id="clearRec" disabled>清除</button>
+        </div>

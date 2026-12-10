@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🎹 Web Piano Studio</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+:root{--bg:#0a0a1a;--panel:#12122a;--border:#2a2a4a;--accent:#6c5ce7;--accent2:#a29bfe;--text:#e0e0f0;--text2:#8888aa;--green:#00e676;--red:#ff5252;--orange:#ffab40}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;overflow-x:hidden}
+#app{max-width:1200px;margin:0 auto;padding:10px}
+header{text-align:center;padding:12px 0;background:linear-gradient(135deg,#1a1a3e,#2d1b69);border-radius:12px;margin-bottom:10px;border:1px solid var(--border)}
+header h1{font-size:1.6em;background:linear-gradient(90deg,var(--accent2),#fd79a8,var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+header p{color:var(--text2);font-size:.85em;margin-top:2px}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px}
+.panel-title{font-size:.8em;color:var(--accent2);text-transform:uppercase;letter-spacing:2px;margin-bottom:8px;font-weight:700}
+.controls-grid{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.ctrl-group{display:flex;align-items:center;gap:6px;background:rgba(255,255,255,.03);padding:6px 12px;border-radius:8px;border:1px solid rgba(255,255,255,.05)}
+.ctrl-group label{font-size:.75em;color:var(--text2);white-space:nowrap}
+.ctrl-group select,.ctrl-group input[type=range]{cursor:pointer}
+select{background:#1e1e3a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:.8em}
+input[type=range]{-webkit-appearance:none;height:6px;border-radius:3px;background:#2a2a4a;outline:none;width:100px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:var(--accent);cursor:pointer;border:2px solid var(--accent2)}
+.val-display{font-size:.75em;color:var(--accent2);min-width:28px;text-align:center}
+.btn{padding:6px 14px;border:none;border-radius:6px;cursor:pointer;font-size:.8em;font-weight:600;transition:all .2s;display:inline-flex;align-items:center;gap:4px}
+.btn-primary{background:var(--accent);color:#fff}
+.btn-primary:hover{background:#7c6cf7;transform:translateY(-1px)}
+.btn-success{background:#00c853;color:#fff}
+.btn-success:hover{background:#00e060}
+.btn-danger{background:var(--red);color:#fff}
+.btn-danger:hover{background:#ff6e6e}
+.btn-outline{background:transparent;color:var(--text2);border:1px solid var(--border)}
+.btn-outline:hover{border-color:var(--accent);color:var(--accent2)}
+.btn-song{background:linear-gradient(135deg,#1a1a3e,#2a2a5e);border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:8px;cursor:pointer;font-size:.8em;transition:all .2s}
+.btn-song:hover,.btn-song.active{border-color:var(--accent);background:linear-gradient(135deg,#2a1a5e,#3a2a7e);color:#fff}
+.btn-song.active{box-shadow:0 0 15px rgba(108,92,231,.3)}
+.songs-row{display:flex;flex-wrap:wrap;gap:8px}
+.viz-container{position:relative;border-radius:8px;overflow:hidden;background:#050510;border:1px solid var(--border)}
+#visualizer{width:100%;height:120px;display:block}
+#pianoContainer{position:relative;overflow-x:auto;overflow-y:hidden;padding:20px 0 10px;-webkit-overflow-scrolling:touch}
+#pianoContainer::-webkit-scrollbar{height:6px}
+#pianoContainer::-webkit-scrollbar-track{background:#111;border-radius:3px}
+#pianoContainer::-webkit-scrollbar-thumb{background:var(--accent);border-radius:3px}
+#piano{position:relative;height:220px;margin:0 auto}
+.white-key{position:absolute;top:0;height:220px;background:linear-gradient(180deg,#f8f8f8 0%,#fff 85%,#e8e8e8 100%);border:1px solid #999;border-radius:0 0 6px 6px;cursor:pointer;z-index:1;transition:background .05s}
+.white-key:hover{background:linear-gradient(180deg,#eee 0%,#f5f5f5 85%,#ddd 100%)}
+.white-key.pressed{background:linear-gradient(180deg,#d0d0ff 0%,#e0e0ff 50%,#c8c8f0 100%);box-shadow:inset 0 -4px 8px rgba(108,92,231,.2)}
+.white-key.highlight{background:linear-gradient(180deg,#fff3cd 0%,#ffecb5 50%,#ffe088 100%);box-shadow:inset 0 -4px 8px rgba(255,171,64,.3)}
+.white-key .key-info{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);text-align:center;pointer-events:none;user-select:none}
+.white-key .note-name{font-size:.6em;color:#666;font-weight:700}
+.white-key .key-bind{font-size:.55em;color:#999;background:rgba(0,0,0,.06);border-radius:3px;padding:1px 4px;margin-top:2px;display:block}
+.white-key.pressed .note-name,.white-key.highlight .note-name{color:#333}
+.black-key{position:absolute;top:0;height:140px;background:linear-gradient(180deg,#2a2a2a 0%,#111 60%,#222 95%,#333 100%);border:1px solid #000;border-radius:0 0 5px 5px;cursor:pointer;z-index:2;transition:background .05s}
+.black-key:hover{background:linear-gradient(180deg,#3a3a3a 0%,#222 60%,#333 95%,#444 100%)}
+.black-key.pressed{background:linear-gradient(180deg,#4a3a8a 0%,#3a2a6a 60%,#5a4a9a 100%);box-shadow:inset 0 -3px 6px rgba(108,92,231,.3)}
+.black-key.highlight{background:linear-gradient(180deg,#8a6a2a 0%,#6a4a1a 60%,#9a7a3a 100%)}
+.black-key .key-info{position:absolute;bottom:6px;left:50%;transform:translateX(-50%);text-align:center;pointer-events:none;user-select:none}
+.black-key .note-name{font-size:.5em;color:#aaa;font-weight:600}
+.black-key .key-bind{font-size:.5em;color:#777;display:block}
+.black-key.pressed .note-name,.black-key.highlight .note-name{color:#fff}
+.pedals-row{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap;align-items:center}
+.sustain-indicator{display:inline-block;width:10px;height:10px;border-radius:50%;background:#333;margin-right:4px;transition:background .2s}
+.sustain-indicator.on{background:var(--green);box-shadow:0 0 8px var(--green)}
+.recording-indicator{display:inline-block;width:10px;height:10px;border-radius:50%;background:#333;margin-right:4px}
+.recording-indicator.on{background:var(--red);box-shadow:0 0 8px var(--red);animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.status-bar{display:flex;justify-content:space-between;align-items:center;font-size:.75em;color:var(--text2);padding:4px 0}
+.flex-between{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+@media(max-width:768px){
+.controls-grid{flex-direction:column}
+.ctrl-group{width:100%;justify-content:space-between}
+input[type=range]{flex:1}
+#piano{height:180px}
+.white-key{height:180px}
+.black-key{height:115px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+<h1>🎹 Web Piano Studio</h1>
+<p>纯原生 Web Audio API 合成 · 3 八度 · 多音色 · 录音回放 · 内置曲目</p>
+</header>
+
+<div class="panel">
+<div class="panel-title">🎛️ 控制面板</div>
+<div class="controls-grid">
+<div class="ctrl-group">
+<label>音色</label>
+<select id="timbreSelect">
+<option value="grand">🎹 三角钢琴</option>
+<option value="epiano">🎸 电钢琴</option>
+<option value="synth">🎛️ 合成器</option>
+</select>
+</div>
+<div class="ctrl-group">
+<label>音量</label>
+<input type="range" id="volumeSlider" min="0" max="100" value="70">
+<span class="val-display" id="volumeVal">70</span>
+</div>
+<div class="ctrl-group">
+<label>混响</label>
+<input type="range" id="reverbSlider" min="0" max="100" value="30">
+<span class="val-display" id="reverbVal">30</span>
+</div>
+<div class="ctrl-group">
+<label>八度</label>
+<button class="btn btn-outline" id="octDown">◀</button>
+<span class="val-display" id="octaveVal">0</span>
+<button class="btn btn-outline" id="octUp">▸</button>
+</div>
+<div class="ctrl-group">
+<label><span class="sustain-indicator" id="sustainLed"></span>延音</label>
+<button class="btn btn-outline" id="sustainBtn">Space</button>
+</div>
+</div>
+</div>
+
+<div class="panel">
+<div class="panel-title">📊 波形可视化</div>
+<div class="viz-container">
+<canvas id="visualizer"></canvas>
+</div>
+</div>
+
+<div class="panel">
+<div class="flex-between">
+<div class="panel-title" style="margin:0">🎵 曲目</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<button class="btn-song" data-song="twinkle">🌟 小星星</button>
+<button class="btn-song" data-song="ode">🎶 欢乐颂</button>
+<button class="btn-song" data-song="canon">💕 卡农</button>
+<button class="btn btn-danger" id="stopSongBtn" style="display:none">⏹ 停止</button>
+</div>
+</div>
+</div>
+
+<div class="panel">
+<div class="flex-between">
+<div class="panel-title" style="margin:0">⌨️ 键盘映射</div>
+<div style="display:flex;gap:8px;align-items:center">
+<span class="recording-indicator" id="recLed"></span>
+<button class="btn btn-danger" id="recBtn">⏺ 录音</button>
+<button class="btn btn-success" id="playBtn" disabled>► 回放</button>
+<button class="btn btn-outline" id="clearRecBtn">🗑 清除</button>
+</div>
+</div>
+<div style="margin-top:8px;font-size:.75em;color:var(--text2)">
+白键: S D F G H J K L ; ' 等 &nbsp;|&nbsp; 黑键: W E T Y U O P 等 &nbsp;|&nbsp; 空格: 延音踏板 &nbsp;|&nbsp; Z/X: 八度切换
+</div>
+</div>
+
+<div class="panel" id="pianoContainer">
+<div id="piano"></div>
+</div>
+
+<div class="status-bar">
+<span id="statusText">就绪 - 点击或按键盘开始演奏</span>
+<span id="polyText">复音: 0</span>
+</div>
+</div>
+
+<script>
+// ==================== CONSTANTS ====================
+const WHITE_W = 38, BLACK_W = 24, WHITE_H = 220, BLACK_H = 140;
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const NOTE_NAMES_SHARP = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+
+// MIDI note to frequency
+function midiToFreq(m){ return 440*Math.pow(2,(m-69)/12); }
+
+// ==================== KEYBOARD MAP ====================
+// Maps computer keys to semitone offsets from C4 (MIDI 60)
+const KEYBOARD_MAP = {
+  's':0,'w':1,'d':2,'e':3,'f':4,'t':5,'g':6,'y':7,'h':8,'u':9,'j':10,'k':11,
+  'o':12,'l':13,'p':14,';':15,"'":16,
+  'z':-12,'x':-11,'c':-10,'v':-9,'b':-8,'n':-7,'m':-6
+};
+const REVERSE_MAP = {};
+for(let k in KEYBOARD_MAP) REVERSE_MAP[KEYBOARD_MAP[k]] = k;
+
+// ==================== SONGS ====================
+const SONGS = {
+  twinkle: {
+    name: '小星星',
+    notes: [
+      // C C G G A A G
+      {midi:60,dur:.4},{midi:60,dur:.4},{midi:67,dur:.4},{midi:67,dur:.4},
+      {midi:69,dur:.4},{midi:69,dur:.4},{midi:67,dur:.8},
+      // F F E E D D C
+      {midi:65,dur:.4},{midi:65,dur:.4},{midi:64,dur:.4},{midi:64,dur:.4},
+      {midi:62,dur:.4},{midi:62,dur:.4},{midi:60,dur:.8},
+      // G G F F E E D
+      {midi:67,dur:.4},{midi:67,dur:.4},{midi:65,dur:.4},{midi:65,dur:.4},
+      {midi:64,dur:.4},{midi:64,dur:.4},{midi:62,dur:.8},
+      // G G F F E E D
+      {midi:67,dur:.4},{midi:67,dur:.4},{midi:65,dur:.4},{midi:65,dur:.4},
+      {midi:64,dur:.4},{midi:64,dur:.4},{midi:62,dur:.8},
+      // F F E E D D C
+      {midi:65,dur:.4},{midi:65,dur:.4},{midi:64,dur:.4},{midi:64,dur:.4},
+      {midi:62,dur:.4},{midi:62,dur:.4},{midi:60,dur:.8}
+    ]
+  },
+  ode: {
+    name: '欢乐颂',
+    notes: [
+      // E E F G G F E D
+      {midi:64,dur:.4},{midi:64,dur:.4},{midi:65,dur:.4},{midi:67,dur:.4},
+      {midi:67,dur:.4},{midi:65,dur:.4},{midi:64,dur:.4},{midi:62,dur:.4},
+      // C C D E E D D
+      {midi:60,dur:.4},{midi:60,dur:.4},{midi:62,dur:.4},{midi:64,dur:.4},
+      {midi:64,dur:.4},{midi:62,dur:.4},{midi:62,dur:.4},{midi:62,dur:.8},
+      // E E F G G F E D
+      {midi:64,dur:.4},{midi:64,dur:.4},{midi:65,dur:.4},{midi:67,dur:.4},
+      {midi:67,dur:.4},{midi:65,dur:.4},{midi:64,dur:.4},{midi:62,dur:.4},
+      // C C D E D C C
+      {midi:60,dur:.4},{midi:60,dur:.4},{midi:62,dur:.4},{midi:64,dur:.4},
+      {midi:62,dur:.4},{midi:60,dur:.4},{midi:60,dur:.8}
+    ]
+  },
+  canon: {
+    name: '卡农',
+    notes: [
+      // Canon in D melody (simplified, in C for ease)
+      // G F E D C B A B
+      {midi:67,dur:.4},{midi:65,dur:.4},{midi:64,dur:.4},{midi:62,dur:.4},
+      {midi:60,dur:.4},{midi:59,dur:.4},{midi:57,dur:.4},{midi:59,dur:.4},
+      // C D E D C D E C (continuing pattern)
+      {midi:60,dur:.4},{midi:62,dur:.4},{midi:64,dur:.4},{midi:62,dur:.4},
+      {midi:60,dur:.4},{midi:62,dur:.4},{midi:64,dur:.4},{midi:60,dur:.4},
+      // G F E D C B A G
+      {midi:67,dur:.4},{midi:65,dur:.4},{midi:64,dur:.4},{midi:62,dur:.4},
+      {midi:60,dur:.4},{midi:59,dur:.4},{midi:57,dur:.4},{midi:55,dur:.4},
+      // F G E F A G F E
+      {midi:65,dur:.4},{midi:67,dur:.4},{midi:64,dur:.4},{midi:65,dur:.4},
+      {midi:69,dur:.4},{midi:67,dur:.4},{midi:65,dur:.4},{midi:64,dur:.4},
+      // D D G E D G D C
+      {midi:62,dur:.4},{midi:62,dur:.4},{midi:67,dur:.4},{midi:64,dur:.4},
+      {midi:62,dur:.4},{midi:67,dur:.4},{midi:62,dur:.4},{midi:60,dur:.8}
+    ]
+  }
+};
+
+// ==================== AUDIO ENGINE ====================
+class PianoEngine {
+  constructor(){
+    this.ctx = null;
+    this.masterGain = null;
+    this.dryGain = null;
+    this.reverbGain = null;
+    this.convolver = null;
+    this.analyser = null;
+    this.initialized = false;
+    this.activeNotes = new Map(); // midi -> {oscillators, gains, startTime}
+    this.sustain = false;
+    this.sustainedNotes = new Map();
+    this.volume = 0.7;
+    this.reverbMix = 0.3;
+    this.timbre = 'grand';
+    this.octaveShift = 0;
+    this.onNoteStart = null;
+    this.onNoteEnd = null;
+  }
+
+  async init(){
+    if(this.initialized) return;
+    this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    
+    // Master gain
+    this.masterGain = this.ctx.createGain();
+    this.masterGain.gain.value = this.volume;
+    
+    // Analyser
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 2048;
+    
+    // Dry path
+    this.dryGain = this.ctx.createGain();
+    this.dryGain.gain.value = 1 - this.reverbMix;
+    
+    // Reverb
+    this.convolver = this.ctx.createConvolver();
+    this.convolver.buffer = this.createReverbIR(2, 2.5);
+    this.reverbGain = this.ctx.createGain();
+    this.reverbGain.gain.value = this.reverbMix;
+    
+    // Routing: masterGain -> analyser -> dryGain -> destination
+    //                        -> convolver -> reverbGain -> destination
+    this.masterGain.connect(this.analyser);
+    this.analyser.connect(this.dryGain);
+    this.dryGain.connect(this.ctx.destination);
+    this.analyser.connect(this.convolver);
+    this.convolver.connect(this.reverbGain);
+    this.reverbGain.connect(this.ctx.destination);
+    
+    this.initialized = true;
+  }
+
+  createReverbIR(duration, decay){
+    const sr = this.ctx.sampleRate;
+    const len = sr * duration;
+    const buf = this.ctx.createBuffer(2, len, sr);
+    for(let ch=0; ch<2; ch++){
+      const
