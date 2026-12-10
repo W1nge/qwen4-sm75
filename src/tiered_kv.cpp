@@ -49,10 +49,15 @@ void TieredKvManager::destroy() {
     }
     if (ev_flush_) { cudaEventDestroy(ev_flush_); ev_flush_ = nullptr; }
     if (ev_flush_done_) { cudaEventDestroy(ev_flush_done_); ev_flush_done_ = nullptr; }
-    if (h_req_blks_)  { cudaFreeHost(h_req_blks_);  h_req_blks_ = nullptr; }
-    if (h_req_n_)     { cudaFreeHost(h_req_n_);     h_req_n_ = nullptr; }
-    if (h_slot_blks_) { cudaFreeHost(h_slot_blks_); h_slot_blks_ = nullptr; }
-    if (h_slot_n_)    { cudaFreeHost(h_slot_n_);    h_slot_n_ = nullptr; }
+    if (h_req_blks_)     { cudaFreeHost(h_req_blks_);     h_req_blks_ = nullptr; }
+    if (h_req_n_)        { cudaFreeHost(h_req_n_);        h_req_n_ = nullptr; }
+    if (h_slot_blks_)    { cudaFreeHost(h_slot_blks_);    h_slot_blks_ = nullptr; }
+    if (h_slot_n_)       { cudaFreeHost(h_slot_n_);       h_slot_n_ = nullptr; }
+    if (h_slot_map_pin_) { cudaFreeHost(h_slot_map_pin_); h_slot_map_pin_ = nullptr; }
+    if (h_miss_cnt_)     { cudaFreeHost(h_miss_cnt_);     h_miss_cnt_ = nullptr; }
+    if (d_slot_of_blk_)  { cudaFree(d_slot_of_blk_);      d_slot_of_blk_ = nullptr; }
+    if (d_miss_cnt_)     { cudaFree(d_miss_cnt_);         d_miss_cnt_ = nullptr; }
+    flush_pending_ = false;
 
     for (int qi = 0; qi < kNLayers; ++qi) {
         for (int c = 0; c < kMaxChunks; ++c) {
@@ -107,14 +112,23 @@ bool TieredKvManager::init(int max_ctx, int pool_blks, size_t max_pinned_bytes,
     if (ce != cudaSuccess) { err = "tiered_kv ev_flush_done"; destroy(); return false; }
 
     constexpr size_t kListElems = (size_t)kNLayers * kNKV * 512;
-    if (cudaHostAlloc(&h_req_blks_,  kListElems * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&h_req_n_,     (size_t)kNLayers * kNKV * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&h_slot_blks_, kListElems * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&h_slot_n_,    (size_t)kNLayers * kNKV * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-        err = "tiered_kv host list alloc";
+    const size_t kMapBytes = (size_t)kNLayers * (size_t)max_blks_ * sizeof(int16_t);
+    if (cudaHostAlloc(&h_req_blks_,     kListElems * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_req_n_,        (size_t)kNLayers * kNKV * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_slot_blks_,    kListElems * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_slot_n_,       (size_t)kNLayers * kNKV * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_slot_map_pin_, kMapBytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_miss_cnt_,     4 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&d_slot_of_blk_,     kMapBytes) != cudaSuccess ||
+        cudaMalloc(&d_miss_cnt_,        4 * sizeof(int32_t)) != cudaSuccess) {
+        err = "tiered_kv host/gpu map list alloc";
         destroy();
         return false;
     }
+    cudaMemset(d_slot_of_blk_, 0xFF, kMapBytes);
+    cudaMemset(d_miss_cnt_,    0,    4 * sizeof(int32_t));
+    *h_miss_cnt_ = 0;
+    flush_pending_ = false;
 
     tick_ = 1;
     stat_hits_ = stat_misses_ = stat_dma_bytes_ = 0;
@@ -126,6 +140,8 @@ void TieredKvManager::reset_sequence() {
     if (!ready_) return;
     cudaStreamSynchronize(s_dma_);
     invalidate_lru();
+    cudaStreamSynchronize(s_dma_);
+    flush_pending_ = false;
 }
 
 void TieredKvManager::invalidate_lru_layer(int qi) {
@@ -133,6 +149,9 @@ void TieredKvManager::invalidate_lru_layer(int qi) {
     std::fill(slot_of_blk_[qi].begin(), slot_of_blk_[qi].end(), (int16_t)-1);
     std::fill(blk_of_slot_[qi].begin(), blk_of_slot_[qi].end(), -1);
     std::fill(lru_tick_[qi].begin(), lru_tick_[qi].end(), 0ULL);
+    if (d_slot_of_blk_ && s_dma_) {
+        cudaMemsetAsync(d_slot_of_blk_ + (size_t)qi * max_blks_, 0xFF, (size_t)max_blks_ * sizeof(int16_t), s_dma_);
+    }
 }
 
 void TieredKvManager::invalidate_lru() {
@@ -221,6 +240,7 @@ bool TieredKvManager::flush_layer_blocks_d2h(int qi, int b_start, int b_end, cud
         cudaMemcpyAsync(hc->ptr + kOffVMeta + h_meta_off, dv + gpu_meta_off, kMetaBlkBytes, cudaMemcpyDeviceToHost, s_dma_);
         stat_dma_bytes_ += 2 * (kQsBlkBytes + kMetaBlkBytes);
     }
+    flush_pending_ = true;
     return true;
 }
 
@@ -232,6 +252,7 @@ bool TieredKvManager::flush_blocks_d2h(int b_start, int b_end, cudaStream_t comp
 
     // Ensure GPU Local Ring writes on compute_stream have finished before DMA reads them
     wait_compute_on_dma(compute_stream);
+    flush_pending_ = true;
 
     for (int b = b_start; b < b_end; ++b) {
         const int gslot = local_slot(b);
@@ -384,8 +405,11 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
     cudaMemcpyAsync(h_rb, d_req_blk_list_qi, (size_t)kNKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream);
     cudaStreamSynchronize(compute_stream);
 
-    // Ensure any previous D2H flush for this layer is finished before reading back missed blocks!
-    if (qi == 0) cudaStreamSynchronize(s_dma_);
+    // Ensure any previous D2H flush is finished before reading back missed blocks!
+    if (flush_pending_ || qi == 0) {
+        cudaStreamSynchronize(s_dma_);
+        flush_pending_ = false;
+    }
 
     const uint64_t page_pin_tick = ++tick_;
     int32_t* req_h[2];
@@ -419,7 +443,7 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
 
     int page_hits = 0, page_misses = 0;
     struct MissPair { int vic; int blk; };
-    MissPair misses[512];
+    MissPair misses[768];
     int n_miss_pairs = 0;
     // Pass B: Resolve every block to its GPU Pool slot & record misses for coalesced burst H2D DMA!
     for (int kvh = 0; kvh < kNKV; ++kvh) {
@@ -463,7 +487,7 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
                 slot_of_blk_[qi][b]   = (int16_t)vic;
                 lru_tick_[qi][vic]    = page_pin_tick;
                 sl_out[i]             = vic;
-                if (n_miss_pairs < 512) misses[n_miss_pairs++] = {vic, b};
+                if (n_miss_pairs < 768) misses[n_miss_pairs++] = {vic, b};
                 page_misses++;
             }
         }
@@ -526,7 +550,13 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
         }
     }
 
-    // 3. Upload resolved GPU slot lists + counts on s_dma_, then chain s_dma_ -> compute_stream!
+    // 3. Upload resolved GPU slot lists + counts + updated GPU L2 slot_of_blk_ map on s_dma_!
+    if (n_miss_pairs > 0 && d_slot_of_blk_ && h_slot_map_pin_) {
+        int16_t* h_map_qi = h_slot_map_pin_ + (size_t)qi * max_blks_;
+        std::memcpy(h_map_qi, slot_of_blk_[qi].data(), (size_t)max_blks_ * sizeof(int16_t));
+        cudaMemcpyAsync(d_slot_of_blk_ + (size_t)qi * max_blks_, h_map_qi,
+                        (size_t)max_blks_ * sizeof(int16_t), cudaMemcpyHostToDevice, s_dma_);
+    }
     cudaMemcpyAsync(d_slot_list_qi,   h_sb, (size_t)kNKV * 512 * sizeof(int32_t), cudaMemcpyHostToDevice, s_dma_);
     cudaMemcpyAsync(d_slot_n_blks_qi, h_sn, (size_t)kNKV * sizeof(int32_t),       cudaMemcpyHostToDevice, s_dma_);
     record_dma_event(0);
@@ -537,6 +567,18 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
     if (out_misses) *out_misses = page_misses;
     if (out_hits)   *out_hits   = page_hits;
     return true;
+}
+
+bool TieredKvManager::finish_gpu_try_resolve(int qi, int pos0,
+                                             const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
+                                             int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
+                                             cudaStream_t compute_stream) {
+    cudaStreamSynchronize(compute_stream);
+    if (*h_miss_cnt_ == 0) {
+        return true; // 100% GPU L2 HIT! Zero 4KB D2H, zero CPU LRU, zero DMA, zero 4KB H2D!
+    }
+    return resolve_decode_layer(qi, pos0, d_req_blk_list_qi, d_req_n_blks_qi,
+                                d_slot_list_qi, d_slot_n_blks_qi, compute_stream);
 }
 
 bool TieredKvManager::resolve_decode_page(int pos0,

@@ -177,7 +177,10 @@ void op_qsa_commit_kv_all(void* const* d_qsa_k, void* const* d_qsa_v,
                           int n_qsa_layers, int max_ctx, int n_head_kv, int head_dim, cudaStream_t s,
                           int kv_qmode = 0, int tiered_ring = 0);
 
-//    v9/v10 Pillar 3B: 10-Layer Quest Min/Max Block-Envelope Sparse QSA!
+//    v9/v10/v11 Pillar 2A: 10-Layer Dual-32t Sound-Bound INT8 Quest Block-Envelope Sparse QSA!
+//    Layout per (block64, kvh): 528 B = [int8 sb0[256], int8 sb1[256], half sc[8]] in BOTH d_kmin (sc_sb0) and d_kmax (sc_sb1)!
+static constexpr size_t QSA_ENV_BLK_BYTES = 528;
+
 void op_qsa_update_k_envelope_range(void* const* d_qsa_k, half* const* d_kmin, half* const* d_kmax,
                                     int blk_start, int n_blks, int n_qsa_layers, int max_ctx,
                                     int n_head_kv, int head_dim, int kv_qmode, cudaStream_t s,
@@ -199,6 +202,13 @@ void op_qsa_sparse_select(const float* d_q_rot, const half* d_kmin, const half* 
                           int32_t* d_blk_list, int32_t* d_n_blks,
                           int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s,
                           int k_top_max = 0, bool adaptive = false);
+
+//    v11 Pillar 2C: GPU L2 80KB Hit Fast-Path Resolver (CUDA-Graph safe via d_pos0!)
+void op_tiered_try_resolve(const int32_t* d_pos0, int max_blks,
+                           const int16_t* d_slot_of_blk_qi,
+                           const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
+                           int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
+                           int32_t* d_miss_cnt, cudaStream_t s);
 
 void op_taps_compact(float* d_taps_packed, const int32_t* d_keep, const int32_t* d_win_path,
                      int tap_w, cudaStream_t s);

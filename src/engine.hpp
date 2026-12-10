@@ -440,8 +440,11 @@ private:
     bool commit_pending_ = false;
     void flush_pending_commit();
 
-    // Captured CUDA Graphs: T=1 (bare decode) and T=2..MAX_T (speculative verify + shared commit)
+    // Captured CUDA Graphs: T=1 (bare decode), 11-segment T=1 Tiered page-boundary, and T=2..MAX_T verify + shared commit
     cudaGraphExec_t graph_t1_ = nullptr;
+    cudaGraphExec_t graph_t1_seg_[N_QSA + 1] = {};
+    bool graph_t1_seg_ready_ = false;
+    bool graph_t1_seg_tried_ = false;
     cudaGraphExec_t graph_ver_[MAX_T + 1] = {};
     cudaGraphExec_t graph_com_ = nullptr;
 
@@ -470,9 +473,11 @@ private:
     int32_t ple_ctx_[2] = {-1, -1};
 
     void record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st,
-                        uint32_t skip_mask = 0, bool allow_sparse = true, bool tiered_resolve = false, bool warm_lru = false);
+                        uint32_t skip_mask = 0, bool allow_sparse = true, bool tiered_resolve = false,
+                        bool warm_lru = false, int seg_idx = -1);
     void record_commit(cudaStream_t st);
     bool ensure_graph_t1(std::string& err);
+    bool ensure_graph_t1_seg(std::string& err);
     bool ensure_graph_spec(int T, std::string& err);
 };
 

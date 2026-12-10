@@ -120,6 +120,11 @@ void Qwen4Sm75Engine::flush_pending_commit() {
 void Qwen4Sm75Engine::destroy() {
     flush_pending_commit();
     if (graph_t1_) { cudaGraphExecDestroy(graph_t1_); graph_t1_ = nullptr; }
+    for (int i = 0; i <= N_QSA; ++i) {
+        if (graph_t1_seg_[i]) { cudaGraphExecDestroy(graph_t1_seg_[i]); graph_t1_seg_[i] = nullptr; }
+    }
+    graph_t1_seg_ready_ = false;
+    graph_t1_seg_tried_ = false;
     if (graph_t1_samp_) { cudaGraphExecDestroy(graph_t1_samp_); graph_t1_samp_ = nullptr; }
     for (int i = 0; i < 2; ++i) {
         if (graph_pf_[i]) { cudaGraphExecDestroy(graph_pf_[i]); graph_pf_[i] = nullptr; }
@@ -1118,22 +1123,28 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     cudaMemGetInfo(&vfree_pre_kv, &vtot_pre_kv);
     const size_t full_kv_tot = 2ULL * N_QSA * qsa_kv_total_bytes(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
     const size_t env_tot_est = (cfg_.kv_qmode == 1)
-                                   ? (2ULL * N_QSA * (size_t)((cfg_.max_ctx + 63) / 64) * QSA_NKV * QSA_HD * sizeof(half))
+                                   ? (2ULL * N_QSA * (size_t)((cfg_.max_ctx + 63) / 64) * QSA_NKV * QSA_ENV_BLK_BYTES)
                                    : 0ULL;
-    const size_t dense_headroom = (1152ULL << 20); // DFlash2 (408 MiB) + Scratch (56 MiB) + Prefill-1024 (175 MiB) + WDDM guard (512 MiB)
+    const size_t dense_headroom = (1152ULL << 20); // DFlash2 (408 MiB) + Scratch (56 MiB) + Prefill-1024 (218 MiB) + WDDM guard
     const bool use_tiered = (cfg_.tiered_kv == 1) ||
                             (cfg_.tiered_kv < 0 && cfg_.kv_qmode == 1 && cfg_.max_ctx >= 65536 &&
                              vfree_pre_kv < full_kv_tot + env_tot_est + dense_headroom);
     if (use_tiered) {
         cfg_.kv_qmode = 1;
+        // v11 Phase 2B: Elastic 676-slot GPU Hot KV Pool (640 distant slots -> k_top_max=320, >20% coverage @ 102K!)
+        // Auto-upgrades 548 -> 676 (+85 MiB) when max_ctx <= 262K and VRAM comfortably fits DFlash2 + Prefill-1024 + WDDM!
+        if (cfg_.tiered_kv_slots == 548 && cfg_.max_ctx <= 262144 && vfree_pre_kv >= (1650ULL << 20)) {
+            cfg_.tiered_kv_slots = TieredKvManager::kDistStart + 640; // 676 slots (448.9 MiB)
+        }
         cfg_.tiered_kv_slots = std::max(TieredKvManager::kDistStart + 512, cfg_.tiered_kv_slots);
         if (cfg_.qsa_sparse_k <= 0) cfg_.qsa_sparse_k = 101;
         const int max_per_head_dist = std::max(1, (cfg_.tiered_kv_slots - TieredKvManager::kDistStart) / 2);
         cfg_.qsa_sparse_k   = std::min(cfg_.qsa_sparse_k, max_per_head_dist);
         cfg_.qsa_sparse_max = std::clamp(cfg_.qsa_sparse_max, cfg_.qsa_sparse_k, max_per_head_dist);
     } else if (cfg_.qsa_sparse_k < 0) {
-        // Auto-enable 10-layer Quest Sparse (K_top=101, adapt=1) at >= 131K for 100% GPU-resident Crazy 262K/512K flatline!
+        // Auto-enable 10-layer Quest Sparse (K_top=101, adapt=1, max=320) at >= 131K for 100% GPU-resident Crazy 262K/512K flatline!
         cfg_.qsa_sparse_k = (cfg_.max_ctx >= 131072 && cfg_.kv_qmode == 1) ? 101 : 0;
+        if (cfg_.qsa_sparse_k > 0 && cfg_.qsa_sparse_max > 320) cfg_.qsa_sparse_max = 320;
     }
 
     const int kv_alloc_toks = use_tiered ? (cfg_.tiered_kv_slots * TieredKvManager::kBlockToks) : cfg_.max_ctx;
@@ -1152,7 +1163,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     CK_RET(cudaMemcpy(d_ptr_qsa_v_, d_qsa_v_, N_QSA * sizeof(void*), cudaMemcpyHostToDevice), "ptr_qsa_v H2D");
     if ((cfg_.qsa_sparse_k > 0 || use_tiered) && cfg_.kv_qmode == 1) {
         const size_t env_blks  = (size_t)((cfg_.max_ctx + 63) / 64);
-        const size_t env_bytes = env_blks * QSA_NKV * QSA_HD * sizeof(half);
+        const size_t env_bytes = env_blks * QSA_NKV * QSA_ENV_BLK_BYTES; // v11 Dual-32t Sound-Bound INT8 (528 B/blk/kvh)
         for (int i = 0; i < N_QSA; ++i) {
             CK_RET(cudaMalloc(&d_qsa_kmin_[i], env_bytes), "qsa_kmin");
             CK_RET(cudaMalloc(&d_qsa_kmax_[i], env_bytes), "qsa_kmax");
@@ -1165,7 +1176,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
         CK_RET(cudaMalloc(&d_qsa_n_blks_,        (size_t)N_QSA * QSA_NKV * sizeof(int32_t)),       "qsa_n_blks");
         CK_RET(cudaMalloc(&d_qsa_sparse_page_,   (size_t)N_QSA * QSA_NKV * sizeof(int32_t)),       "qsa_sparse_page");
         CK_RET(cudaMalloc(&d_qsa_sparse_scores_, (size_t)QSA_NKV * 16384 * sizeof(float)),         "qsa_sparse_scores");
-        std::fprintf(stderr, "[qwen4-sm75] v10 Quest Block-Sparse QSA enabled: K_top=%d (adapt=%d max=%d, 1M-ready uint16 2-pass) | K-envelope=%.1f MiB VRAM\n",
+        std::fprintf(stderr, "[qwen4-sm75] v11 Dual-32t INT8 Quest Sparse QSA enabled: K_top=%d (adapt=%d max=%d, 2x spatial SNR) | K-envelope=%.1f MiB VRAM\n",
                      cfg_.qsa_sparse_k, (int)cfg_.qsa_sparse_adapt, cfg_.qsa_sparse_max, (2.0 * N_QSA * env_bytes) / 1048576.0);
     }
     if (use_tiered) {
@@ -1318,21 +1329,26 @@ void Qwen4Sm75Engine::reset() {
     cudaStreamSynchronize(s_);
 }
 
-void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse, bool tiered_resolve, bool warm_lru) {
+void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse, bool tiered_resolve, bool warm_lru, int seg_idx) {
     // skip_mask bits (ONLY used by graph ablation profiler; 0 in all normal runs!):
     //  bit 0: skip HC, bit 1: skip GDN proj, bit 2: skip GDN rec, bit 3: skip QSA,
     //  bit 4: skip Router, bit 5: skip SharedExp, bit 6: skip MoE GU/Sw/DN, bit 7: skip Combine, bit 8: skip LMHead
+    const bool seg_mode = (seg_idx >= 0);
+    const int  l_begin  = (seg_idx <= 0) ? 0 : ((seg_idx - 1) * 4 + 3);
     bool hc_norm_done = false;
     bool hc_ss_ready  = false;
-    if (!(skip_mask & 1u)) {
-        op_embed_broadcast_norm_quant(d_x0_, d_R_, layers_[0].hc_attn.d_norm, d_xn_, act_hd_, T, D, EPS, st);
-        hc_norm_done = true;
-    } else {
-        op_embed_broadcast(d_x0_, d_R_, T, D, st);
+    if (seg_idx <= 0) {
+        if (!(skip_mask & 1u)) {
+            op_embed_broadcast_norm_quant(d_x0_, d_R_, layers_[0].hc_attn.d_norm, d_xn_, act_hd_, T, D, EPS, st);
+            hc_norm_done = true;
+        } else {
+            op_embed_broadcast(d_x0_, d_R_, T, D, st);
+        }
     }
 
     static constexpr int kTapLayers[5] = {20, 24, 28, 32, 36}; // block-input = target_layer_ids + 1 (post-QSA!)
     int tap_ptr = 0;
+    while (tap_ptr < 5 && kTapLayers[tap_ptr] < l_begin) ++tap_ptr;
     const bool use_tree = spec_accept;
     const int32_t*  tp = use_tree ? d_tree_parent_ : nullptr;
     const int32_t*  td = use_tree ? d_tree_depth_  : nullptr;
@@ -1373,25 +1389,28 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
         }
     };
 
-    for (int l = 0; l < L; ++l) {
+    for (int l = l_begin; l < L; ++l) {
         const LayerWeights& lw = layers_[l];
+        const bool resume_qsa = (seg_idx > 0 && l == l_begin);
 
-        if (l == 1 && !cfg_.ple_gguf.empty()) {
-            sm75_matmul(ple_w_.kv_proj, act_d_, d_ple_emb_, d_ple_kv_, T, d_split_, st);
-            op_ple_postops(d_ple_kv_, d_R_, ple_w_.d_norm_key, ple_w_.d_norm_query, ple_w_.d_norm_conv,
-                           ple_w_.d_conv_w, d_ple_hist_, d_ple_gated_, d_ple_normg_,
-                           T, D, HC, EPS, commit_state, st, tp, td);
-            hc_norm_done = false;
-            hc_ss_ready  = false;
-        }
+        if (!resume_qsa) {
+            if (l == 1 && !cfg_.ple_gguf.empty()) {
+                sm75_matmul(ple_w_.kv_proj, act_d_, d_ple_emb_, d_ple_kv_, T, d_split_, st);
+                op_ple_postops(d_ple_kv_, d_R_, ple_w_.d_norm_key, ple_w_.d_norm_query, ple_w_.d_norm_conv,
+                               ple_w_.d_conv_w, d_ple_hist_, d_ple_gated_, d_ple_normg_,
+                               T, D, HC, EPS, commit_state, st, tp, td);
+                hc_norm_done = false;
+                hc_ss_ready  = false;
+            }
 
-        run_hc_read(lw.hc_attn, true, true, st);
+            run_hc_read(lw.hc_attn, true, true, st);
 
-        if (tap_ptr < 5 && l == kTapLayers[tap_ptr]) {
-            cudaMemcpy2DAsync(d_taps_packed_ + (size_t)tap_ptr * D, (size_t)(5 * D) * 4,
-                              d_mixed_, (size_t)D * 4, (size_t)D * 4, (size_t)T,
-                              cudaMemcpyDeviceToDevice, st);
-            ++tap_ptr;
+            if (tap_ptr < 5 && l == kTapLayers[tap_ptr]) {
+                cudaMemcpy2DAsync(d_taps_packed_ + (size_t)tap_ptr * D, (size_t)(5 * D) * 4,
+                                  d_mixed_, (size_t)D * 4, (size_t)D * 4, (size_t)T,
+                                  cudaMemcpyDeviceToDevice, st);
+                ++tap_ptr;
+            }
         }
 
         int out_sk = 1;
@@ -1436,13 +1455,15 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
             int qi = lw.qsa_idx;
             const int kv_cap = kv_cap_toks();
             const int tring  = tiered_ring();
-            sm75_matmul(lw.qsa_qkv, act_d_, nullptr, d_qsa_qkv_, T, d_split_, st);
-            if (tiered_kv_.is_ready() && !allow_sparse) {
-                tiered_kv_.wait_flush_done_on_compute(st);
+            if (!resume_qsa) {
+                sm75_matmul(lw.qsa_qkv, act_d_, nullptr, d_qsa_qkv_, T, d_split_, st);
+                if (tiered_kv_.is_ready() && !allow_sparse) {
+                    tiered_kv_.wait_flush_done_on_compute(st);
+                }
+                op_qsa_norm_rope_kv_append(d_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, d_qsa_qrot_,
+                                           d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap,
+                                           QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, td, cfg_.kv_qmode, tring);
             }
-            op_qsa_norm_rope_kv_append(d_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, d_qsa_qrot_,
-                                       d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap,
-                                       QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, td, cfg_.kv_qmode, tring);
             if (tiered_kv_.is_ready() && !allow_sparse) {
                 run_qsa_prefill_tiered(qi, pos_, T, d_qsa_qrot_, d_qsa_qkv_, d_pos0_,
                                        d_qsa_scr_, d_qsa_out_, act_4096_, st, warm_lru);
@@ -1452,14 +1473,19 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
                 if (tiered_kv_.is_ready()) {
                     int32_t* sl_qi = d_qsa_slot_list_   + (size_t)qi * QSA_NKV * 512;
                     int32_t* sn_qi = d_qsa_slot_n_blks_ + (size_t)qi * QSA_NKV;
-                    if (tiered_resolve) {
+                    if (!resume_qsa && (seg_mode || tiered_resolve)) {
                         int32_t* bl_qi = d_qsa_blk_list_    + (size_t)qi * QSA_NKV * 512;
                         int32_t* nb_qi = d_qsa_n_blks_      + (size_t)qi * QSA_NKV;
                         int32_t* pg_qi = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
                         op_qsa_sparse_select(d_qsa_qrot_, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
                                              pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi, cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
                                              cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
-                        tiered_kv_.resolve_decode_layer(qi, pos_, bl_qi, nb_qi, sl_qi, sn_qi, st);
+                        // v11 Pillar 2C: GPU L2 80KB Hit Fast-Path (CUDA-Graph safe via d_pos0_!)
+                        op_tiered_try_resolve(d_pos0_, tiered_kv_.max_blks(), tiered_kv_.d_slot_of_blk(qi),
+                                              bl_qi, nb_qi, sl_qi, sn_qi, tiered_kv_.d_miss_cnt(), st);
+                        cudaMemcpyAsync(tiered_kv_.h_miss_cnt(), tiered_kv_.d_miss_cnt(), 4, cudaMemcpyDeviceToHost, st);
+                        if (seg_mode) return; // End CUDA Graph segment `qi` right before host miss check!
+                        tiered_kv_.finish_gpu_try_resolve(qi, pos_, bl_qi, nb_qi, sl_qi, sn_qi, st);
                     }
                     bl_ptr = sl_qi;
                     nb_ptr = sn_qi;
@@ -1652,6 +1678,38 @@ bool Qwen4Sm75Engine::ensure_graph_t1(std::string& err) {
     CK_RET(cudaGraphUpload(graph_t1_, s_), "upload T=1");
     CK_RET(cudaStreamSynchronize(s_), "sync T=1 upload");
     std::fprintf(stderr, "[qwen4-sm75] Captured T=1 CUDA Graph (%zu nodes — vs Strata's 1,644!)\n", nnodes);
+    return true;
+}
+
+bool Qwen4Sm75Engine::ensure_graph_t1_seg(std::string& err) {
+    if (graph_t1_seg_ready_) return true;
+    if (graph_t1_seg_tried_) return false;
+    graph_t1_seg_tried_ = true;
+    size_t vf0 = 0, vt0 = 0;
+    cudaMemGetInfo(&vf0, &vt0);
+    if (vf0 < (224ULL << 20)) {
+        std::fprintf(stderr, "[qwen4-sm75] Skipping 11-seg T=1 Tiered Graphs (only %.0f MiB free)\n", vf0 / 1048576.0);
+        return false;
+    }
+    size_t tot_nodes = 0;
+    for (int seg = 0; seg <= N_QSA; ++seg) {
+        CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture T=1 seg");
+        record_forward(1, true, true, false, s_, 0, true, true, false, seg);
+        cudaGraph_t g = nullptr;
+        CK_RET(cudaStreamEndCapture(s_, &g), "end capture T=1 seg");
+        size_t nn = 0;
+        cudaGraphGetNodes(g, nullptr, &nn);
+        tot_nodes += nn;
+        CK_RET(cudaGraphInstantiate(&graph_t1_seg_[seg], g, 0), "instantiate T=1 seg");
+        cudaGraphDestroy(g);
+        CK_RET(cudaGraphUpload(graph_t1_seg_[seg], s_), "upload T=1 seg");
+    }
+    CK_RET(cudaStreamSynchronize(s_), "sync T=1 seg upload");
+    size_t vf1 = 0, vt1 = 0;
+    cudaMemGetInfo(&vf1, &vt1);
+    graph_t1_seg_ready_ = true;
+    std::fprintf(stderr, "[qwen4-sm75] Captured v11 11-Segment T=1 Tiered Page-Boundary Graphs (%zu nodes | VRAM: %.0f -> %.0f MiB)\n",
+                 tot_nodes, vf0 / 1048576.0, vf1 / 1048576.0);
     return true;
 }
 
@@ -2440,6 +2498,19 @@ bool Qwen4Sm75Engine::step_t1(int32_t tok, int32_t& next_token, StepTiming* tm, 
     const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_t1_, s_);
+    } else if (cfg_.use_graphs && need_tiered_res && ensure_graph_t1_seg(err)) {
+        for (int seg = 0; seg <= N_QSA; ++seg) {
+            cudaGraphLaunch(graph_t1_seg_[seg], s_);
+            if (seg < N_QSA) {
+                tiered_kv_.finish_gpu_try_resolve(
+                    seg, pos_,
+                    d_qsa_blk_list_    + (size_t)seg * QSA_NKV * 512,
+                    d_qsa_n_blks_      + (size_t)seg * QSA_NKV,
+                    d_qsa_slot_list_   + (size_t)seg * QSA_NKV * 512,
+                    d_qsa_slot_n_blks_ + (size_t)seg * QSA_NKV, s_);
+            }
+        }
+        tiered_last_page_ = pos_ >> 4;
     } else {
         record_forward(1, true, true, false, s_, 0, true, need_tiered_res);
         if (need_tiered_res) tiered_last_page_ = pos_ >> 4;

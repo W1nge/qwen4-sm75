@@ -66,6 +66,10 @@ public:
     int  pool_toks() const { return pool_blks_ * kBlockToks; }
     int  dist_cap() const { return pool_blks_ - kDistStart; }
     int  max_ctx() const { return max_ctx_; }
+    int  max_blks() const { return max_blks_; }
+    const int16_t* d_slot_of_blk(int qi) const { return d_slot_of_blk_ + (size_t)qi * max_blks_; }
+    int32_t* d_miss_cnt() const { return d_miss_cnt_; }
+    int32_t* h_miss_cnt() const { return h_miss_cnt_; }
     cudaStream_t dma_stream() const { return s_dma_; }
     size_t host_ram_bytes() const { return host_ram_bytes_; }
     size_t pinned_ram_bytes() const { return pinned_bytes_; }
@@ -107,6 +111,13 @@ public:
                               int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
                               cudaStream_t compute_stream,
                               int* out_misses = nullptr, int* out_hits = nullptr);
+
+    // v11 Pillar 2C: Finish GPU L2 Hit Fast-Path check (syncs stream, returns immediately on 0 misses,
+    // else runs miss-only resolve_decode_layer & syncs updated slot_of_blk_[qi] -> GPU L2 map!).
+    bool finish_gpu_try_resolve(int qi, int pos0,
+                                const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
+                                int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
+                                cudaStream_t compute_stream);
 
     // Batch 10-layer resolver (for profile / diagnostics)
     bool resolve_decode_page(int pos0,
@@ -156,6 +167,13 @@ private:
     int32_t* h_req_n_    = nullptr;
     int32_t* h_slot_blks_= nullptr;
     int32_t* h_slot_n_   = nullptr;
+
+    // v11 Pillar 2C: GPU L2-resident slot_of_blk_[10][max_blks_] (80 KB @ 262K!) + 4-byte miss counter
+    int16_t* d_slot_of_blk_  = nullptr;
+    int16_t* h_slot_map_pin_ = nullptr;
+    int32_t* d_miss_cnt_     = nullptr;
+    int32_t* h_miss_cnt_     = nullptr;
+    bool     flush_pending_  = false;
 
     // On-demand Host-RAM chunks [10][64]
     HostChunk chunks_[kNLayers][kMaxChunks];

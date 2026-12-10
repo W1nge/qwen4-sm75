@@ -6150,6 +6150,48 @@ __device__ __forceinline__ float kv_load_1_as_float(const void* cache, size_t me
     }
 }
 
+// v11 Phase 2A: Sound-Bound INT8 Dual-32t Quest Sub-Block Envelope Builder (528 B per 64-tok block/head, 2x spatial SNR!)
+template <int KV_FMT>
+__device__ __forceinline__ void store_dual32_envelope_blk(
+    const void* __restrict__ kc, size_t kv_meta_off,
+    half* __restrict__ kmin, half* __restrict__ kmax,
+    int b, int kvh, int n_head_kv, int tiered_ring, int d)
+{
+    const int p0   = tiered_ring ? (tiered_local_slot_d(b) << 6) : (b << 6);
+    const int warp = d >> 5;  // 0..7 (32-dim scale group)
+    const int lane = d & 31;
+    const size_t blk_off = ((size_t)b * n_head_kv + kvh) * QSA_ENV_BLK_BYTES;
+    uint8_t* mn_blk = reinterpret_cast<uint8_t*>(kmin) + blk_off;
+    uint8_t* mx_blk = reinterpret_cast<uint8_t*>(kmax) + blk_off;
+
+#pragma unroll
+    for (int sb = 0; sb < 2; ++sb) {
+        float mn = FLT_MAX, mx = -FLT_MAX;
+        const int r0 = sb * 32;
+#pragma unroll 4
+        for (int r = 0; r < 32; ++r) {
+            const size_t hslot = (size_t)(p0 + r0 + r) * n_head_kv + kvh;
+            const float v = kv_load_1_as_float<KV_FMT>(kc, kv_meta_off, hslot, d);
+            mn = fminf(mn, v);
+            mx = fmaxf(mx, v);
+        }
+        float am = fmaxf(fabsf(mn), fabsf(mx));
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+        // Round scale UP to FP16 & floor min / ceil max -> mathematically sound Quest upper bound!
+        const half  sc_h = __float2half_ru(am * (1.0f / 127.0f));
+        const float sc_f = __half2float(sc_h);
+        const float inv  = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        const int qmn = max(-127, min(127, __float2int_rd(mn * inv)));
+        const int qmx = max(-127, min(127, __float2int_ru(mx * inv)));
+        reinterpret_cast<int8_t*>(mn_blk + sb * 256)[d] = (int8_t)qmn;
+        reinterpret_cast<int8_t*>(mx_blk + sb * 256)[d] = (int8_t)qmx;
+        if (lane == 0) {
+            reinterpret_cast<half*>((sb == 0 ? mn_blk : mx_blk) + 512)[warp] = sc_h;
+        }
+    }
+}
+
 template <int KV_FMT>
 __global__ void __launch_bounds__(256) k_qsa_update_k_envelope_range(
     void* const* __restrict__ d_qsa_k,
@@ -6161,19 +6203,7 @@ __global__ void __launch_bounds__(256) k_qsa_update_k_envelope_range(
     const int kvh = blockIdx.y;
     const int qi  = blockIdx.z;
     const int d   = threadIdx.x; // 0..255
-    const void* kc = d_qsa_k[qi];
-    float mn = FLT_MAX, mx = -FLT_MAX;
-    const int p0 = tiered_ring ? (tiered_local_slot_d(b) << 6) : (b << 6);
-#pragma unroll 4
-    for (int r = 0; r < 64; ++r) {
-        const size_t hslot = (size_t)(p0 + r) * n_head_kv + kvh;
-        const float v = kv_load_1_as_float<KV_FMT>(kc, kv_meta_off, hslot, d);
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-    }
-    const size_t dst = ((size_t)b * n_head_kv + kvh) * 256 + d;
-    d_kmin[qi][dst] = __float2half(mn);
-    d_kmax[qi][dst] = __float2half(mx);
+    store_dual32_envelope_blk<KV_FMT>(d_qsa_k[qi], kv_meta_off, d_kmin[qi], d_kmax[qi], b, kvh, n_head_kv, tiered_ring, d);
 }
 
 template <int KV_FMT>
@@ -6186,18 +6216,7 @@ __global__ void __launch_bounds__(256) k_qsa_update_k_envelope_single(
     const int b   = blk_start + blockIdx.x;
     const int kvh = blockIdx.y;
     const int d   = threadIdx.x;
-    float mn = FLT_MAX, mx = -FLT_MAX;
-    const int p0 = tiered_ring ? (tiered_local_slot_d(b) << 6) : (b << 6);
-#pragma unroll 4
-    for (int r = 0; r < 64; ++r) {
-        const size_t hslot = (size_t)(p0 + r) * n_head_kv + kvh;
-        const float v = kv_load_1_as_float<KV_FMT>(kc, kv_meta_off, hslot, d);
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-    }
-    const size_t dst = ((size_t)b * n_head_kv + kvh) * 256 + d;
-    kmin[dst] = __float2half(mn);
-    kmax[dst] = __float2half(mx);
+    store_dual32_envelope_blk<KV_FMT>(kc, kv_meta_off, kmin, kmax, b, kvh, n_head_kv, tiered_ring, d);
 }
 
 template <int KV_FMT>
@@ -6221,29 +6240,18 @@ __global__ void __launch_bounds__(256) k_qsa_update_k_envelope_decode(
     const int d   = threadIdx.x;
     const void* kc = d_qsa_k[qi];
     for (int b = b0; b < b1; ++b) {
-        float mn = FLT_MAX, mx = -FLT_MAX;
-        const int p0 = tiered_ring ? (tiered_local_slot_d(b) << 6) : (b << 6);
-#pragma unroll 4
-        for (int r = 0; r < 64; ++r) {
-            const size_t hslot = (size_t)(p0 + r) * n_head_kv + kvh;
-            const float v = kv_load_1_as_float<KV_FMT>(kc, kv_meta_off, hslot, d);
-            mn = fminf(mn, v);
-            mx = fmaxf(mx, v);
-        }
-        const size_t dst = ((size_t)b * n_head_kv + kvh) * 256 + d;
-        d_kmin[qi][dst] = __float2half(mn);
-        d_kmax[qi][dst] = __float2half(mx);
+        store_dual32_envelope_blk<KV_FMT>(kc, kv_meta_off, d_kmin[qi], d_kmax[qi], b, kvh, n_head_kv, tiered_ring, d);
     }
 }
 
-// v10 Pillar 3B: 1M-Ready 68-SM Parallel Quest Min/Max Scorer (128 CTAs = 2 CTAs/SM -> full 560 GB/s GDDR6!)
+// v11 Pillar 2A: 68-SM Parallel Dual-32t Sound-Bound INT8 Quest Scorer (2x spatial resolution, 0 extra GDDR6 BW!)
 __global__ void __launch_bounds__(256, 2) k_qsa_sparse_score(
     const float* __restrict__ q_rot,   // [T, 16, 256] — root token t=0 ONLY (16-tok page-synced!)
-    const half* __restrict__ d_kmin,   // [max_blks, 2, 256]
-    const half* __restrict__ d_kmax,   // [max_blks, 2, 256]
+    const half* __restrict__ d_kmin,   // [max_blks, 2, 528 B] Dual-32t INT8 min + sb0 scales
+    const half* __restrict__ d_kmax,   // [max_blks, 2, 528 B] Dual-32t INT8 max + sb1 scales
     const int32_t* __restrict__ d_pos0,
     const int32_t* __restrict__ d_sparse_page, // [2]
-    float* __restrict__ d_scores,      // [2, 16384] L2-resident (128 KB total -> supports 1,048,576 tokens!)
+    float* __restrict__ d_scores,      // [2, 16384] L2-resident (128 KB total -> supports 1M tokens!)
     int k_top, int n_head_kv)
 {
     constexpr int K_SINK      = 2;
@@ -6272,7 +6280,6 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_score(
     const int b_hi    = K_SINK + (int)(((int64_t)n_mid * (bx + 1)) / nbx);
     if (b_lo >= b_hi) return;
 
-    // 8,192 B (smQ) + 32 B (sm_wv) -> 4+ CTAs/SM high occupancy!
     __shared__ float smQ[8][256];
     __shared__ float sm_wv[8];
 
@@ -6288,30 +6295,42 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_score(
         __syncthreads();
     }
 
-    // 2. Contiguous slice scoring across all 68 SMs at peak GDDR6 bandwidth
+    // 2. Score BOTH 32-token sub-blocks (sb=0, sb=1) per 64-token block -> max(sb0, sb1) doubles needle & event SNR!
     float* sc_out = d_scores + (size_t)kvh * MAX_BLKS;
+    const uint8_t* kmin_b = reinterpret_cast<const uint8_t*>(d_kmin);
+    const uint8_t* kmax_b = reinterpret_cast<const uint8_t*>(d_kmax);
     const int d0 = lane * 8;
+    const int sg = lane >> 2; // 0..7 (32-dim scale index!)
     for (int b = b_lo + warp; b < b_hi; b += 8) {
-        const size_t base = ((size_t)b * n_head_kv + kvh) * 256 + d0;
-        const uint4 mn_u = __ldg(reinterpret_cast<const uint4*>(d_kmin + base));
-        const uint4 mx_u = __ldg(reinterpret_cast<const uint4*>(d_kmax + base));
-        const half2* mnh = reinterpret_cast<const half2*>(&mn_u);
-        const half2* mxh = reinterpret_cast<const half2*>(&mx_u);
-        const float2 mn0 = __half22float2(mnh[0]), mn1 = __half22float2(mnh[1]);
-        const float2 mn2 = __half22float2(mnh[2]), mn3 = __half22float2(mnh[3]);
-        const float2 mx0 = __half22float2(mxh[0]), mx1 = __half22float2(mxh[1]);
-        const float2 mx2 = __half22float2(mxh[2]), mx3 = __half22float2(mxh[3]);
-
+        const size_t blk_off = ((size_t)b * n_head_kv + kvh) * QSA_ENV_BLK_BYTES;
+        const uint8_t* mn_blk = kmin_b + blk_off;
+        const uint8_t* mx_blk = kmax_b + blk_off;
         float best_h = -FLT_MAX;
-        for (int h = 0; h < 8; ++h) {
-            const float* qh = &smQ[h][d0];
-            float sc = 0.0f;
-            sc += fmaxf(qh[0] * mn0.x, qh[0] * mx0.x) + fmaxf(qh[1] * mn0.y, qh[1] * mx0.y);
-            sc += fmaxf(qh[2] * mn1.x, qh[2] * mx1.x) + fmaxf(qh[3] * mn1.y, qh[3] * mx1.y);
-            sc += fmaxf(qh[4] * mn2.x, qh[4] * mx2.x) + fmaxf(qh[5] * mn2.y, qh[5] * mx2.y);
-            sc += fmaxf(qh[6] * mn3.x, qh[6] * mx3.x) + fmaxf(qh[7] * mn3.y, qh[7] * mx3.y);
-            sc = warp_sum(sc);
-            best_h = fmaxf(best_h, sc);
+#pragma unroll
+        for (int sb = 0; sb < 2; ++sb) {
+            const uint2 mn_q8 = __ldg(reinterpret_cast<const uint2*>(mn_blk + sb * 256 + d0));
+            const uint2 mx_q8 = __ldg(reinterpret_cast<const uint2*>(mx_blk + sb * 256 + d0));
+            const float sc_f  = __half2float(__ldg(reinterpret_cast<const half*>((sb == 0 ? mn_blk : mx_blk) + 512) + sg));
+            const int32_t n0 = (int32_t)mn_q8.x, n1 = (int32_t)mn_q8.y;
+            const int32_t x0 = (int32_t)mx_q8.x, x1 = (int32_t)mx_q8.y;
+            const float mn0 = (float)(int8_t)(n0),       mn1 = (float)(int8_t)(n0 >> 8);
+            const float mn2 = (float)(int8_t)(n0 >> 16), mn3 = (float)(int8_t)(n0 >> 24);
+            const float mn4 = (float)(int8_t)(n1),       mn5 = (float)(int8_t)(n1 >> 8);
+            const float mn6 = (float)(int8_t)(n1 >> 16), mn7 = (float)(int8_t)(n1 >> 24);
+            const float mx0 = (float)(int8_t)(x0),       mx1 = (float)(int8_t)(x0 >> 8);
+            const float mx2 = (float)(int8_t)(x0 >> 16), mx3 = (float)(int8_t)(x0 >> 24);
+            const float mx4 = (float)(int8_t)(x1),       mx5 = (float)(int8_t)(x1 >> 8);
+            const float mx6 = (float)(int8_t)(x1 >> 16), mx7 = (float)(int8_t)(x1 >> 24);
+            for (int h = 0; h < 8; ++h) {
+                const float* qh = &smQ[h][d0];
+                float sc = 0.0f;
+                sc += fmaxf(qh[0] * mn0, qh[0] * mx0) + fmaxf(qh[1] * mn1, qh[1] * mx1);
+                sc += fmaxf(qh[2] * mn2, qh[2] * mx2) + fmaxf(qh[3] * mn3, qh[3] * mx3);
+                sc += fmaxf(qh[4] * mn4, qh[4] * mx4) + fmaxf(qh[5] * mn5, qh[5] * mx5);
+                sc += fmaxf(qh[6] * mn6, qh[6] * mx6) + fmaxf(qh[7] * mn7, qh[7] * mx7);
+                sc = warp_sum(sc * sc_f);
+                best_h = fmaxf(best_h, sc);
+            }
         }
         if (lane == 0) sc_out[b] = best_h;
     }
@@ -6430,11 +6449,11 @@ __global__ void __launch_bounds__(256) k_qsa_sparse_topk(
                 if (!got_med && cum >= med_rank)   { b_med = c; got_med = true; break; }
             }
             // Peak sharpness rho in [0..1]:
-            //   Sharp needle/code query: block #k_top already near median -> rho high (>= 0.72) -> stay fast k_top!
-            //   Diffuse multi-event query: top-k_top stays clustered near 255 -> rho low (< 0.72) -> smoothly expand!
+            //   Sharp needle/code query: block #k_top already near median -> rho high (>= 0.71) -> stay fast k_top!
+            //   Diffuse multi-event query (e.g. 20-event Task C @ 102K): smoothly expands up to 0.24 * n_mid (up to 320 blks)!
             const float rho = (float)(255 - b_k) / (float)max(1, 255 - b_med);
-            if (rho < 0.72f) {
-                const float frac = fminf(1.0f, fmaxf(0.0f, (0.72f - rho) / 0.42f));
+            if (rho < 0.71f) {
+                const float frac = fminf(1.0f, fmaxf(0.0f, (0.71f - rho) / 0.36f));
                 const int k_cap  = min(k_max_eff, max(k_top_base, (int)ceilf(0.24f * (float)n_mid)));
                 k_eff = min(n_mid, k_top_base + (int)ceilf(frac * (float)(k_cap - k_top_base)));
             }
@@ -6597,6 +6616,73 @@ void op_qsa_sparse_select(const float* d_q_rot, const half* d_kmin, const half* 
     k_qsa_sparse_topk<<<dim3(n_head_kv), 256, 0, s>>>(
         d_sparse_scores, d_pos0, d_sparse_page, d_blk_list, d_n_blks,
         k_top, (k_top_max > 0 ? k_top_max : k_top), adaptive ? 1 : 0);
+}
+
+// v11 Pillar 2C: GPU L2 80KB Hit Fast-Path Resolver (CUDA-Graph safe, 0 CPU LRU/DMA on 100% cache hit!)
+__global__ void __launch_bounds__(256) k_tiered_try_resolve(
+    const int32_t* __restrict__ d_pos0,
+    int max_blks,
+    const int16_t* __restrict__ d_slot_of_blk_qi,
+    const int32_t* __restrict__ d_req_blk_list_qi,
+    const int32_t* __restrict__ d_req_n_blks_qi,
+    int32_t* __restrict__ d_slot_list_qi,
+    int32_t* __restrict__ d_slot_n_blks_qi,
+    int32_t* __restrict__ d_miss_cnt)
+{
+    constexpr int kSinkBlks  = 2;
+    constexpr int kLocalRing = 34;
+    constexpr int kDistStart = 36;
+    const int tid = threadIdx.x;
+
+    __shared__ int sm_miss;
+    if (tid == 0) sm_miss = 0;
+    __syncthreads();
+
+    const int pos0      = *d_pos0;
+    const int full_blks = min(pos0 >> 6, max_blks);
+    const int local_lo  = max(kSinkBlks, full_blks - 32);
+
+    if (full_blks < kDistStart) {
+        if (tid < 2) d_slot_n_blks_qi[tid] = -1;
+        if (tid == 0) *d_miss_cnt = 0;
+        return;
+    }
+
+    int local_miss = 0;
+    for (int kvh = 0; kvh < 2; ++kvh) {
+        const int n_raw = d_req_n_blks_qi[kvh];
+        const int n = (n_raw < 0) ? min(full_blks, 512) : min(n_raw, 512);
+        if (tid == 0) d_slot_n_blks_qi[kvh] = n;
+        const int32_t* bl_in = d_req_blk_list_qi + kvh * 512;
+        int32_t* sl_out      = d_slot_list_qi    + kvh * 512;
+        for (int i = tid; i < n; i += 256) {
+            const int b = (n_raw < 0) ? i : bl_in[i];
+            int sl = 0;
+            if (b < kSinkBlks) {
+                sl = b;
+            } else if (b >= local_lo) {
+                sl = kSinkBlks + ((b - kSinkBlks) % kLocalRing);
+            } else {
+                const int s = (b >= 0 && b < max_blks) ? (int)d_slot_of_blk_qi[b] : -1;
+                if (s >= kDistStart) sl = s;
+                else local_miss++;
+            }
+            sl_out[i] = sl;
+        }
+    }
+    if (local_miss > 0) atomicAdd(&sm_miss, local_miss);
+    __syncthreads();
+    if (tid == 0) *d_miss_cnt = sm_miss;
+}
+
+void op_tiered_try_resolve(const int32_t* d_pos0, int max_blks,
+                           const int16_t* d_slot_of_blk_qi,
+                           const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
+                           int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
+                           int32_t* d_miss_cnt, cudaStream_t s) {
+    k_tiered_try_resolve<<<1, 256, 0, s>>>(
+        d_pos0, max_blks, d_slot_of_blk_qi, d_req_blk_list_qi, d_req_n_blks_qi,
+        d_slot_list_qi, d_slot_n_blks_qi, d_miss_cnt);
 }
 
 void op_taps_compact(float* d_taps_packed, const int32_t* d_keep, const int32_t* d_win_path,
