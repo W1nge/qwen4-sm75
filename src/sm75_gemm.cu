@@ -7153,12 +7153,408 @@ __global__ void __launch_bounds__(64, 8) k_moe_grouped_dn_prefill(
     }
 }
 
+// v11 Phase 1A: 2D Warp-Parallel SMEM-W + SMEM-X MoE Grouped GU Prefill (64 tokens/pass -> 1x GDDR6 W & 4x less X/unpack!)
+template <Sm75Format LF>
+__device__ __forceinline__ void moe_gu_64t_acc_loop(
+    const void* __restrict__ d_qs, const void* __restrict__ d_meta,
+    const int8_t* __restrict__ X_dp, const float2* __restrict__ X_ds,
+    const int* __restrict__ sm_toks,
+    int32_t (&sm_w)[4][2][4][32], int32_t (&sm_x)[2][64][9], float2 (&sm_xds)[2][64],
+    int K, int m_cur, int my_base, int my_m, int n_tiles,
+    int r_tile, int nblk, int nsb, int wy, int wx, int grp, int pair, int lane, int tid,
+    float& f00_0, float& f01_0, float& f10_0, float& f11_0,
+    float& f00_1, float& f01_1, float& f10_1, float& f11_1,
+    float& f00_2, float& f01_2, float& f10_2, float& f11_2,
+    float& f00_3, float& f01_3, float& f10_3, float& f11_3)
+{
+    const int j0 = pair * 2, j1 = j0 + 1;
+    const int tk0 = tid >> 3; // 0..31
+    const int wd  = tid & 7;  // 0..7
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        SuperblockMeta<LF> smm;
+        smm.load_sb(d_meta, r_tile, sb, nsb, grp);
+#pragma unroll 1
+        for (int kb = 0; kb < 8; kb += 2) {
+            const int b0 = sb * 8 + kb;
+            const size_t tb = (size_t)r_tile * nblk + (b0 + wx);
+            int32_t lw00, lw01, lw10, lw11;
+            load_weights_blk<LF>(d_qs, nullptr, nullptr, tb, lane, lw00, lw01, lw10, lw11);
+            sm_w[wy][wx][0][lane] = lw00;
+            sm_w[wy][wx][1][lane] = lw01;
+            sm_w[wy][wx][2][lane] = lw10;
+            sm_w[wy][wx][3][lane] = lw11;
+
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int tk = tk0 + c * 32;
+                if (tk < m_cur) {
+                    const int gt = sm_toks[tk];
+                    const int8_t* xp = X_dp + (size_t)gt * K + b0 * 32;
+                    sm_x[0][tk][wd] = __ldg(reinterpret_cast<const int32_t*>(xp) + wd);
+                    sm_x[1][tk][wd] = __ldg(reinterpret_cast<const int32_t*>(xp + 32) + wd);
+                    if (wd == 0) {
+                        sm_xds[0][tk] = __ldg(X_ds + (size_t)gt * nblk + b0);
+                        sm_xds[1][tk] = __ldg(X_ds + (size_t)gt * nblk + b0 + 1);
+                    }
+                } else {
+                    sm_x[0][tk][wd] = 0;
+                    sm_x[1][tk][wd] = 0;
+                }
+            }
+            __syncthreads();
+
+            if (my_m > 0) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    float s0, s0h, s1, s1h, m0u, m1u;
+                    smm.get_scales(kb + k, s0, s0h, s1, s1h, m0u, m1u);
+                    const int32_t w00 = sm_w[wy][k][0][lane];
+                    const int32_t w01 = sm_w[wy][k][1][lane];
+                    const int32_t w10 = sm_w[wy][k][2][lane];
+                    const int32_t w11 = sm_w[wy][k][3][lane];
+                    auto do_tile = [&](int tb_off, float& f00, float& f01, float& f10, float& f11) {
+                        const int32_t xb0 = sm_x[k][my_base + tb_off + grp][pair];
+                        const int32_t xb1 = sm_x[k][my_base + tb_off + grp][4 + pair];
+                        int d0, d1, d2, d3;
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        if (tb_off + j0 < my_m) {
+                            const float2 xds0 = sm_xds[k][my_base + tb_off + j0];
+                            if constexpr (LF == Sm75Format::Q2K || LF == Sm75Format::Q4K) {
+                                f00 = fmaf((float)d0, s0 * xds0.x, fmaf(-m0u, xds0.y, f00));
+                                f10 = fmaf((float)d2, s1 * xds0.x, fmaf(-m1u, xds0.y, f10));
+                            } else {
+                                f00 = fmaf((float)d0, s0 * xds0.x, f00);
+                                f10 = fmaf((float)d2, s1 * xds0.x, f10);
+                            }
+                        }
+                        if (tb_off + j1 < my_m) {
+                            const float2 xds1 = sm_xds[k][my_base + tb_off + j1];
+                            if constexpr (LF == Sm75Format::Q2K || LF == Sm75Format::Q4K) {
+                                f01 = fmaf((float)d1, s0 * xds1.x, fmaf(-m0u, xds1.y, f01));
+                                f11 = fmaf((float)d3, s1 * xds1.x, fmaf(-m1u, xds1.y, f11));
+                            } else {
+                                f01 = fmaf((float)d1, s0 * xds1.x, f01);
+                                f11 = fmaf((float)d3, s1 * xds1.x, f11);
+                            }
+                        }
+                    };
+                    do_tile(0, f00_0, f01_0, f10_0, f11_0);
+                    if (n_tiles > 1) do_tile(8,  f00_1, f01_1, f10_1, f11_1);
+                    if (n_tiles > 2) do_tile(16, f00_2, f01_2, f10_2, f11_2);
+                    if (n_tiles > 3) do_tile(24, f00_3, f01_3, f10_3, f11_3);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <Sm75Format FMT_E>
+__global__ void __launch_bounds__(256, 2) k_moe_grouped_gu_swiglu_quant_prefill_32t(
+    const uint8_t* __restrict__ layer_gu_slab, size_t exp_gu_stride, size_t meta_off,
+    const int8_t* __restrict__ X_dp, const float2* __restrict__ X_ds,
+    const int32_t* __restrict__ n_unique, const int32_t* __restrict__ uniq_exp,
+    const int32_t* __restrict__ grp_start, const int32_t* __restrict__ grp_count,
+    const int32_t* __restrict__ pair_tok,
+    int8_t* __restrict__ dn_x_dp, float2* __restrict__ dn_x_ds,
+    int I, int K,
+    const uint64_t* __restrict__ exp_off = nullptr, const uint8_t* __restrict__ exp_fmt = nullptr,
+    size_t meta_off_iq2 = 0, int fwht_dn = 0)
+{
+    const int g = blockIdx.y;
+    if (g >= *n_unique) return;
+    const int exp_id = uniq_exp[g];
+    if (exp_id < 0) return;
+
+    __shared__ int sm_toks[64];
+    __shared__ union {
+        struct {
+            int32_t w[4][2][4][32]; // 4,096 B
+            int32_t x[2][64][9];    // 4,608 B (+1 pad -> 0 bank conflicts!)
+            float2  xds[2][64];     // 1,024 B
+        } s;
+        float gu[2][64][32];        // 16,384 B (aliased after sb loop -> 2 CTAs/SM in 64 KB!)
+    } sm;
+
+    const int p0     = grp_start[g];
+    const int m      = grp_count[g];
+    const bool is_iq2 = (FMT_E == Sm75Format::MIXED_IQ3_IQ2) ? (__ldg(exp_fmt + exp_id) != 0) : false;
+    const uint8_t* ebase = exp_off
+                         ? reinterpret_cast<const uint8_t*>((uintptr_t)layer_gu_slab + (uintptr_t)__ldg(exp_off + exp_id))
+                         : (layer_gu_slab + (size_t)exp_id * exp_gu_stride);
+    const void* d_qs   = ebase;
+    const void* d_meta = ebase + ((FMT_E == Sm75Format::MIXED_IQ3_IQ2 && is_iq2) ? meta_off_iq2 : meta_off);
+
+    const int bx     = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;   // 0..7
+    const int lane   = tid & 31;
+    const int wy     = warp >> 1;  // 0..3 (is_up, sub_t)
+    const int wx     = warp & 1;   // 0..1 (toks 0..31 vs 32..63)
+    const int is_up  = wy >> 1;
+    const int sub_t  = wy & 1;
+    const int r_tile = is_up * (I >> 4) + bx * 2 + sub_t;
+    const int grp    = lane >> 2;
+    const int pair   = lane & 3;
+    const int nblk   = K >> 5;
+    const int nsb    = nblk >> 3;
+    const int j0     = pair * 2, j1 = j0 + 1;
+    const int my_base = wx * 32;
+
+    for (int t_off = 0; t_off < m; t_off += 64) {
+        const int m_cur = min(64, m - t_off);
+        if (tid < m_cur) sm_toks[tid] = pair_tok[p0 + t_off + tid];
+        __syncthreads();
+
+        const int my_m    = max(0, min(32, m_cur - my_base));
+        const int n_tiles = (my_m + 7) >> 3;
+        float f00_0 = 0.0f, f01_0 = 0.0f, f10_0 = 0.0f, f11_0 = 0.0f;
+        float f00_1 = 0.0f, f01_1 = 0.0f, f10_1 = 0.0f, f11_1 = 0.0f;
+        float f00_2 = 0.0f, f01_2 = 0.0f, f10_2 = 0.0f, f11_2 = 0.0f;
+        float f00_3 = 0.0f, f01_3 = 0.0f, f10_3 = 0.0f, f11_3 = 0.0f;
+
+        if constexpr (FMT_E == Sm75Format::MIXED_IQ3_IQ2) {
+            if (is_iq2) moe_gu_64t_acc_loop<Sm75Format::IQ2S>(d_qs, d_meta, X_dp, X_ds, sm_toks, sm.s.w, sm.s.x, sm.s.xds, K, m_cur, my_base, my_m, n_tiles, r_tile, nblk, nsb, wy, wx, grp, pair, lane, tid, f00_0, f01_0, f10_0, f11_0, f00_1, f01_1, f10_1, f11_1, f00_2, f01_2, f10_2, f11_2, f00_3, f01_3, f10_3, f11_3);
+            else        moe_gu_64t_acc_loop<Sm75Format::IQ3S>(d_qs, d_meta, X_dp, X_ds, sm_toks, sm.s.w, sm.s.x, sm.s.xds, K, m_cur, my_base, my_m, n_tiles, r_tile, nblk, nsb, wy, wx, grp, pair, lane, tid, f00_0, f01_0, f10_0, f11_0, f00_1, f01_1, f10_1, f11_1, f00_2, f01_2, f10_2, f11_2, f00_3, f01_3, f10_3, f11_3);
+        } else {
+            moe_gu_64t_acc_loop<FMT_E>(d_qs, d_meta, X_dp, X_ds, sm_toks, sm.s.w, sm.s.x, sm.s.xds, K, m_cur, my_base, my_m, n_tiles, r_tile, nblk, nsb, wy, wx, grp, pair, lane, tid, f00_0, f01_0, f10_0, f11_0, f00_1, f01_1, f10_1, f11_1, f00_2, f01_2, f10_2, f11_2, f00_3, f01_3, f10_3, f11_3);
+        }
+
+        if (my_m > 0) {
+            auto store_t = [&](int tb_off, float f00, float f01, float f10, float f11) {
+                if (tb_off + j0 < my_m) { sm.gu[is_up][my_base + tb_off + j0][sub_t * 16 + grp] = f00; sm.gu[is_up][my_base + tb_off + j0][sub_t * 16 + 8 + grp] = f10; }
+                if (tb_off + j1 < my_m) { sm.gu[is_up][my_base + tb_off + j1][sub_t * 16 + grp] = f01; sm.gu[is_up][my_base + tb_off + j1][sub_t * 16 + 8 + grp] = f11; }
+            };
+            store_t(0, f00_0, f01_0, f10_0, f11_0);
+            if (n_tiles > 1) store_t(8,  f00_1, f01_1, f10_1, f11_1);
+            if (n_tiles > 2) store_t(16, f00_2, f01_2, f10_2, f11_2);
+            if (n_tiles > 3) store_t(24, f00_3, f01_3, f10_3, f11_3);
+        }
+        __syncthreads();
+
+        for (int j = warp; j < m_cur; j += 8) {
+            const float gv = sm.gu[0][j][lane];
+            const float uv = sm.gu[1][j][lane];
+            float v  = (gv / (1.0f + __expf(-gv))) * uv;
+            if (fwht_dn) v = fwht32_warp_g(v);
+            float amax = fabsf(v);
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const float d = amax * (1.0f / 127.0f);
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int qi = max(-127, min(127, __float2int_rn(v * inv_d)));
+            int qsum = qi;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+            const int p = p0 + t_off + j;
+            if (lane == 0) dn_x_ds[(size_t)p * (I >> 5) + bx] = make_float2(d, d * (float)qsum);
+            dn_x_dp[(size_t)p * I + bx * 32 + lane] = (int8_t)qi;
+        }
+        if (t_off + 64 < m) __syncthreads();
+    }
+}
+
+// v11 Phase 1A: 2D Warp-Parallel SMEM-W + SMEM-X MoE Grouped DN Prefill (64 tokens/pass -> 1x GDDR6 weight read @ T=1024!)
+template <Sm75Format LF>
+__device__ __forceinline__ void moe_dn_64t_acc_loop(
+    const void* __restrict__ d_qs, const void* __restrict__ d_meta,
+    const int8_t* __restrict__ dn_x_dp, const float2* __restrict__ dn_x_ds,
+    int32_t (&sm_w)[2][2][4][32], int32_t (&sm_x)[2][64][9], float2 (&sm_xds)[2][64],
+    int K, int p_cur, int m_cur, int my_base, int my_m, int n_tiles, bool valid_row,
+    int r_tile, int nblk, int nsb, int wy, int wx, int grp, int pair, int lane, int tid,
+    float& f00_0, float& f01_0, float& f10_0, float& f11_0,
+    float& f00_1, float& f01_1, float& f10_1, float& f11_1,
+    float& f00_2, float& f01_2, float& f10_2, float& f11_2,
+    float& f00_3, float& f01_3, float& f10_3, float& f11_3)
+{
+    const int j0 = pair * 2, j1 = j0 + 1;
+    const int wd = tid & 7;
+    const int tk0 = tid >> 3; // 0..15
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        SuperblockMeta<LF> smm;
+        if (valid_row) smm.load_sb(d_meta, r_tile, sb, nsb, grp);
+#pragma unroll 1
+        for (int kb = 0; kb < 8; kb += 2) {
+            const int b0 = sb * 8 + kb;
+            if (valid_row) {
+                const size_t tb = (size_t)r_tile * nblk + (b0 + wx);
+                int32_t lw00, lw01, lw10, lw11;
+                load_weights_blk<LF>(d_qs, nullptr, nullptr, tb, lane, lw00, lw01, lw10, lw11);
+                sm_w[wy][wx][0][lane] = lw00;
+                sm_w[wy][wx][1][lane] = lw01;
+                sm_w[wy][wx][2][lane] = lw10;
+                sm_w[wy][wx][3][lane] = lw11;
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int tk = tk0 + c * 16;
+                if (tk < m_cur) {
+                    const int8_t* xp = dn_x_dp + (size_t)(p_cur + tk) * K + b0 * 32;
+                    sm_x[0][tk][wd] = __ldg(reinterpret_cast<const int32_t*>(xp) + wd);
+                    sm_x[1][tk][wd] = __ldg(reinterpret_cast<const int32_t*>(xp + 32) + wd);
+                    if (wd == 0) {
+                        sm_xds[0][tk] = __ldg(dn_x_ds + (size_t)(p_cur + tk) * nblk + b0);
+                        sm_xds[1][tk] = __ldg(dn_x_ds + (size_t)(p_cur + tk) * nblk + b0 + 1);
+                    }
+                } else {
+                    sm_x[0][tk][wd] = 0;
+                    sm_x[1][tk][wd] = 0;
+                }
+            }
+            __syncthreads();
+
+            if (valid_row && my_m > 0) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    float s0, s0h, s1, s1h, min0, min1;
+                    smm.get_scales(kb + k, s0, s0h, s1, s1h, min0, min1);
+                    const int32_t w00 = sm_w[wy][k][0][lane];
+                    const int32_t w01 = sm_w[wy][k][1][lane];
+                    const int32_t w10 = sm_w[wy][k][2][lane];
+                    const int32_t w11 = sm_w[wy][k][3][lane];
+
+                    auto do_tile = [&](int tb_off, float& f00, float& f01, float& f10, float& f11) {
+                        const int32_t xb0 = sm_x[k][my_base + tb_off + grp][pair];
+                        const int32_t xb1 = sm_x[k][my_base + tb_off + grp][4 + pair];
+                        int d0, d1, d2, d3;
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        if (tb_off + j0 < my_m) {
+                            const float2 xds0 = sm_xds[k][my_base + tb_off + j0];
+                            if constexpr (LF == Sm75Format::Q4K || LF == Sm75Format::Q2K) {
+                                f00 = fmaf((float)d0, s0 * xds0.x, fmaf(-min0, xds0.y, f00));
+                                f10 = fmaf((float)d2, s1 * xds0.x, fmaf(-min1, xds0.y, f10));
+                            } else {
+                                f00 = fmaf((float)d0, s0 * xds0.x, f00);
+                                f10 = fmaf((float)d2, s1 * xds0.x, f10);
+                            }
+                        }
+                        if (tb_off + j1 < my_m) {
+                            const float2 xds1 = sm_xds[k][my_base + tb_off + j1];
+                            if constexpr (LF == Sm75Format::Q4K || LF == Sm75Format::Q2K) {
+                                f01 = fmaf((float)d1, s0 * xds1.x, fmaf(-min0, xds1.y, f01));
+                                f11 = fmaf((float)d3, s1 * xds1.x, fmaf(-min1, xds1.y, f11));
+                            } else {
+                                f01 = fmaf((float)d1, s0 * xds1.x, f01);
+                                f11 = fmaf((float)d3, s1 * xds1.x, f11);
+                            }
+                        }
+                    };
+                    do_tile(0, f00_0, f01_0, f10_0, f11_0);
+                    if (n_tiles > 1) do_tile(8,  f00_1, f01_1, f10_1, f11_1);
+                    if (n_tiles > 2) do_tile(16, f00_2, f01_2, f10_2, f11_2);
+                    if (n_tiles > 3) do_tile(24, f00_3, f01_3, f10_3, f11_3);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <Sm75Format FMT_E>
+__global__ void __launch_bounds__(128, 4) k_moe_grouped_dn_prefill_64t(
+    const uint8_t* __restrict__ layer_dn_slab, size_t exp_dn_stride, size_t meta_off,
+    const int8_t* __restrict__ dn_x_dp, const float2* __restrict__ dn_x_ds,
+    const int32_t* __restrict__ n_unique, const int32_t* __restrict__ uniq_exp,
+    const int32_t* __restrict__ grp_start, const int32_t* __restrict__ grp_count,
+    const int32_t* __restrict__ pair_tok, const int32_t* __restrict__ pair_slot,
+    float* __restrict__ dn_out, int M, int K, int top_k,
+    const uint64_t* __restrict__ exp_off = nullptr, const uint8_t* __restrict__ exp_fmt = nullptr,
+    size_t meta_off_iq2 = 0)
+{
+    const int g = blockIdx.y;
+    if (g >= *n_unique) return;
+    const int exp_id = uniq_exp[g];
+    if (exp_id < 0) return;
+
+    __shared__ int32_t sm_w[2][2][4][32]; // 2,048 B
+    __shared__ int32_t sm_x[2][64][9];    // 4,608 B
+    __shared__ float2  sm_xds[2][64];     // 1,024 B
+
+    const int tid     = threadIdx.x;
+    const int warp    = tid >> 5;  // 0..3
+    const int lane    = tid & 31;
+    const int wy      = warp >> 1; // 0..1
+    const int wx      = warp & 1;  // 0..1
+    const int r_tile  = blockIdx.x * 2 + wy;
+    const int r0_base = r_tile * 16;
+    const bool valid_row = (r0_base < M);
+
+    const int grp  = lane >> 2;
+    const int pair = lane & 3;
+    const int nblk = K >> 5;
+    const int nsb  = nblk >> 3;
+    const int j0   = pair * 2, j1 = j0 + 1;
+    const int my_base = wx * 32;
+
+    const int p0     = grp_start[g];
+    const int m      = grp_count[g];
+    const bool is_iq2 = (FMT_E == Sm75Format::MIXED_IQ3_IQ2) ? (__ldg(exp_fmt + exp_id) != 0) : false;
+    const uint8_t* ebase = exp_off
+                         ? reinterpret_cast<const uint8_t*>((uintptr_t)layer_dn_slab + (uintptr_t)__ldg(exp_off + exp_id))
+                         : (layer_dn_slab + (size_t)exp_id * exp_dn_stride);
+    const void* d_qs   = ebase;
+    const void* d_meta = ebase + ((FMT_E == Sm75Format::MIXED_IQ3_IQ2 && is_iq2) ? meta_off_iq2 : meta_off);
+
+    for (int t_off = 0; t_off < m; t_off += 64) {
+        const int m_cur   = min(64, m - t_off);
+        const int p_cur   = p0 + t_off;
+        const int my_m    = max(0, min(32, m_cur - my_base));
+        const int n_tiles = (my_m + 7) >> 3;
+        float f00_0 = 0.0f, f01_0 = 0.0f, f10_0 = 0.0f, f11_0 = 0.0f;
+        float f00_1 = 0.0f, f01_1 = 0.0f, f10_1 = 0.0f, f11_1 = 0.0f;
+        float f00_2 = 0.0f, f01_2 = 0.0f, f10_2 = 0.0f, f11_2 = 0.0f;
+        float f00_3 = 0.0f, f01_3 = 0.0f, f10_3 = 0.0f, f11_3 = 0.0f;
+
+        if constexpr (FMT_E == Sm75Format::MIXED_IQ3_IQ2) {
+            if (is_iq2) moe_dn_64t_acc_loop<Sm75Format::IQ2S>(d_qs, d_meta, dn_x_dp, dn_x_ds, sm_w, sm_x, sm_xds, K, p_cur, m_cur, my_base, my_m, n_tiles, valid_row, r_tile, nblk, nsb, wy, wx, grp, pair, lane, tid, f00_0, f01_0, f10_0, f11_0, f00_1, f01_1, f10_1, f11_1, f00_2, f01_2, f10_2, f11_2, f00_3, f01_3, f10_3, f11_3);
+            else        moe_dn_64t_acc_loop<Sm75Format::IQ3S>(d_qs, d_meta, dn_x_dp, dn_x_ds, sm_w, sm_x, sm_xds, K, p_cur, m_cur, my_base, my_m, n_tiles, valid_row, r_tile, nblk, nsb, wy, wx, grp, pair, lane, tid, f00_0, f01_0, f10_0, f11_0, f00_1, f01_1, f10_1, f11_1, f00_2, f01_2, f10_2, f11_2, f00_3, f01_3, f10_3, f11_3);
+        } else {
+            moe_dn_64t_acc_loop<FMT_E>(d_qs, d_meta, dn_x_dp, dn_x_ds, sm_w, sm_x, sm_xds, K, p_cur, m_cur, my_base, my_m, n_tiles, valid_row, r_tile, nblk, nsb, wy, wx, grp, pair, lane, tid, f00_0, f01_0, f10_0, f11_0, f00_1, f01_1, f10_1, f11_1, f00_2, f01_2, f10_2, f11_2, f00_3, f01_3, f10_3, f11_3);
+        }
+
+        if (valid_row && my_m > 0) {
+            const int p_my = p_cur + my_base;
+            auto write_tile = [&](int tb_off, float f00, float f01, float f10, float f11) {
+                if (tb_off + j0 < my_m) {
+                    const int dst_idx = pair_tok[p_my + tb_off + j0] * top_k + pair_slot[p_my + tb_off + j0];
+                    dn_out[(size_t)dst_idx * M + r0_base + grp]     = f00;
+                    dn_out[(size_t)dst_idx * M + r0_base + 8 + grp] = f10;
+                }
+                if (tb_off + j1 < my_m) {
+                    const int dst_idx = pair_tok[p_my + tb_off + j1] * top_k + pair_slot[p_my + tb_off + j1];
+                    dn_out[(size_t)dst_idx * M + r0_base + grp]     = f01;
+                    dn_out[(size_t)dst_idx * M + r0_base + 8 + grp] = f11;
+                }
+            };
+            write_tile(0, f00_0, f01_0, f10_0, f11_0);
+            if (n_tiles > 1) write_tile(8,  f00_1, f01_1, f10_1, f11_1);
+            if (n_tiles > 2) write_tile(16, f00_2, f01_2, f10_2, f11_2);
+            if (n_tiles > 3) write_tile(24, f00_3, f01_3, f10_3, f11_3);
+        }
+    }
+}
+
 void moe_grouped_gu_swiglu_quant_prefill(const uint8_t* d_layer_gu_slab, size_t exp_gu_stride,
                                          const QuantAct& act_x, const MoeGroupPlan& plan,
                                          int T, int max_groups, int I, int D, cudaStream_t stream,
                                          Sm75Format exp_fmt,
                                          const uint64_t* d_exp_off, const uint8_t* d_exp_fmt, bool fwht_dn) {
-    (void)T;
     size_t meta_off = 0, meta_off_iq2 = 0;
     if (exp_fmt == Sm75Format::MIXED_IQ3_IQ2) {
         sm75_matrix_bytes(Sm75Format::IQ3S, 2 * I, D, nullptr, nullptr, nullptr, &meta_off, nullptr);
@@ -7168,6 +7564,35 @@ void moe_grouped_gu_swiglu_quant_prefill(const uint8_t* d_layer_gu_slab, size_t 
     }
     const int fw = fwht_dn ? 1 : 0;
     dim3 grid(I >> 5, max_groups);
+    if (T >= 128) {
+        if (exp_fmt == Sm75Format::MIXED_IQ3_IQ2) {
+            k_moe_grouped_gu_swiglu_quant_prefill_32t<Sm75Format::MIXED_IQ3_IQ2><<<grid, 256, 0, stream>>>(
+                d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
+                plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, d_exp_fmt, meta_off_iq2, fw);
+        } else if (exp_fmt == Sm75Format::IQ2S) {
+            k_moe_grouped_gu_swiglu_quant_prefill_32t<Sm75Format::IQ2S><<<grid, 256, 0, stream>>>(
+                d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
+                plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw);
+        } else if (exp_fmt == Sm75Format::IQ3S) {
+            k_moe_grouped_gu_swiglu_quant_prefill_32t<Sm75Format::IQ3S><<<grid, 256, 0, stream>>>(
+                d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
+                plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw);
+        } else if (exp_fmt == Sm75Format::Q2K) {
+            k_moe_grouped_gu_swiglu_quant_prefill_32t<Sm75Format::Q2K><<<grid, 256, 0, stream>>>(
+                d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
+                plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw);
+        } else {
+            k_moe_grouped_gu_swiglu_quant_prefill_32t<Sm75Format::IQ4XS><<<grid, 256, 0, stream>>>(
+                d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
+                plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw);
+        }
+        return;
+    }
     if (exp_fmt == Sm75Format::MIXED_IQ3_IQ2) {
         k_moe_grouped_gu_swiglu_quant_prefill<Sm75Format::MIXED_IQ3_IQ2><<<grid, 128, 0, stream>>>(
             d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds,
@@ -7201,7 +7626,6 @@ void moe_grouped_dn_prefill(const uint8_t* d_layer_dn_slab, size_t exp_dn_stride
                             int T, int max_groups, int I, int D, cudaStream_t stream,
                             int top_k, Sm75Format exp_fmt,
                             const uint64_t* d_exp_off, const uint8_t* d_exp_fmt) {
-    (void)T;
     size_t meta_off = 0, meta_off_iq2 = 0;
     if (exp_fmt == Sm75Format::MIXED_IQ3_IQ2) {
         sm75_matrix_bytes(Sm75Format::IQ3S, D, I, nullptr, nullptr, nullptr, &meta_off, nullptr);
@@ -7210,6 +7634,35 @@ void moe_grouped_dn_prefill(const uint8_t* d_layer_dn_slab, size_t exp_dn_stride
         sm75_matrix_bytes(exp_fmt, D, I, nullptr, nullptr, nullptr, &meta_off, nullptr);
     }
     dim3 grid((D + 31) / 32, max_groups);
+    if (T >= 256) {
+        if (exp_fmt == Sm75Format::MIXED_IQ3_IQ2) {
+            k_moe_grouped_dn_prefill_64t<Sm75Format::MIXED_IQ3_IQ2><<<grid, 128, 0, stream>>>(
+                d_layer_dn_slab, exp_dn_stride, meta_off, plan.dn_x_dp, plan.dn_x_ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
+                plan.dn_out, D, I, top_k, d_exp_off, d_exp_fmt, meta_off_iq2);
+        } else if (exp_fmt == Sm75Format::IQ2S) {
+            k_moe_grouped_dn_prefill_64t<Sm75Format::IQ2S><<<grid, 128, 0, stream>>>(
+                d_layer_dn_slab, exp_dn_stride, meta_off, plan.dn_x_dp, plan.dn_x_ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
+                plan.dn_out, D, I, top_k, d_exp_off);
+        } else if (exp_fmt == Sm75Format::IQ3S) {
+            k_moe_grouped_dn_prefill_64t<Sm75Format::IQ3S><<<grid, 128, 0, stream>>>(
+                d_layer_dn_slab, exp_dn_stride, meta_off, plan.dn_x_dp, plan.dn_x_ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
+                plan.dn_out, D, I, top_k, d_exp_off);
+        } else if (exp_fmt == Sm75Format::Q2K) {
+            k_moe_grouped_dn_prefill_64t<Sm75Format::Q2K><<<grid, 128, 0, stream>>>(
+                d_layer_dn_slab, exp_dn_stride, meta_off, plan.dn_x_dp, plan.dn_x_ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
+                plan.dn_out, D, I, top_k, d_exp_off);
+        } else {
+            k_moe_grouped_dn_prefill_64t<Sm75Format::Q4K><<<grid, 128, 0, stream>>>(
+                d_layer_dn_slab, exp_dn_stride, meta_off, plan.dn_x_dp, plan.dn_x_ds,
+                plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
+                plan.dn_out, D, I, top_k, d_exp_off);
+        }
+        return;
+    }
     if (exp_fmt == Sm75Format::MIXED_IQ3_IQ2) {
         k_moe_grouped_dn_prefill<Sm75Format::MIXED_IQ3_IQ2><<<grid, 64, 0, stream>>>(
             d_layer_dn_slab, exp_dn_stride, meta_off, plan.dn_x_dp, plan.dn_x_ds,

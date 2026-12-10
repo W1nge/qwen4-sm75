@@ -884,6 +884,12 @@ static bool run_generation(
                 TreeNode cands[48];
                 int nc = 0;
 
+                const bool lean_graphs = eng.is_tiered_kv();
+                auto allowed_T = [lean_graphs](int t) -> bool {
+                    if (lean_graphs) return (t == 2 || t == 4 || t == 6 || t == 8 || t == 16);
+                    return (t >= 2 && t <= 8) || (t == 10 || t == 12 || t == 14 || t == 16);
+                };
+
                 // 1. Evaluate best pure linear chain first (zero branch overhead!)
                 double best_rate = 1.0 / (ema_draft + ema_ver[1]);
                 int best_T = 1;
@@ -903,12 +909,14 @@ static bool run_generation(
                     btok_all[0][k] = df2_toks[k];
                     cands[nc++] = {0, k, df2_toks[k], surv};
                     int cand_T = k + 2;
-                    double rate = lin_e / (ema_draft + ema_ver[cand_T]);
-                    if (rate > best_rate) {
-                        best_rate = rate;
-                        best_T = cand_T;
-                        for (int b = 0; b < kMaxBr; ++b) best_blen[b] = 0;
-                        best_blen[0] = k + 1;
+                    if (allowed_T(cand_T)) {
+                        double rate = lin_e / (ema_draft + ema_ver[cand_T]);
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            best_T = cand_T;
+                            for (int b = 0; b < kMaxBr; ++b) best_blen[b] = 0;
+                            best_blen[0] = k + 1;
+                        }
                     }
                 }
                 const double surv_end = surv;
@@ -1023,7 +1031,7 @@ static bool run_generation(
                     int n_extra_br = 0;
                     for (int b = 1; b < kMaxBr; ++b) n_extra_br += (cur_blen[b] > 0);
                     int cand_T = k + 2;
-                    bool valid_T = (cand_T <= 8) || (cand_T == 10 || cand_T == 12 || cand_T == 14 || cand_T == 16);
+                    bool valid_T = allowed_T(cand_T);
                     bool piv_ok  = true;
                     for (int p = 0; p < 4; ++p) {
                         if (cur_blen[8 + p] > 0 && !(round_piv_parent[p] >= 1 && cur_blen[0] >= round_piv_parent[p])) {
@@ -1091,7 +1099,7 @@ static bool run_generation(
                             g_surv *= step_p;
                             g_e += g_surv;
                             int cand_T = 9 + k;
-                            if (cand_T == 10 || cand_T == 12 || cand_T == 14 || cand_T == 16) {
+                            if (allowed_T(cand_T)) {
                                 double rate = g_e / (ema_draft + ema_ver[cand_T]);
                                 if (rate > best_g_rate) {
                                     best_g_rate = rate;
@@ -1129,7 +1137,7 @@ static bool run_generation(
                             h_surv *= cp;
                             h_e += h_surv;
                             int cand_T = 9 + k;
-                            if (cand_T == 10 || cand_T == 12 || cand_T == 14) {
+                            if (allowed_T(cand_T)) {
                                 double rate = h_e / (ema_draft + hop2_ms + ema_ver[cand_T]);
                                 if (rate > best_h_rate) { best_h_rate = rate; best_h_T = cand_T; }
                             }
@@ -1156,6 +1164,7 @@ static bool run_generation(
                     surv *= pk;
                     e_acc += surv;
                     int cand_T = k + 1;
+                    if (eng.is_tiered_kv() && !(cand_T == 2 || cand_T == 4 || cand_T == 6 || cand_T == 8 || cand_T == 16)) continue;
                     double rate = e_acc / (ema_draft + ema_ver[cand_T]);
                     if (rate > best_rate) {
                         best_rate = rate;

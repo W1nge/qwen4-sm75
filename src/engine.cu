@@ -1685,27 +1685,33 @@ bool Qwen4Sm75Engine::ensure_graph_spec(int T, std::string& err) {
 
 bool Qwen4Sm75Engine::ensure_prefill_slab() {
     if (d_pf_slab_) return true;
-    auto layout_pf = [&](AllocCursor& c, int cap_T) {
+    auto layout_pf = [&](AllocCursor& c, int cap_T, bool alias_taps) {
         const int sub_T = std::min(cap_T, PREFILL_SUB_T);
+        // Keep pf_x0_ and pf_ple_emb_ strictly contiguous so pf_taps_packed_ can alias them if VRAM is tight!
         pf_x0_          = c.take<float>((size_t)cap_T * D);
         pf_ple_emb_     = c.take<float>((size_t)cap_T * D);
         pf_R_           = c.take<float>((size_t)cap_T * HD);
         pf_xn_h_        = c.take<half>((size_t)cap_T * HD);
         pf_inj_         = c.take<float>((size_t)cap_T * HC);
         pf_mixed_       = c.take<float>((size_t)cap_T * D);
-        pf_taps_packed_ = c.take<float>((size_t)cap_T * 5 * D);
+        if (alias_taps && cap_T >= 512) {
+            pf_taps_cap_    = (cap_T >= 1024) ? 256 : 128;
+            pf_taps_packed_ = pf_x0_;
+        } else {
+            pf_taps_cap_    = cap_T;
+            pf_taps_packed_ = c.take<float>((size_t)cap_T * 5 * D);
+        }
 
-        auto alloc_qa = [&](QuantAct& qa, int maxT, int maxK) {
+        auto alloc_qa_in = [&](AllocCursor& ac, QuantAct& qa, int maxT, int maxK) {
             qa.max_T = maxT; qa.max_K = maxK;
-            qa.q_dp = c.take<int8_t>((size_t)maxT * maxK);
-            qa.q_tc = c.take<int32_t>((size_t)(maxT / 8) * (maxK / 16) * 32);
-            qa.ds   = c.take<float2>((size_t)maxT * (maxK / 32));
+            qa.q_dp = ac.take<int8_t>((size_t)maxT * maxK);
+            qa.q_tc = ac.take<int32_t>((size_t)((maxT + 7) / 8) * (maxK / 16) * 32);
+            qa.ds   = ac.take<float2>((size_t)maxT * (maxK / 32));
         };
-        alloc_qa(pf_act_hd_,   cap_T, HD);
-        alloc_qa(pf_act_lr_,   cap_T, LR);
-        alloc_qa(pf_act_d_,    cap_T, D);
-        alloc_qa(pf_act_4096_, sub_T, 4096);
-        alloc_qa(pf_act_512_,  cap_T, I_MOE);
+        alloc_qa_in(c, pf_act_hd_,   cap_T, HD);
+        alloc_qa_in(c, pf_act_lr_,   cap_T, LR);
+        alloc_qa_in(c, pf_act_d_,    cap_T, D);
+        alloc_qa_in(c, pf_act_512_,  cap_T, I_MOE);
 
         const size_t union_base = align256(c.pos);
         size_t union_end = union_base;
@@ -1732,6 +1738,7 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             pf_gdn_y_     = u.take<float>((size_t)sub_T * 4096);
             pf_gdn_ss_    = u.take<float>((size_t)GDN_HV * sub_T * 8);
             pf_block_out_ = u.take<float>((size_t)sub_T * D);
+            alloc_qa_in(u, pf_act_4096_, sub_T, 4096);
             pf_wy_.W      = u.take<half>((size_t)GDN_HV * max_ch * 64 * 128);
             pf_wy_.U0     = u.take<half>((size_t)GDN_HV * max_ch * 64 * 128);
             pf_wy_.L      = u.take<half>((size_t)GDN_HV * max_ch * 64 * 64);
@@ -1739,11 +1746,15 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             if (u.pos > union_end) union_end = u.pos;
         }
         {
+            // v11 Phase 1B: Full-T=1024 QSA Union (77.1 MiB <= 82.2 MiB MoE Union -> 0 extra VRAM, 4x less PCIe DMA!)
             AllocCursor u{union_base, c.base};
-            pf_qsa_qkv_  = u.take<float>((size_t)sub_T * 9216);
-            pf_qsa_qrot_ = u.take<float>((size_t)sub_T * 4096);
-            pf_qsa_out_  = pf_qsa_qrot_;
-            pf_qsa_scr_  = u.take<float>((size_t)sub_T * QSA_NH * 8 * (QSA_HD + 2) + (size_t)sub_T * 2048);
+            pf_qsa_qkv_  = u.take<float>((size_t)cap_T * 9216);
+            pf_qsa_qrot_ = u.take<float>((size_t)cap_T * 4096);
+            pf_qsa_out_  = nullptr; // dead float32 store skipped in k_qsa_merge_gate_quant!
+            const int scr_rows = std::max(cap_T, (cap_T >= 256) ? 1024 : (cap_T * 4));
+            pf_qsa_scr_  = u.take<float>((size_t)scr_rows * QSA_NH * (QSA_HD + 2));
+            alloc_qa_in(u, pf_qsa_act_4096_, cap_T, 4096);
+            pf_qsa_block_out_ = pf_qsa_scr_; // 8 MiB <= 16.125 MiB (pf_qsa_scr_ dead after merge!)
             if (u.pos > union_end) union_end = u.pos;
         }
         {
@@ -1772,14 +1783,23 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
     size_t vfree = 0, vtot = 0;
     cudaMemGetInfo(&vfree, &vtot);
     int req_T = std::min(PREFILL_T, std::max(MAX_T, cfg_.prefill_chunk));
+    if (cpu_moe_.ready()) req_T = std::min(req_T, CpuMoeMailbox::kMaxT);
     int chosen_T = 0;
+    bool chosen_alias = false;
     AllocCursor c1;
-    for (int cand : {req_T, 256, 128}) {
+    // Prefer full-width pf_taps_packed_ (zero chunk-splitting, 0-diff parity & max 4K PP!), alias only if VRAM tight!
+    for (int cand : {req_T, 1024, 512, 256, 128}) {
         if (cand > req_T || cand <= MAX_T) continue;
-        AllocCursor ct;
-        layout_pf(ct, cand);
-        size_t guard = (cand >= 512) ? (448ULL * 1024ULL * 1024ULL) : ((cand >= 256) ? (384ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL));
-        if (vfree >= ct.pos + guard) { chosen_T = cand; c1 = ct; break; }
+        size_t guard = (cand >= 1024) ? (384ULL << 20)
+                     : ((cand >= 512) ? (320ULL << 20)
+                     : ((cand >= 256) ? (288ULL << 20) : (224ULL << 20)));
+        for (bool al : {false, true}) {
+            if (al && cand < 512) continue;
+            AllocCursor ct;
+            layout_pf(ct, cand, al);
+            if (vfree >= ct.pos + guard) { chosen_T = cand; chosen_alias = al; c1 = ct; break; }
+        }
+        if (chosen_T > 0) break;
     }
     if (chosen_T == 0) {
         std::fprintf(stderr, "[qwen4-sm75] Skipping Large-Chunk Prefill slab (only %.1f MiB VRAM free -> avoiding WDDM paging)\n",
@@ -1792,9 +1812,9 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
     }
     pf_cap_T_ = chosen_T;
     AllocCursor c2{0, d_pf_slab_};
-    layout_pf(c2, pf_cap_T_);
+    layout_pf(c2, pf_cap_T_, chosen_alias);
 
-    bool pin_ok = (cudaHostAlloc(&h_pf_pos0_pin_, 4 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
+    bool pin_ok = (cudaHostAlloc(&h_pf_pos0_pin_, 8 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
     for (int i = 0; i < 2 && pin_ok; ++i) {
         pin_ok = (cudaHostAlloc(&h_pf_x0_pin_[i],  (size_t)pf_cap_T_ * D * 4, cudaHostAllocDefault) == cudaSuccess)
               && (cudaHostAlloc(&h_pf_ple_pin_[i], (size_t)pf_cap_T_ * D * 4, cudaHostAllocDefault) == cudaSuccess)
@@ -1811,8 +1831,8 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
         pf_cap_T_ = 0;
         return false;
     }
-    std::fprintf(stderr, "[qwen4-sm75] Allocated v10 Pillar 1 Prefill-%d slab: %.1f MiB VRAM (free=%.2f GiB)\n",
-                 pf_cap_T_, c1.pos / 1048576.0, (vfree - c1.pos) / 1073741824.0);
+    std::fprintf(stderr, "[qwen4-sm75] Allocated v11 Phase 1 Prefill-%d slab (taps_cap=%d): %.1f MiB VRAM (free=%.2f GiB)\n",
+                 pf_cap_T_, pf_taps_cap_, c1.pos / 1048576.0, (vfree - c1.pos) / 1073741824.0);
     return true;
 }
 
@@ -2066,34 +2086,29 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
             }
             hc_norm_done = true;
         } else {
+            // v11 Phase 1B: Full-T (up to 1024) single-pass QSA Prefill!
+            // 4x less PCIe 3.0 x16 DMA in Tiered KV + 4x better KV L2 reuse + Direct-INT8 IMMA.8816.S32 (215 TOPS)!
             int qi = lw.qsa_idx;
             const int kv_cap = kv_cap_toks();
             const int tring  = tiered_ring();
-            for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
-                const int tc = std::min(PREFILL_SUB_T, T - t0);
-                const int32_t* pos_ptr = d_pos0_ + (t0 / PREFILL_SUB_T);
-                QuantAct sub_d  = slice_qa(pf_act_d_,  t0, tc);
-                QuantAct sub_hd = slice_qa(pf_act_hd_, t0, tc);
-                sm75_prefill_matmul(lw.qsa_qkv, sub_d, nullptr, pf_qsa_qkv_, tc, st);
-                if (tiered_kv_.is_ready()) {
-                    tiered_kv_.wait_flush_done_on_compute(st);
-                }
-                op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_,
-                                           d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, kv_cap,
-                                           QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode, tring);
-                if (tiered_kv_.is_ready()) {
-                    const bool is_last_sub = is_last_chunk && (t0 + tc >= T);
-                    run_qsa_prefill_tiered(qi, pos0_val + t0, tc, pf_qsa_qrot_, pf_qsa_qkv_, pos_ptr,
-                                           pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, st, is_last_sub);
-                } else {
-                    op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr,
-                                                   tc, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
-                                                   pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, st, cfg_.kv_qmode);
-                }
-                sm75_prefill_matmul(lw.qsa_out, pf_act_4096_, nullptr, pf_block_out_, tc, st);
-                op_hc_inject_norm_quant_f16xn(pf_R_ + (size_t)t0 * HD, pf_block_out_, pf_inj_ + (size_t)t0 * HC,
-                                              lw.hc_ffn.d_norm, pf_xn_h_ + (size_t)t0 * HD, sub_hd, tc, D, HC, 1, EPS, st);
+            sm75_prefill_matmul(lw.qsa_qkv, pf_act_d_, nullptr, pf_qsa_qkv_, T, st);
+            if (tiered_kv_.is_ready()) {
+                tiered_kv_.wait_flush_done_on_compute(st);
             }
+            op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_,
+                                       d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap,
+                                       QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode, tring);
+            if (tiered_kv_.is_ready()) {
+                run_qsa_prefill_tiered(qi, pos0_val, T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_,
+                                       pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, is_last_chunk);
+            } else {
+                op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_,
+                                               T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
+                                               pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, cfg_.kv_qmode);
+            }
+            sm75_prefill_matmul(lw.qsa_out, pf_qsa_act_4096_, nullptr, pf_qsa_block_out_, T, st);
+            op_hc_inject_norm_quant_f16xn(pf_R_, pf_qsa_block_out_, pf_inj_,
+                                          lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, T, D, HC, 1, EPS, st);
             hc_norm_done = true;
         }
 
@@ -2193,8 +2208,18 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
         int buf = 0;
         while (done < n_tokens) {
             int chunk = std::min(max_ch, n_tokens - done);
-            bool is_last = (done + chunk == n_tokens);
+            // If pf_taps_cap_ < pf_cap_T_ (tight-VRAM aliased fallback), apply identical chunk schedule to BOTH
+            // NONE and HYB on the final 2,048 tokens so none == hybrid stays 100% bit-exact (diffs = 0)!
+            if (pf_taps_cap_ < max_ch && done + chunk > tap_start_tok && chunk > pf_taps_cap_) {
+                if (done < tap_start_tok) {
+                    int pre = (tap_start_tok - done) & ~15;
+                    chunk = (pre > MAX_T) ? pre : std::min(pf_taps_cap_, n_tokens - done);
+                } else {
+                    chunk = std::min(pf_taps_cap_, n_tokens - done);
+                }
+            }
             bool need_taps = (on_chunk_taps != nullptr) && (done + chunk > tap_start_tok);
+            bool is_last = (done + chunk == n_tokens);
 
             if (chunk <= MAX_T) {
                 if (ev_used[0] || ev_used[1]) { cudaStreamSynchronize(s_); ev_used[0] = ev_used[1] = false; }
@@ -2221,16 +2246,18 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                 if (ev_used[buf]) cudaEventSynchronize(ev_pf_h2d_[buf]);
                 embed_ram_.gather(tokens + done, chunk, h_pf_x0_pin_[buf]);
                 if (!cfg_.ple_gguf.empty()) ple_ram_.gather(tokens + done, chunk, ple_ctx_, h_pf_ple_pin_[buf]);
-                h_pf_pos0_pin_[buf * 2 + 0] = pos_;
-                h_pf_pos0_pin_[buf * 2 + 1] = pos_ + PREFILL_SUB_T;
-                cudaMemcpyAsync(d_pos0_, h_pf_pos0_pin_ + buf * 2, 8, cudaMemcpyHostToDevice, s_);
+                h_pf_pos0_pin_[buf * 4 + 0] = pos_;
+                h_pf_pos0_pin_[buf * 4 + 1] = pos_ + PREFILL_SUB_T;
+                h_pf_pos0_pin_[buf * 4 + 2] = pos_ + 2 * PREFILL_SUB_T;
+                h_pf_pos0_pin_[buf * 4 + 3] = pos_ + 3 * PREFILL_SUB_T;
+                cudaMemcpyAsync(d_pos0_, h_pf_pos0_pin_ + buf * 4, 16, cudaMemcpyHostToDevice, s_);
                 cudaMemcpyAsync(pf_x0_, h_pf_x0_pin_[buf], (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
                 if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(pf_ple_emb_, h_pf_ple_pin_[buf], (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
                 cudaEventRecord(ev_pf_h2d_[buf], s_);
                 ev_used[buf] = true;
 
                 bool used_graph = false;
-                if (chunk == pf_cap_T_ && cfg_.use_graphs && !imat_cal_active_ && !tiered_kv_.is_ready()) {
+                if (chunk == pf_cap_T_ && (!need_taps || pf_taps_cap_ >= pf_cap_T_) && cfg_.use_graphs && !imat_cal_active_ && !tiered_kv_.is_ready()) {
                     std::string gerr;
                     if (ensure_graph_pf(need_taps, gerr)) {
                         cudaGraphLaunch(graph_pf_[need_taps ? 1 : 0], s_);
@@ -2632,7 +2659,9 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
     if (!cfg_.ple_gguf.empty()) ple_ram_.gather(toks.data(), T, ple_ctx_, h_pf_ple_pin_[0]);
     h_meta_pin_[0] = std::min(sim_pos, std::max(0, cfg_.max_ctx - T));
     h_meta_pin_[1] = h_meta_pin_[0] + PREFILL_SUB_T;
-    cudaMemcpyAsync(d_pos0_, h_meta_pin_, 8, cudaMemcpyHostToDevice, s_);
+    h_meta_pin_[2] = h_meta_pin_[0] + 2 * PREFILL_SUB_T;
+    h_meta_pin_[3] = h_meta_pin_[0] + 3 * PREFILL_SUB_T;
+    cudaMemcpyAsync(d_pos0_, h_meta_pin_, 16, cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(pf_x0_, h_pf_x0_pin_[0], (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(pf_ple_emb_, h_pf_ple_pin_[0], (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     // Warm up 2 full chunks
@@ -2705,23 +2734,18 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
             hc_norm_done = true;
         } else {
             int qi = lw.qsa_idx;
-            for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
-                const int tc = std::min(PREFILL_SUB_T, T - t0);
-                const int32_t* pos_ptr = d_pos0_ + (t0 / PREFILL_SUB_T);
-                QuantAct sub_d  = slice_qa(pf_act_d_,  t0, tc);
-                QuantAct sub_hd = slice_qa(pf_act_hd_, t0, tc);
-                timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_qkv, sub_d, nullptr, pf_qsa_qkv_, tc, s_); });
-                timed(t_qsa_attn, [&]() {
-                    op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, cfg_.kv_qmode, tiered_ring());
-                    if (tiered_kv_.is_ready()) {
-                        run_qsa_prefill_tiered(qi, h_meta_pin_[0] + t0, tc, pf_qsa_qrot_, pf_qsa_qkv_, pos_ptr, pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, s_);
-                    } else {
-                        op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr, tc, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, pf_qsa_scr_, pf_qsa_out_, pf_act_4096_, s_, cfg_.kv_qmode);
-                    }
-                });
-                timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_out, pf_act_4096_, nullptr, pf_block_out_, tc, s_); });
-                timed(t_hc,       [&]() { op_hc_inject_norm_quant_f16xn(pf_R_ + (size_t)t0 * HD, pf_block_out_, pf_inj_ + (size_t)t0 * HC, lw.hc_ffn.d_norm, pf_xn_h_ + (size_t)t0 * HD, sub_hd, tc, D, HC, 1, EPS, s_); });
-            }
+            timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_qkv, pf_act_d_, nullptr, pf_qsa_qkv_, T, s_); });
+            timed(t_qsa_attn, [&]() {
+                if (tiered_kv_.is_ready()) tiered_kv_.wait_flush_done_on_compute(s_);
+                op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, cfg_.kv_qmode, tiered_ring());
+                if (tiered_kv_.is_ready()) {
+                    run_qsa_prefill_tiered(qi, h_meta_pin_[0], T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_);
+                } else {
+                    op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_, cfg_.kv_qmode);
+                }
+            });
+            timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_out, pf_qsa_act_4096_, nullptr, pf_qsa_block_out_, T, s_); });
+            timed(t_hc,       [&]() { op_hc_inject_norm_quant_f16xn(pf_R_, pf_qsa_block_out_, pf_inj_, lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, T, D, HC, 1, EPS, s_); });
             hc_norm_done = true;
         }
         timed(t_hc, [&]() {

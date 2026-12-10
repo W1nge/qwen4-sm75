@@ -41,7 +41,7 @@ struct EngineConfig {
     float moe_drop_w = 0.0f;  // optional per-token min normalized weight cutoff for ranks 4..top_k-1 (0=off)
     bool use_graphs = true;
     int max_spec_T = 8;       // captured verify widths 1..max_spec_T (up to 16)
-    int prefill_chunk = 512;  // v10 Pillar 1C: Streamed T=512 MoE Prefill (2x MoE weight reuse, auto-256/128 if VRAM tight!)
+    int prefill_chunk = 1024; // v11 Phase 1: Full-T=1024 MoE+QSA Prefill (4x less PCIe DMA & 2x MoE reuse, auto-512/256/128 if VRAM tight!)
     int coop_hc_mode = 1;     // v7 Pillar 2: 0=off, 1=T1..3 (optimal default!), 2=T1..16, 3=T4..16
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
@@ -251,7 +251,7 @@ private:
     static constexpr int QSA_ROT = 64;
     static constexpr float ROPE_THETA = 10000000.0f;
     static constexpr int MAX_T = 16;
-    static constexpr int PREFILL_T = 512;
+    static constexpr int PREFILL_T = 1024;
     static constexpr int PREFILL_SUB_T = 256;
 
     EngineConfig cfg_;
@@ -413,6 +413,7 @@ private:
     float* pf_qsa_qrot_ = nullptr;
     float* pf_qsa_scr_  = nullptr;
     float* pf_qsa_out_  = nullptr;
+    float* pf_qsa_block_out_ = nullptr;
     float* pf_block_out_= nullptr;
     float* pf_rlogits_  = nullptr;
     int32_t* pf_topk_ids_ = nullptr;
@@ -421,7 +422,8 @@ private:
     float* pf_sh_gu_    = nullptr;
     float* pf_sh_y_     = nullptr;
     float* pf_taps_packed_ = nullptr;
-    QuantAct pf_act_hd_, pf_act_lr_, pf_act_d_, pf_act_4096_, pf_act_512_;
+    int    pf_taps_cap_    = 0;
+    QuantAct pf_act_hd_, pf_act_lr_, pf_act_d_, pf_act_4096_, pf_qsa_act_4096_, pf_act_512_;
     MoeGroupPlan pf_moe_plan_;
     bool ensure_prefill_slab();
     bool ensure_graph_pf(bool need_taps, std::string& err);
