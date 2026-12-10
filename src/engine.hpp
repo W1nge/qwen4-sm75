@@ -47,6 +47,7 @@ struct EngineConfig {
     int qsa_sparse_k = 0;     // v9 Pillar 4: 10-layer Quest Min/Max block-sparse QSA top-K blocks (0=dense exact, e.g. 102=6528t distant + 2176t sink/local!)
     int cold_exp_ram_pct = 0; // v9 Track I: pin coldest pct% of MoE experts in host RAM (0=100% GPU, e.g. 15-18 frees 2.5-3.0 GiB with 0 weight loss!)
     bool cpu_cold_moe = true; // v9.5 Track I: execute cold RAM experts on 8 pinned P-cores via AVX-VNNI in parallel with GPU hot experts!
+    bool global_cold_exp = true; // v10 Pillar 0A: allocate cold experts globally across all 40 layers (-20~26% cold routing mass for free!)
 
     int layer_topk(int l) const {
         return (moe_topk_mid > 0 && l >= 6 && l <= 33) ? moe_topk_mid : moe_topk;

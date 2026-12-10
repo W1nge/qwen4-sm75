@@ -1436,11 +1436,11 @@ int main(int argc, char** argv) {
                 std::string exe_p = argv[0] ? std::string(argv[0]) : std::string();
                 size_t sl = exe_p.find_last_of("/\\");
                 std::string exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
-                std::string c1 = exe_dir + "qwen4_v7.imat";
-                std::string c2 = "qwen4_v7.imat";
-                std::ifstream f1(c1, std::ios::binary), f2(c2, std::ios::binary);
-                if (f1.good()) im_cand = c1;
-                else if (f2.good()) im_cand = c2;
+                for (const std::string& cand : {exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
+                                                exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
+                    std::ifstream ff(cand, std::ios::binary);
+                    if (ff.good()) { im_cand = cand; break; }
+                }
             }
             if (!im_cand.empty()) {
                 cfg.moe_imatrix = im_cand;
@@ -1506,14 +1506,16 @@ int main(int argc, char** argv) {
                 std::string exe_p = argv[0] ? std::string(argv[0]) : std::string();
                 size_t sl = exe_p.find_last_of("/\\");
                 std::string exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
-                std::string c1 = exe_dir + "qwen4_v7.imat";
-                std::string c2 = "qwen4_v7.imat";
-                std::ifstream f1(c1, std::ios::binary), f2(c2, std::ios::binary);
-                if (f1.good()) cfg.moe_imatrix = c1;
-                else if (f2.good()) cfg.moe_imatrix = c2;
+                for (const std::string& cand : {exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
+                                                exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
+                    std::ifstream ff(cand, std::ios::binary);
+                    if (ff.good()) { cfg.moe_imatrix = cand; break; }
+                }
             }
         }
         else if (a == "--no-cpu-moe") cfg.cpu_cold_moe = false;
+        else if (a == "--no-global-cold") cfg.global_cold_exp = false;
+        else if (a == "--no-gdn-fp16") cfg.gdn_fp16 = false;
         else if (a == "--core-lm-head") cfg.core_lm_head = true;
         else if (a == "--smart-w4") cfg.dense_qmode = 1;
         else if (a == "--iq4-dense") cfg.dense_qmode = 2;

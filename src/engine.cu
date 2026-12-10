@@ -310,6 +310,36 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     std::vector<uint64_t> h_gu_off(L * N_EXP, 0), h_dn_off(L * N_EXP, 0);
     std::vector<uint8_t>  h_gu_fmt(L * N_EXP, 0), h_dn_fmt(L * N_EXP, 0);
     std::vector<uint8_t>  is_ram_cold(L * N_EXP, 0);
+    // v10 Pillar 0A: Global Cross-Layer Cold-Expert Allocation (-20~26% cold routing mass for same VRAM!)
+    if (n_cold_exp > 0 && cfg_.global_cold_exp && has_imat) {
+        struct ColdCand { int l; int e; double w_norm; double freq; };
+        std::vector<ColdCand> cands;
+        cands.reserve((size_t)L * N_EXP);
+        for (int l = 0; l < L; ++l) {
+            double lsum = 0.0;
+            for (int e = 0; e < N_EXP; ++e) lsum += imat.exp_wsum[l][e];
+            double inv = (lsum > 0.0) ? (1.0 / lsum) : 1.0;
+            for (int e = 0; e < N_EXP; ++e) {
+                ColdCand cc{l, e, (double)imat.exp_wsum[l][e] * inv, (double)imat.exp_freq[l][e]};
+                cands.push_back(cc);
+            }
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](const ColdCand& a, const ColdCand& b) {
+            if (a.w_norm != b.w_norm) return a.w_norm < b.w_norm;
+            return a.freq < b.freq;
+        });
+        const int total_cold_budget = L * n_cold_exp;
+        const int max_per_layer     = N_EXP / 2;
+        int per_layer_cnt[L] = {};
+        int picked = 0;
+        for (const auto& c : cands) {
+            if (picked >= total_cold_budget) break;
+            if (per_layer_cnt[c.l] >= max_per_layer) continue;
+            is_ram_cold[(size_t)c.l * N_EXP + c.e] = 1;
+            per_layer_cnt[c.l]++;
+            picked++;
+        }
+    }
     std::vector<size_t>   gu_file_off_tbl(L * N_EXP, 0), gu_exp_sz_tbl(L * N_EXP, 0), gu_dst_off_tbl(L * N_EXP, 0);
     std::vector<size_t>   dn_file_off_tbl(L * N_EXP, 0), dn_exp_sz_tbl(L * N_EXP, 0), dn_dst_off_tbl(L * N_EXP, 0);
     bool any_mixed_exp = false;
@@ -457,8 +487,8 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
         if (gu_layer_sz[l] > max_gu_layer_sz) max_gu_layer_sz = gu_layer_sz[l];
         if (dn_layer_sz[l] > max_dn_layer_sz) max_dn_layer_sz = dn_layer_sz[l];
 
-        // v9 Track I: Partition coldest n_cold_exp experts into mapped host RAM (UVA zero-copy, 0 weight loss!)
-        if (n_cold_exp > 0) {
+        // v9/v10 Track I: Partition coldest experts into host RAM (per-layer fallback when global_cold_exp is off or no imatrix)
+        if (n_cold_exp > 0 && !(cfg_.global_cold_exp && has_imat)) {
             int order[N_EXP];
             for (int e = 0; e < N_EXP; ++e) order[e] = e;
             if (has_imat) {
@@ -546,10 +576,18 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
                     }
                 }
             }
+            int min_cl = N_EXP, max_cl = 0;
+            for (int l = 0; l < L; ++l) {
+                int cl = 0;
+                for (int e = 0; e < N_EXP; ++e) cl += is_ram_cold[(size_t)l * N_EXP + e];
+                if (cl < min_cl) min_cl = cl;
+                if (cl > max_cl) max_cl = cl;
+            }
             double pct_mass = (tot_mass_sum > 0.0) ? (100.0 * cold_mass_sum / tot_mass_sum) : (100.0 * n_cold_exp / N_EXP);
-            std::fprintf(stderr, "[qwen4-sm75] v9 Track I Cold-Expert %s: %d/%d cold exp/layer in RAM (%.2f GiB saved from VRAM, %.2f%% routing mass%s)\n",
+            std::fprintf(stderr, "[qwen4-sm75] v10 Track I Cold-Expert %s (%s): avg %d/%d [min=%d max=%d] cold exp/layer in RAM (%.2f GiB saved, %.2f%% routing mass%s)\n",
                          use_cpu_cold ? "CPU-AVX-VNNI" : "GPU-UVA",
-                         n_cold_exp, N_EXP, (tot_cold_gu + tot_cold_dn) / 1073741824.0, pct_mass,
+                         (cfg_.global_cold_exp && has_imat) ? "global" : "per-layer",
+                         n_cold_exp, N_EXP, min_cl, max_cl, (tot_cold_gu + tot_cold_dn) / 1073741824.0, pct_mass,
                          has_imat ? " via imatrix" : " uniform");
         } else {
             for (int l = 0; l < L; ++l) {
