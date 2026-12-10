@@ -22,8 +22,8 @@ namespace q4sm75 {
 // ============================================================================
 
 struct alignas(64) CpuMoeMailbox {
-    static constexpr int kMaxT     = 256;
-    static constexpr int kMaxPairs = 256 * 8;
+    static constexpr int kMaxT     = 512;
+    static constexpr int kMaxPairs = 512 * 8;
     static constexpr int kD        = 2048;
     static constexpr int kI        = 512;
     static constexpr int kNBlk     = kD / 32; // 64
@@ -61,7 +61,7 @@ struct alignas(64) GpuCpuSync {
     int32_t  n_toks;
     int32_t  n_pairs;
     int32_t  pad[10];
-    int32_t  tok_list[256];
+    int32_t  tok_list[512];
 };
 
 // Zero-padding 4-row x 2048-dim IQ4_XS Gate or Up tile: EXACTLY 4,416 B = 69 x 64B cache lines!

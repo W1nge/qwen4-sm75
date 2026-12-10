@@ -1515,6 +1515,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-cpu-moe") cfg.cpu_cold_moe = false;
         else if (a == "--no-global-cold") cfg.global_cold_exp = false;
+        else if (a == "--no-wy-gdn") cfg.wy_gdn = false;
         else if (a == "--no-gdn-fp16") cfg.gdn_fp16 = false;
         else if (a == "--core-lm-head") cfg.core_lm_head = true;
         else if (a == "--smart-w4") cfg.dense_qmode = 1;

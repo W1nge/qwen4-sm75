@@ -771,7 +771,7 @@ void CpuColdMoeEngine::process_mailbox_request() {
     stat_reqs_++; stat_pairs_ += (uint64_t)n_pairs; stat_groups_ += (uint64_t)n_groups;
 
     // Split any heavy cold expert (m > 6) into balanced fine-grained tasks (m <= 6) for 16-core LPT prefill!
-    PfTask tasks[512];
+    PfTask tasks[1024];
     int n_tasks = 0;
     constexpr int kChunkM = 6;
     for (int g = 0; g < n_groups; ++g) {
@@ -779,10 +779,10 @@ void CpuColdMoeEngine::process_mailbox_request() {
         if (sl < 0) continue;
         const int m_tot = grp_cnt[g];
         const int off0  = grp_off[g];
-        if (m_tot <= kChunkM || n_tasks + 8 >= 512) {
-            tasks[n_tasks++] = {sl, off0, m_tot};
+        const int n_ch  = (m_tot + kChunkM - 1) / kChunkM;
+        if (m_tot <= kChunkM || n_tasks + n_ch + 256 >= 1024) {
+            if (n_tasks < 1024) tasks[n_tasks++] = {sl, off0, m_tot};
         } else {
-            const int n_ch = (m_tot + kChunkM - 1) / kChunkM;
             int pos = 0;
             for (int c = 0; c < n_ch; ++c) {
                 const int cm = (m_tot - pos + (n_ch - c) - 1) / (n_ch - c);

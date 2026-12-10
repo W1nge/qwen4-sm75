@@ -15,11 +15,15 @@ namespace q4sm75 {
 void op_embed_broadcast(const float* d_x0, float* d_R, int T, int D, cudaStream_t s);
 void op_embed_broadcast_norm_quant(const float* d_x0, float* d_R, const float* d_wnorm, float* d_xn,
                                    QuantAct& act_hd, int T, int D, float eps, cudaStream_t s);
+void op_embed_broadcast_norm_quant_f16xn(const float* d_x0, float* d_R, const float* d_wnorm, half* d_xn_h,
+                                         QuantAct& act_hd, int T, int D, float eps, cudaStream_t s);
 
 // 2. Hyper-Connections (HC=4, D=2048, HD=8192, LR=256)
 //    (a) Group RMSNorm on R[T, 4, D] -> xn[T, HD] + quantize xn into QuantAct in ONE launch!
 void op_hc_norm_quant(const float* d_R, const float* d_wnorm, float* d_xn,
                       QuantAct& act_hd, int T, int D, float eps, cudaStream_t s);
+void op_hc_norm_quant_f16xn(const float* d_R, const float* d_wnorm, half* d_xn_h,
+                            QuantAct& act_hd, int T, int D, float eps, cudaStream_t s);
 
 //    (a2) 64-block/tok High-Occupancy Group RMSNorm + Quant using precomputed 128-tile d_hc_ss_part!
 void op_hc_norm_quant_hiocc(const float* d_R, const float* d_hc_ss_part, const float* d_wnorm, float* d_xn,
@@ -42,6 +46,9 @@ void op_hc_inject(float* d_R, const float* d_block_out, const float* d_inj,
 void op_hc_inject_norm_quant(float* d_R, const float* d_block_out, const float* d_inj,
                              const float* d_wnorm, float* d_xn, QuantAct& act_hd,
                              int T, int D, int HC, int SK, float eps, cudaStream_t s);
+void op_hc_inject_norm_quant_f16xn(float* d_R, const float* d_block_out, const float* d_inj,
+                                   const float* d_wnorm, half* d_xn_h, QuantAct& act_hd,
+                                   int T, int D, int HC, int SK, float eps, cudaStream_t s);
 
 // 3. Layer-1 PLE Post-Ops (replaces 32 tiny kernels with 2 fused kernels!)
 //    d_kv_proj: [T, 10240] = concat(key[8192], val[2048])
@@ -80,6 +87,21 @@ void op_gdn_step_norm_quant(void* d_state, const float* d_qkv, const float* d_qk
                             bool fp16_state = false, bool commit_root = false,
                             const int32_t* d_tree_parent = nullptr,
                             float* d_pivot_buf = nullptr);
+
+//    v10 Pillar 1A v2: Chunkwise Parallel WY Gated DeltaNet (C=64, 1-wave register-S HMMA.1688.F32, uint4!)
+struct GdnWyScratch {
+    half*  W  = nullptr; // [32, max_chunks, 64, 128]
+    half*  U0 = nullptr; // [32, max_chunks, 64, 128]
+    half*  L  = nullptr; // [32, max_chunks, 64, 64]
+    float* sc = nullptr; // [32, max_chunks, 2, 64] ([0]=gamma[0..63], [1]=kdec[0..63])
+};
+
+void op_gdn_wy_prefill_norm_quant(void* d_state, const float* d_qkv, const float* d_qkvz,
+                                  const float* d_gate, const float* d_beta, const float* d_ssm_norm,
+                                  float* d_y_out, QuantAct& act_4096,
+                                  const GdnWyScratch& wy, float* d_gdn_ss, int32_t* d_bar_head,
+                                  int T, int h_k, int h_v, int S, float eps, cudaStream_t s,
+                                  bool fp16_state = false);
 
 //    Commit ALL 30 GDN layers' conv_hist + state for `keep` accepted tokens in ONE kernel pair!
 void op_gdn_commit_all(float* const* d_conv_hists, float* const* d_qkvz_saved,
@@ -175,6 +197,10 @@ void op_moe_combine_inject_norm_quant(float* d_R, const float* d_dn_out, const f
                                       const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
                                       const float* d_wnorm, float* d_xn, QuantAct& act_hd,
                                       int T, int D, int HC, int top_k, int sh_SK, float eps, cudaStream_t s);
+void op_moe_combine_inject_norm_quant_f16xn(float* d_R, const float* d_dn_out, const float* d_topk_w,
+                                            const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
+                                            const float* d_wnorm, half* d_xn_h, QuantAct& act_hd,
+                                            int T, int D, int HC, int top_k, int sh_SK, float eps, cudaStream_t s);
 
 // 7. Greedy Argmax + Speculative Verification Accept + Exact Full-Vocab NLL Evaluator (--eval-ppl) + Top-128 Sampler
 void op_argmax_rows(const float* d_logits, int32_t* d_argmax, int T, int V, cudaStream_t s);

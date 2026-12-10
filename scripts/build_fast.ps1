@@ -55,6 +55,7 @@ try {
             }
             $cmdLine = "call C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && E:\strata-setup\cuda-portable\bin\nvcc.exe $flags"
             $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "$cmdLine > `"$log`" 2>&1" -PassThru -NoNewWindow
+            $null = $p.Handle
             $jobs += @{ Proc = $p; Src = $s; Log = $log; IsCu = $isCu }
         }
         $failed = $false

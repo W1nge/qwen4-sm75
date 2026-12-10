@@ -40,7 +40,7 @@ struct EngineConfig {
     float moe_drop_w = 0.0f;  // optional per-token min normalized weight cutoff for ranks 4..top_k-1 (0=off)
     bool use_graphs = true;
     int max_spec_T = 8;       // captured verify widths 1..max_spec_T (up to 16)
-    int prefill_chunk = 256;  // v8 Pillar 1: large-chunk TC prefill width (256 default, auto-128 if VRAM tight, 16 for --no-pf128!)
+    int prefill_chunk = 512;  // v10 Pillar 1C: Streamed T=512 MoE Prefill (2x MoE weight reuse, auto-256/128 if VRAM tight!)
     int coop_hc_mode = 1;     // v7 Pillar 2: 0=off, 1=T1..3 (optimal default!), 2=T1..16, 3=T4..16
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
@@ -48,6 +48,7 @@ struct EngineConfig {
     int cold_exp_ram_pct = 0; // v9 Track I: pin coldest pct% of MoE experts in host RAM (0=100% GPU, e.g. 15-18 frees 2.5-3.0 GiB with 0 weight loss!)
     bool cpu_cold_moe = true; // v9.5 Track I: execute cold RAM experts on 8 pinned P-cores via AVX-VNNI in parallel with GPU hot experts!
     bool global_cold_exp = true; // v10 Pillar 0A: allocate cold experts globally across all 40 layers (-20~26% cold routing mass for free!)
+    bool wy_gdn = true;          // v10 Pillar 1A: Chunkwise Parallel WY Gated DeltaNet (C=64, HMMA.1688.F32) in prefill!
 
     int layer_topk(int l) const {
         return (moe_topk_mid > 0 && l >= 6 && l <= 33) ? moe_topk_mid : moe_topk;
@@ -239,7 +240,8 @@ private:
     static constexpr int QSA_ROT = 64;
     static constexpr float ROPE_THETA = 10000000.0f;
     static constexpr int MAX_T = 16;
-    static constexpr int PREFILL_T = 256;
+    static constexpr int PREFILL_T = 512;
+    static constexpr int PREFILL_SUB_T = 256;
 
     EngineConfig cfg_;
     PleRamTable ple_ram_;
@@ -373,10 +375,9 @@ private:
     float* pf_x0_       = nullptr;
     float* pf_ple_emb_  = nullptr;
     float* pf_R_        = nullptr;
-    float* pf_xn_       = nullptr;
+    half*  pf_xn_h_     = nullptr; // v10 Pillar 1B: FP16 pf_xn halves HC DRAM traffic!
     float* pf_down_inj_ = nullptr;
     float* pf_inj_      = nullptr;
-    float* pf_hc_gate_  = nullptr;
     float* pf_mixed_    = nullptr;
     float* pf_ple_kv_   = nullptr;
     float* pf_ple_gated_= nullptr;
@@ -387,6 +388,7 @@ private:
     float* pf_gdn_beta_ = nullptr;
     float* pf_gdn_y_    = nullptr;
     float* pf_gdn_ss_   = nullptr;
+    GdnWyScratch pf_wy_;
     float* pf_qsa_qkv_  = nullptr;
     float* pf_qsa_qrot_ = nullptr;
     float* pf_qsa_scr_  = nullptr;

@@ -208,6 +208,11 @@ void moe_grouped_dn_q4k(const uint8_t* d_layer_dn_slab, size_t exp_dn_stride,
 void sm75_prefill_matmul(const Sm75Matrix& W, const QuantAct& act, const float* d_x_f32,
                          float* d_y, int T, cudaStream_t stream);
 
+// v10 Pillar 1B: Fused Prefill HC_up (8192x256) + HC_mix (FP16 xn!) + Q8_1 Quant (deletes 1.34 GB pf_hc_gate_ + 80 launches!)
+void hc_up_mix_quant_prefill_f16xn_sm75(const Sm75Matrix& W_up, const QuantAct& act_lr,
+                                        const half* d_xn_h, float* d_mixed, QuantAct* act_d_opt,
+                                        int T, int D, int HC, cudaStream_t stream, bool fwht_d = false);
+
 void router_topk_prefill_sm75(const Sm75Matrix& W_router_sh, const float* d_mixed,
                               float* d_rlogits, int32_t* d_topk_ids, float* d_topk_w, float* d_sh_gate,
                               MoeGroupPlan& plan, int T, int n_exp, int top_k, cudaStream_t stream,
