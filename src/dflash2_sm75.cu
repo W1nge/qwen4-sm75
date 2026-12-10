@@ -767,7 +767,8 @@ __global__ void __launch_bounds__(256) k_df2_topk_part(
 
 __global__ void __launch_bounds__(256) k_df2_topk_merge(
     const float* __restrict__ cval, const int32_t* __restrict__ cidx,
-    float* __restrict__ val, int32_t* __restrict__ tok, bool core_152k)
+    float* __restrict__ val, int32_t* __restrict__ tok,
+    int en_cnt, int cjk_start, int cjk_cnt, int spec_start)
 {
     constexpr int NC = kDf2TopBlocks * 16; // 4096 -> 16 elems/thread in registers!
     constexpr int EPT = NC / 256;
@@ -802,8 +803,12 @@ __global__ void __launch_bounds__(256) k_df2_topk_merge(
                 if (df2_better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; p = wp[w]; }
             }
             int mapped = (p >= 0) ? ix : 0;
-            if (core_152k && mapped >= kCoreVocabBase) {
-                mapped = kCoreSpecStart + (mapped - kCoreVocabBase);
+            if (en_cnt > 0) {
+                if (mapped >= en_cnt + cjk_cnt) {
+                    mapped = spec_start + (mapped - (en_cnt + cjk_cnt));
+                } else if (cjk_cnt > 0 && mapped >= en_cnt) {
+                    mapped = cjk_start + (mapped - en_cnt);
+                }
             }
             val[row * 16 + k] = v;
             tok[row * 16 + k] = mapped;
@@ -828,7 +833,7 @@ __device__ __forceinline__ float df2_q4row_at(const uint8_t* row, int i) {
 }
 
 template <bool Q4>
-__global__ void __launch_bounds__(256) k_df2_select(
+__global__ void __launch_bounds__(256, 1) k_df2_select(
     const float* __restrict__ hp, int sk_hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
     const uint8_t* __restrict__ pred_cb, const uint8_t* __restrict__ succ_cb,
     int rank, int rows, const int32_t* __restrict__ anchor_tok,
@@ -876,12 +881,18 @@ __global__ void __launch_bounds__(256) k_df2_select(
         __syncthreads();
     };
 
-    __shared__ int sm_piv_i;
+    __shared__ int     sm_piv_i[4];
+    __shared__ int32_t top_piv_tok[4];
+    __shared__ float   top_piv_cond[4];
+    __shared__ float   top_piv_joint[4];
     float main_surv = 1.0f;
-    int best_piv_i = 0;
-    int32_t best_piv_tok = 0;
-    float best_piv_cond = 0.0f;
-    float best_piv_joint = 0.0f;
+    if (tid < 4) {
+        sm_piv_i[tid] = 0;
+        top_piv_tok[tid] = 0;
+        top_piv_cond[tid] = 0.0f;
+        top_piv_joint[tid] = 0.0f;
+    }
+    __syncthreads();
 
     for (int i = 0; i < rows; ++i) {
         eval_step(i, prev);
@@ -915,21 +926,35 @@ __global__ void __launch_bounds__(256) k_df2_select(
                     out_prob[7 + (k - 1)] = (bk >= 0) ? (__expf(bvk - bv) / z) : 0.0f;
                 }
             } else {
-                // v7 Pillar 3b: track highest joint-probability mid-chain 1-pivot fork across depths 1..rows-1!
-                int s2j = -1;
-                float s2v = -1e30f;
+                // v10 Pillar 2C: Collect Top-4 highest joint-probability mid-chain forks across ALL depths 1..rows-1
+                // (evaluates top-2 distinct non-main tokens at each depth -> allows multi-way mid-chain splits!)
                 const int32_t mtok = out_tok[i];
-                for (int j = 0; j < 16; ++j) {
-                    if (tok[i * 16 + j] != mtok && sc[j] > s2v) { s2v = sc[j]; s2j = j; }
-                }
-                if (s2j >= 0) {
-                    const float s2p = __expf(s2v - bv) / z;
-                    const float jp  = main_surv * s2p;
-                    if (jp > best_piv_joint) {
-                        best_piv_joint = jp;
-                        best_piv_i     = i;
-                        best_piv_tok   = tok[i * 16 + s2j];
-                        best_piv_cond  = s2p;
+                int32_t seen_alt = mtok;
+                for (int r = 0; r < 2; ++r) {
+                    int sj = -1;
+                    float sv = -1e30f;
+                    for (int j = 0; j < 16; ++j) {
+                        const int32_t tj = tok[i * 16 + j];
+                        if (tj != mtok && tj != seen_alt && sc[j] > sv) { sv = sc[j]; sj = j; }
+                    }
+                    if (sj < 0) break;
+                    const int32_t alt_t = tok[i * 16 + sj];
+                    seen_alt = alt_t;
+                    const float sp = __expf(sv - bv) / z;
+                    const float jp = main_surv * sp;
+                    if (jp > top_piv_joint[3]) {
+                        int pos = 3;
+                        while (pos > 0 && jp > top_piv_joint[pos - 1]) {
+                            sm_piv_i[pos]      = sm_piv_i[pos - 1];
+                            top_piv_tok[pos]   = top_piv_tok[pos - 1];
+                            top_piv_cond[pos]  = top_piv_cond[pos - 1];
+                            top_piv_joint[pos] = top_piv_joint[pos - 1];
+                            --pos;
+                        }
+                        sm_piv_i[pos]      = i;
+                        top_piv_tok[pos]   = alt_t;
+                        top_piv_cond[pos]  = sp;
+                        top_piv_joint[pos] = jp;
                     }
                 }
             }
@@ -938,11 +963,13 @@ __global__ void __launch_bounds__(256) k_df2_select(
         __syncthreads();
     }
     if (tid == 0) {
-        sm_piv_i = best_piv_i;
-        out_tok[20]  = best_piv_i;   out_prob[20] = best_piv_joint;
-        out_tok[21]  = best_piv_tok; out_prob[21] = best_piv_cond;
-        out_tok[22]  = 0;            out_prob[22] = 0.0f;
-        out_tok[23]  = 0;            out_prob[23] = 0.0f;
+        for (int p = 0; p < 4; ++p) {
+            const int base = 20 + p * 4;
+            out_tok[base + 0] = sm_piv_i[p];      out_prob[base + 0] = top_piv_joint[p];
+            out_tok[base + 1] = top_piv_tok[p];   out_prob[base + 1] = top_piv_cond[p];
+            out_tok[base + 2] = 0;                out_prob[base + 2] = 0.0f;
+            out_tok[base + 3] = 0;                out_prob[base + 3] = 0.0f;
+        }
     }
     __syncthreads();
 
@@ -979,14 +1006,19 @@ __global__ void __launch_bounds__(256) k_df2_select(
         }
     }
 
-    // v7 Pillar 3b: up to 2 continuation micro-steps (~4 us) conditioned on the best mid-chain pivot fork!
-    const int pi = sm_piv_i;
-    if (pi >= 1) {
+    // v10 Pillar 2C: Conditioned continuation micro-steps (~11 us) for Top-4 mid-chain pivot forks!
+    // Top-2 pivots get up to 2 continuations; pivots 2..3 get up to 1 continuation.
 #pragma unroll 1
-        for (int k = 0; k < 2; ++k) {
+    for (int p = 0; p < 4; ++p) {
+        const int pi = sm_piv_i[p];
+        if (pi < 1) continue;
+        const int max_k = (p < 2) ? 2 : 1;
+        const int base = 20 + p * 4;
+#pragma unroll 1
+        for (int k = 0; k < max_k; ++k) {
             const int step_i = pi + 1 + k;
             if (step_i >= rows) break;
-            if (tid == 0) prev = out_tok[21 + k];
+            if (tid == 0) prev = out_tok[base + 1 + k];
             __syncthreads();
             eval_step(step_i, prev);
             if (tid == 0) {
@@ -997,8 +1029,8 @@ __global__ void __launch_bounds__(256) k_df2_select(
                 }
                 float z = 0.0f;
                 for (int j = 0; j < 16; ++j) z += __expf(sc[j] - bv);
-                out_tok[22 + k]  = tok[step_i * 16 + bj];
-                out_prob[22 + k] = 1.0f / z;
+                out_tok[base + 2 + k]  = tok[step_i * 16 + bj];
+                out_prob[base + 2 + k] = 1.0f / z;
             }
             __syncthreads();
         }
@@ -1028,6 +1060,9 @@ void Dflash2Sm75::destroy() {
     if (h_out_prob_)   { cudaFreeHost(h_out_prob_);   h_out_prob_ = nullptr; }
     ready_ = false;
     core_152k_ = false;
+    draft_en_cnt_ = 0;
+    draft_cjk_start_ = 0;
+    draft_cjk_cnt_ = 0;
     draft_vocab_ = 248320;
     captured_taps_ptr_ = nullptr;
 }
@@ -1038,7 +1073,8 @@ bool Dflash2Sm75::init(const std::string& pack_path,
                        cudaStream_t stream,
                        std::string& err,
                        const std::string& trunk_gguf,
-                       int draft_head_bits)
+                       int draft_head_bits,
+                       int draft_vocab_mode)
 {
     destroy();
     lm_head_ = &target_lm_head;
@@ -1241,11 +1277,14 @@ bool Dflash2Sm75::init(const std::string& pack_path,
         *v.dst = d_cb_slab_ + v.off;
     }
 
-    // Optional fast Core-152k Q2K (97 MiB, 2.625bpw) or Q4K (172 MiB) Draft-Only LM Head (target remains 100% lossless!)
+    // v10 Pillar 2A: Fast Multilingual Draft-Only LM Head (Core-152k / Core-96k / Core-64k in IQ2_S / Q2_K / IQ3_S / Q4_K!)
     draft_vocab_ = vocab_;
+    draft_en_cnt_ = 0;
+    draft_cjk_start_ = 0;
+    draft_cjk_cnt_ = 0;
     core_152k_ = false;
     size_t dlm_bytes = 0;
-    if (draft_head_bits < 6 && !trunk_gguf.empty() && vocab_ == 248320) {
+    if (draft_head_bits < 6 && draft_vocab_mode != 248 && !trunk_gguf.empty() && vocab_ == 248320) {
         GgufFile gf;
         std::string gerr;
         if (gf.open(trunk_gguf, gerr)) {
@@ -1254,32 +1293,43 @@ bool Dflash2Sm75::init(const std::string& pack_path,
                 std::vector<uint8_t> raw_lm((size_t)t_lm->nbytes());
                 if (gf.read_tensor(*t_lm, raw_lm.data())) {
                     size_t rb = raw_lm.size() / (size_t)vocab_;
-                    RepackedMatrixHost h_dlm;
-                    if (draft_head_bits == 2) {
-                        repack_ggml_slices_q2k_mt(
-                            t_lm->type,
-                            {raw_lm.data(), raw_lm.data() + (size_t)kCoreSpecStart * rb},
-                            {kCoreVocabBase, kCoreSpecCount},
-                            N_, h_dlm, 16);
-                    } else if (draft_head_bits == 3) {
-                        repack_ggml_slices_iq3s_mt(
-                            t_lm->type,
-                            {raw_lm.data(), raw_lm.data() + (size_t)kCoreSpecStart * rb},
-                            {kCoreVocabBase, kCoreSpecCount},
-                            N_, h_dlm, 16);
+                    std::vector<const uint8_t*> srcs;
+                    std::vector<int> ms;
+                    if (draft_vocab_mode == 64) {
+                        draft_en_cnt_    = 45056;
+                        draft_cjk_start_ = 95744;
+                        draft_cjk_cnt_   = 20416;
+                        srcs = {raw_lm.data(), raw_lm.data() + (size_t)draft_cjk_start_ * rb, raw_lm.data() + (size_t)kCoreSpecStart * rb};
+                        ms   = {draft_en_cnt_, draft_cjk_cnt_, kCoreSpecCount};
+                    } else if (draft_vocab_mode == 96) {
+                        draft_en_cnt_    = 65536;
+                        draft_cjk_start_ = 95744;
+                        draft_cjk_cnt_   = 30656;
+                        srcs = {raw_lm.data(), raw_lm.data() + (size_t)draft_cjk_start_ * rb, raw_lm.data() + (size_t)kCoreSpecStart * rb};
+                        ms   = {draft_en_cnt_, draft_cjk_cnt_, kCoreSpecCount};
                     } else {
-                        repack_ggml_slices_q4k_mt(
-                            t_lm->type,
-                            {raw_lm.data(), raw_lm.data() + (size_t)kCoreSpecStart * rb},
-                            {kCoreVocabBase, kCoreSpecCount},
-                            N_, h_dlm, 16);
+                        draft_en_cnt_    = kCoreVocabBase;
+                        draft_cjk_start_ = 0;
+                        draft_cjk_cnt_   = 0;
+                        srcs = {raw_lm.data(), raw_lm.data() + (size_t)kCoreSpecStart * rb};
+                        ms   = {kCoreVocabBase, kCoreSpecCount};
+                    }
+                    RepackedMatrixHost h_dlm;
+                    if (draft_head_bits == 1) {
+                        repack_ggml_slices_iq2s_mt(t_lm->type, srcs, ms, N_, h_dlm, 16);
+                    } else if (draft_head_bits == 2) {
+                        repack_ggml_slices_q2k_mt(t_lm->type, srcs, ms, N_, h_dlm, 16);
+                    } else if (draft_head_bits == 3) {
+                        repack_ggml_slices_iq3s_mt(t_lm->type, srcs, ms, N_, h_dlm, 16);
+                    } else {
+                        repack_ggml_slices_q4k_mt(t_lm->type, srcs, ms, N_, h_dlm, 16);
                     }
                     dlm_bytes = h_dlm.blob.size();
                     DF2_CK(cudaMalloc(&d_draft_lm_slab_, dlm_bytes), "malloc draft_lm_slab");
                     DF2_CK(cudaMemcpy(d_draft_lm_slab_, h_dlm.blob.data(), dlm_bytes, cudaMemcpyHostToDevice), "H2D draft_lm");
                     draft_lm_head_ = bind_sm75_matrix(h_dlm, d_draft_lm_slab_);
                     lm_head_ = &draft_lm_head_;
-                    draft_vocab_ = kCoreVocabTot;
+                    draft_vocab_ = draft_en_cnt_ + draft_cjk_cnt_ + kCoreSpecCount;
                     core_152k_ = true;
                 }
             }
@@ -1371,9 +1421,15 @@ bool Dflash2Sm75::init(const std::string& pack_path,
 
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     size_t tot_mb = (w_bytes + f_bytes + c_bytes + dlm_bytes + c1.pos) >> 20;
-    const char* dlm_tag = !core_152k_ ? "Shared248k-Q6K"
-                        : (draft_lm_head_.fmt == Sm75Format::Q2K ? "Core152k-Q2K"
-                        : (draft_lm_head_.fmt == Sm75Format::IQ3S ? "Core152k-IQ3S" : "Core152k-Q4K"));
+    char dlm_tag[64];
+    if (!core_152k_) {
+        std::snprintf(dlm_tag, sizeof(dlm_tag), "Shared248k-Q6K");
+    } else {
+        const char* fstr = (draft_lm_head_.fmt == Sm75Format::IQ2S) ? "IQ2S"
+                         : (draft_lm_head_.fmt == Sm75Format::Q2K  ? "Q2K"
+                         : (draft_lm_head_.fmt == Sm75Format::IQ3S ? "IQ3S" : "Q4K"));
+        std::snprintf(dlm_tag, sizeof(dlm_tag), "Core%dk-%s", (draft_vocab_ + 500) / 1000, fstr);
+    }
     std::fprintf(stderr, "[dflash2-sm75] Loaded & repacked in %.2f s | VRAM=%zu MiB (W=%.1f + DraftLM=%.1f [%s] + CB=%.1f + scr=%.1f MiB, FP16 KV)\n",
                  dt, tot_mb, (w_bytes + f_bytes) / 1048576.0, dlm_bytes / 1048576.0,
                  dlm_tag, c_bytes / 1048576.0, c1.pos / 1048576.0);
@@ -1491,7 +1547,8 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
 
     int sk_sel = sm75_matmul_splitk(sel_proj_w_, qa_blk_, nullptr, d_hsel_, kDrafts, d_split_, st);
     df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, kDf2TopBlocks, st);
-    k_df2_topk_merge<<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_, core_152k_);
+    k_df2_topk_merge<<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                              draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
     const float* hp_src = (sk_sel > 1) ? d_split_ : d_hsel_;
     if (cb_is_q4_) {
         k_df2_select<true><<<1, 256, 0, st>>>(
@@ -1568,8 +1625,8 @@ bool Dflash2Sm75::draft_round(const float* d_taps_packed, int n_ctx, int ctx_pos
     cudaMemcpyAsync(d_meta_,       h_meta_,       16,             cudaMemcpyHostToDevice, s_);
     cudaError_t ce = cudaGraphLaunch(graphs_[n_ctx], s_);
     if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] GraphLaunch(n_ctx=%d) err: %s\n", n_ctx, cudaGetErrorString(ce)); return false; }
-    cudaMemcpyAsync(h_out_tok_,  d_out_tok_,  24 * 4, cudaMemcpyDeviceToHost, s_);
-    cudaMemcpyAsync(h_out_prob_, d_out_prob_, 24 * 4, cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_out_tok_,  d_out_tok_,  36 * 4, cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_out_prob_, d_out_prob_, 36 * 4, cudaMemcpyDeviceToHost, s_);
     if (out_top16) {
         cudaMemcpyAsync(out_top16->tok,    d_top_tok_, sizeof(out_top16->tok),    cudaMemcpyDeviceToHost, s_);
         cudaMemcpyAsync(out_top16->val,    d_top_val_, sizeof(out_top16->val),    cudaMemcpyDeviceToHost, s_);
@@ -1599,13 +1656,16 @@ bool Dflash2Sm75::draft_round(const float* d_taps_packed, int n_ctx, int ctx_pos
         }
         out_tree->alt3_next = h_out_tok_[19];
         out_tree->alt3_prob = h_out_prob_[19];
-        out_tree->piv_depth        = h_out_tok_[20];
-        out_tree->piv_tok          = h_out_tok_[21];
-        out_tree->piv_prob         = h_out_prob_[21];
-        out_tree->piv_next[0]      = h_out_tok_[22];
-        out_tree->piv_next_prob[0] = h_out_prob_[22];
-        out_tree->piv_next[1]      = h_out_tok_[23];
-        out_tree->piv_next_prob[1] = h_out_prob_[23];
+        for (int p = 0; p < 4; ++p) {
+            const int base = 20 + p * 4;
+            out_tree->piv_depth[p]        = h_out_tok_[base + 0];
+            out_tree->piv_tok[p]          = h_out_tok_[base + 1];
+            out_tree->piv_prob[p]         = h_out_prob_[base + 1];
+            out_tree->piv_next[p][0]      = h_out_tok_[base + 2];
+            out_tree->piv_next_prob[p][0] = h_out_prob_[base + 2];
+            out_tree->piv_next[p][1]      = h_out_tok_[base + 3];
+            out_tree->piv_next_prob[p][1] = h_out_prob_[base + 3];
+        }
     }
     if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
@@ -1664,7 +1724,8 @@ void Dflash2Sm75::profile_stages(const float* d_taps_packed, int n_ctx, int anch
         df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, kDf2TopBlocks, s_);
     });
     double t_topk = ev_ms([&]() {
-        k_df2_topk_merge<<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_, core_152k_);
+        k_df2_topk_merge<<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                  draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
     });
     double t_sel = ev_ms([&]() {
         int sk_sel = sm75_matmul_splitk(sel_proj_w_, qa_blk_, nullptr, d_hsel_, kDrafts, d_split_, s_);

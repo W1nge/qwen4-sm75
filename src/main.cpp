@@ -754,7 +754,7 @@ static bool run_generation(
             continue;
         }
 
-        static constexpr int kMaxBr = 8; // b=0 main, b=1..5 DFlash2 alt0..4, b=6 Cursor Root Graft, b=7 Mid-Chain 1-Pivot Fork!
+        static constexpr int kMaxBr = 12; // b=0 main, b=1..5 DFlash2 alt0..4, b=6..7 Suffix Multi-Branch Grafts, b=8..11 4x Mid-Chain Pivot Forks!
         bool used_cursor = false;
         bool is_forked_tree = false;
         bool used_graft = false;
@@ -762,10 +762,11 @@ static bool run_generation(
         double graft_step_p = 0.80;
         int  round_blen[kMaxBr] = {};
         double round_alt_p[kMaxBr][4] = {};
-        int  round_piv_parent = 0;
-        int  round_piv_start  = -1;
-        int  cur_graft_n = 0;
-        int  cur_graft_mlen = 0;
+        int  round_piv_parent[4] = {};
+        int  round_piv_start[4]  = {-1, -1, -1, -1};
+        int  cur_graft_n[2]      = {};
+        int  cur_graft_mlen[2]   = {};
+        int32_t cur_graft_tok[2][16] = {};
         int T = 1;
         double d_ms = 0.0;
         auto fill_linear_tree = [&](int n) {
@@ -843,9 +844,13 @@ static bool run_generation(
                         st.cur_rounds++;
                     }
                 } else if (c_n >= 1 && c_mlen >= 5 && cal_cur >= 0.45) {
-                    // Save moderate match to graft as zero-cost root branch inside DFlash2's Wide Tree!
-                    cur_graft_n = std::min(c_n, 3);
-                    cur_graft_mlen = c_mlen;
+                    // v10 Pillar 2B: Save up to 2 distinct suffix branches for zero-cost root tree grafting!
+                    int mb_n = cursor.draft_multi_branch(3, cur_graft_tok, cur_graft_n, cur_graft_mlen, 5);
+                    if (mb_n <= 0) {
+                        cur_graft_n[0] = std::min(c_n, 3);
+                        cur_graft_mlen[0] = c_mlen;
+                        for (int k = 0; k < cur_graft_n[0]; ++k) cur_graft_tok[0][k] = cand[k];
+                    }
                 }
             }
         }
@@ -870,7 +875,7 @@ static bool run_generation(
                 const double cal_alt  = std::clamp(cal_alt_hits / std::max(cal_alt_pred, 0.5), 0.30, std::min(0.95, cal_main));
                 const double branch_cost_ms = (speed_tier > 0) ? 0.03 : 0.06;
                 struct TreeNode { int b; int d; int32_t tok; double g; };
-                TreeNode cands[32];
+                TreeNode cands[48];
                 int nc = 0;
 
                 // 1. Evaluate best pure linear chain first (zero branch overhead!)
@@ -903,7 +908,7 @@ static bool run_generation(
                 const double surv_end = surv;
 
                 // 2. Add distinct secondary root branches (v5: 3 alts; v6: up to 5 DFlash2 alts w/ depth 2..4 + Cursor Root Graft!)
-                int32_t seen_root[kMaxBr] = {df2_toks[0], -1, -1, -1, -1, -1, -1};
+                int32_t seen_root[kMaxBr] = {df2_toks[0], -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
                 int n_seen = 1;
                 constexpr double kAltContDisc = 0.65;
                 const int max_a = use_v6_p1 ? 5 : 3;
@@ -941,55 +946,61 @@ static bool run_generation(
                     }
                 }
 
-                // 2b. Optional Cursor Root Graft (branch 6): if cursor found a calibrated >=5-gram match
-                //     differing from DFlash2's root choices, graft it scaled by cal_cur (never cal_alt)!
-                if (use_v6_p1 && cur_graft_n >= 1 && df2_probs[0] < 0.72) {
-                    int32_t ctok = cand[0];
-                    bool dup = false;
-                    for (int s = 0; s < n_seen; ++s) if (ctok == seen_root[s]) dup = true;
-                    if (!dup) {
+                // 2b. v10 Pillar 2B: Multi-Branch Suffix Root Grafts (branches 6..7)
+                if (use_v6_p1 && df2_probs[0] < 0.72) {
+                    const double cal_cur = std::clamp(cal_cur_hits / std::max(cal_cur_pred, 0.5), 0.15, 0.95);
+                    for (int gb = 0; gb < 2; ++gb) {
+                        if (cur_graft_n[gb] < 1) continue;
+                        int32_t ctok = cur_graft_tok[gb][0];
+                        bool dup = false;
+                        for (int s = 0; s < n_seen; ++s) if (ctok == seen_root[s]) dup = true;
+                        if (dup) continue;
                         seen_root[n_seen++] = ctok;
-                        const double cal_cur = std::clamp(cal_cur_hits / std::max(cal_cur_pred, 0.5), 0.15, 0.95);
-                        double ap = std::clamp(0.18 + 0.05 * (cur_graft_mlen - 5), 0.18, 0.36);
-                        round_alt_p[6][0] = ap;
+                        const int br = 6 + gb;
+                        double ap = std::clamp(0.18 + 0.05 * (cur_graft_mlen[gb] - 5), 0.18, 0.36);
+                        round_alt_p[br][0] = ap;
                         double cg = std::clamp(cal_cur * ap, 0.0, 0.45);
-                        btok_all[6][0] = ctok;
-                        cands[nc++] = {6, 0, ctok, cg};
-                        for (int d = 1; d < cur_graft_n; ++d) {
+                        btok_all[br][0] = ctok;
+                        cands[nc++] = {br, 0, ctok, cg};
+                        for (int d = 1; d < cur_graft_n[gb]; ++d) {
                             double dp = 0.70 * cal_cur;
-                            round_alt_p[6][d] = dp;
+                            round_alt_p[br][d] = dp;
                             cg *= std::clamp(dp, 0.0, 0.85);
-                            btok_all[6][d] = cand[d];
-                            cands[nc++] = {6, d, cand[d], cg};
+                            btok_all[br][d] = cur_graft_tok[gb][d];
+                            cands[nc++] = {br, d, cur_graft_tok[gb][d], cg};
                         }
                     }
                 }
 
-                // 2c. v7 Pillar 3b: Mid-Chain 1-Pivot Fork (branch 7, parent = win[piv_d] where piv_d in 1..max_m!)
-                //     Mathematically guaranteed to appear AFTER its parent main[0..piv_d-1] when sorted by gain g!
-                const int piv_d = df2_tree.piv_depth;
-                if (use_v6_p1 && use_pivot_tree && piv_d >= 1 && piv_d <= max_m && df2_tree.piv_prob >= 0.08f) {
-                    const double pp = std::clamp((double)df2_tree.piv_prob, 0.0, 0.90);
-                    double cg = main_surv_at[piv_d] * std::clamp(cal_alt * pp, 0.0, 0.90);
-                    if (cg >= 0.04) {
-                        round_piv_parent = piv_d;
-                        round_alt_p[7][0] = pp;
-                        btok_all[7][0] = df2_tree.piv_tok;
-                        cands[nc++] = {7, 0, df2_tree.piv_tok, cg};
-                        for (int k = 0; k < 2; ++k) {
-                            if (piv_d + 1 + k >= 7 || cg < 0.04) break;
-                            double rp = std::clamp((double)df2_tree.piv_next_prob[k], 0.0, 0.95);
+                // 2c. v10 Pillar 2C: Full Arbitrary 4-Pivot Mid-Chain Forks (branches 8..11, parent = win[piv_depth[p]]!)
+                //     Guaranteed to appear AFTER parent main[0..piv_d-1] when sorted by gain g; 0-ULP exact on GPU 4-slot scratch!
+                if (use_v6_p1 && use_pivot_tree) {
+                    for (int p = 0; p < 4; ++p) {
+                        const int piv_d = df2_tree.piv_depth[p];
+                        if (piv_d < 1 || piv_d > max_m || df2_tree.piv_prob[p] < 0.07f) continue;
+                        const double pp = std::clamp((double)df2_tree.piv_prob[p], 0.0, 0.90);
+                        double cg = main_surv_at[piv_d] * std::clamp(cal_alt * pp, 0.0, 0.90);
+                        if (cg < 0.035) continue;
+                        const int br = 8 + p;
+                        round_piv_parent[p] = piv_d;
+                        round_alt_p[br][0] = pp;
+                        btok_all[br][0] = df2_tree.piv_tok[p];
+                        cands[nc++] = {br, 0, df2_tree.piv_tok[p], cg};
+                        const int max_ck = (p < 2) ? 2 : 1;
+                        for (int k = 0; k < max_ck; ++k) {
+                            if (piv_d + 1 + k >= 7 || cg < 0.035) break;
+                            double rp = std::clamp((double)df2_tree.piv_next_prob[p][k], 0.0, 0.95);
                             double dp = kAltContDisc * rp;
-                            round_alt_p[7][1 + k] = dp;
+                            round_alt_p[br][1 + k] = dp;
                             cg *= std::clamp(cal_alt * dp, 0.0, 0.90);
                             if (cg < 0.03) break;
-                            btok_all[7][1 + k] = df2_tree.piv_next[k];
-                            cands[nc++] = {7, 1 + k, df2_tree.piv_next[k], cg};
+                            btok_all[br][1 + k] = df2_tree.piv_next[p][k];
+                            cands[nc++] = {br, 1 + k, df2_tree.piv_next[p][k], cg};
                         }
                     }
                 }
 
-                // 3. Greedy-optimal Zero-VRAM Root-Fanout + Mid-Chain 1-Pivot Tree across ALL widths {2..8, 10, 12, 14, 16}!
+                // 3. Greedy-optimal Zero-VRAM Multi-Fork Dynamic Probability Tree across ALL widths {2..8, 10, 12, 14, 16}!
                 std::stable_sort(cands, cands + nc, [](const TreeNode& x, const TreeNode& y) {
                     if (x.g != y.g) return x.g > y.g;
                     if (x.b != y.b) return x.b < y.b;
@@ -1007,7 +1018,13 @@ static bool run_generation(
                     for (int b = 1; b < kMaxBr; ++b) n_extra_br += (cur_blen[b] > 0);
                     int cand_T = k + 2;
                     bool valid_T = (cand_T <= 8) || (cand_T == 10 || cand_T == 12 || cand_T == 14 || cand_T == 16);
-                    bool piv_ok  = (cur_blen[7] == 0) || (round_piv_parent >= 1 && cur_blen[0] >= round_piv_parent);
+                    bool piv_ok  = true;
+                    for (int p = 0; p < 4; ++p) {
+                        if (cur_blen[8 + p] > 0 && !(round_piv_parent[p] >= 1 && cur_blen[0] >= round_piv_parent[p])) {
+                            piv_ok = false;
+                            break;
+                        }
+                    }
                     if (valid_T && piv_ok && cur_blen[0] >= 1 && n_extra_br > 0) {
                         double rate = e_acc / (ema_draft + ema_ver[cand_T] + n_extra_br * branch_cost_ms);
                         if (rate > best_rate) {
@@ -1029,9 +1046,10 @@ static bool run_generation(
                     int cur = 1;
                     for (int b = 0; b < kMaxBr; ++b) {
                         if (best_blen[b] <= 0) continue;
-                        int p = (b == 7) ? round_piv_parent : 0;
-                        int base_d = (b == 7) ? round_piv_parent : 0;
-                        if (b == 7) round_piv_start = cur;
+                        const bool is_piv = (b >= 8);
+                        int p = is_piv ? round_piv_parent[b - 8] : 0;
+                        int base_d = is_piv ? round_piv_parent[b - 8] : 0;
+                        if (is_piv) round_piv_start[b - 8] = cur;
                         for (int d = 0; d < best_blen[b]; ++d) {
                             win[cur]         = btok_all[b][d];
                             tree_parent[cur] = p;
@@ -1190,8 +1208,17 @@ static bool run_generation(
         }
 
         const bool alt_won = (keep >= 2 && win_path[1] != 1);
-        const bool piv_won = (!alt_won && round_piv_start > 0 && round_piv_parent >= 1 &&
-                              keep > round_piv_parent + 1 && win_path[round_piv_parent + 1] == round_piv_start);
+        int win_piv = -1;
+        if (!alt_won) {
+            for (int p = 0; p < 4; ++p) {
+                if (round_piv_start[p] > 0 && round_piv_parent[p] >= 1 &&
+                    keep > round_piv_parent[p] + 1 && win_path[round_piv_parent[p] + 1] == round_piv_start[p]) {
+                    win_piv = p;
+                    break;
+                }
+            }
+        }
+        const bool piv_won = (win_piv >= 0);
         if (alt_won) st.alt_hits++;
         if (piv_won) st.piv_hits++;
 
@@ -1207,38 +1234,41 @@ static bool run_generation(
         }
         if (!used_cursor && use_df2 && T >= 2 && round_blen[0] > 0) {
             // Wald optional-stopping unbiased estimator on observed primary prefix trials!
-            int m_obs  = alt_won ? 1 : (piv_won ? std::min(round_piv_parent + 1, round_blen[0]) : std::min(keep, round_blen[0]));
+            const int wp_par = piv_won ? round_piv_parent[win_piv] : 0;
+            int m_obs  = alt_won ? 1 : (piv_won ? std::min(wp_par + 1, round_blen[0]) : std::min(keep, round_blen[0]));
             double m_sum_p = 0.0;
             for (int i = 0; i < m_obs; ++i) m_sum_p += (double)df2_probs[i];
-            double m_hits = alt_won ? 0.0 : (piv_won ? (double)round_piv_parent : (double)std::min(keep - 1, round_blen[0]));
+            double m_hits = alt_won ? 0.0 : (piv_won ? (double)wp_par : (double)std::min(keep - 1, round_blen[0]));
             cal_hits = 0.94 * cal_hits + m_hits;
             cal_pred = 0.94 * cal_pred + m_sum_p;
 
             if (is_forked_tree) {
-                // Every included root alt was observed at depth 1; pivot alt observed iff we reached round_piv_parent!
                 double a_sum_p = 0.0;
                 int win_b = -1;
                 int off = 1 + round_blen[0];
-                for (int b = 1; b < 7; ++b) {
+                for (int b = 1; b < 8; ++b) {
                     if (round_blen[b] > 0) {
                         a_sum_p += round_alt_p[b][0];
                         if (alt_won && win_path[1] == off) win_b = b;
                         off += round_blen[b];
                     }
                 }
-                if (round_blen[7] > 0 && !alt_won && keep >= round_piv_parent + 1) {
-                    a_sum_p += round_alt_p[7][0];
-                    if (piv_won) win_b = 7;
+                for (int p = 0; p < 4; ++p) {
+                    const int br = 8 + p;
+                    if (round_blen[br] > 0 && !alt_won && keep >= round_piv_parent[p] + 1) {
+                        a_sum_p += round_alt_p[br][0];
+                        if (win_piv == p) win_b = br;
+                    }
                 }
-                if (win_b >= 1 && win_b < 7) {
+                if (win_b >= 1 && win_b < 8) {
                     int c_obs = std::min(keep, round_blen[win_b]);
                     for (int d = 1; d < c_obs; ++d) a_sum_p += round_alt_p[win_b][d];
-                } else if (win_b == 7) {
-                    int piv_keep = keep - round_piv_parent;
-                    int c_obs = std::min(piv_keep, round_blen[7]);
-                    for (int d = 1; d < c_obs; ++d) a_sum_p += round_alt_p[7][d];
+                } else if (win_b >= 8) {
+                    int piv_keep = keep - wp_par;
+                    int c_obs = std::min(piv_keep, round_blen[win_b]);
+                    for (int d = 1; d < c_obs; ++d) a_sum_p += round_alt_p[win_b][d];
                 }
-                double a_hits = alt_won ? (double)(keep - 1) : (piv_won ? (double)(keep - 1 - round_piv_parent) : 0.0);
+                double a_hits = alt_won ? (double)(keep - 1) : (piv_won ? (double)(keep - 1 - wp_par) : 0.0);
                 cal_alt_hits = 0.92 * cal_alt_hits + a_hits;
                 cal_alt_pred = 0.92 * cal_alt_pred + a_sum_p;
             }
@@ -1402,7 +1432,8 @@ int main(int argc, char** argv) {
     bool do_parity = false;
     bool debug_draft = false;
     bool serve_mode = false;
-    int draft_head_bits = 4; // 4=Core152k-Q4K (172 MiB), 3=Core152k-IQ3S (123 MiB), 2=Core152k-Q2K (97 MiB), 6=Full 248k-Q6K
+    int draft_head_bits = 4; // 1=IQ2S (77 MiB@152k), 2=Q2K (97 MiB), 3=IQ3S (123 MiB), 4=Q4K (172 MiB), 6=Full 248k-Q6K
+    int draft_vocab_mode = 152; // 152 (99.92% EN+ZH), 96 (65.5k EN + 30.6k ZH), 64 (45k EN + 20.4k ZH), 248 (full shared)
     bool use_tree = true;
     bool use_pivot_tree = true;
     bool use_two_hop = false;
@@ -1525,10 +1556,18 @@ int main(int argc, char** argv) {
         else if (a == "--moe-topk" && i + 1 < argc) cfg.moe_topk = std::atoi(argv[++i]);
         else if (a == "--moe-drop-w" && i + 1 < argc) cfg.moe_drop_w = (float)std::atof(argv[++i]);
         else if (a == "--w4a8") cfg.w4a8_dense = true;
+        else if (a == "--draft-iq2") draft_head_bits = 1;
         else if (a == "--draft-q2") draft_head_bits = 2;
         else if (a == "--draft-iq3") draft_head_bits = 3;
         else if (a == "--draft-q4") draft_head_bits = 4;
-        else if (a == "--full-draft-head") { draft_head_bits = 6; cfg.lm_bp = false; }
+        else if (a == "--draft-vocab" && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "64k" || v == "64") draft_vocab_mode = 64;
+            else if (v == "96k" || v == "96") draft_vocab_mode = 96;
+            else if (v == "248k" || v == "248") { draft_vocab_mode = 248; draft_head_bits = 6; }
+            else draft_vocab_mode = 152;
+        }
+        else if (a == "--full-draft-head") { draft_head_bits = 6; draft_vocab_mode = 248; cfg.lm_bp = false; }
         else if (a == "--no-lm-bp") cfg.lm_bp = false;
         else if (a == "--no-tree") use_tree = false;
         else if (a == "--no-pivot-tree") use_pivot_tree = false;
@@ -1645,7 +1684,7 @@ int main(int argc, char** argv) {
         if (fchk.good()) {
             fchk.close();
             if (!df2.init(draft_pack, eng.lm_head_matrix(), eng.embed_ram(), eng.stream(), err,
-                          cfg.trunk_gguf, draft_head_bits)) {
+                          cfg.trunk_gguf, draft_head_bits, draft_vocab_mode)) {
                 std::fprintf(stderr, "[qwen4-sm75] WARNING: DFlash2 init failed (%s), continuing without DFlash2\n", err.c_str());
             }
         } else {

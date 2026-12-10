@@ -175,4 +175,8 @@ void repack_ggml_slices_iq3s_mt(uint32_t ggml_type, const std::vector<const uint
                                 const std::vector<int>& Ms, int K,
                                 RepackedMatrixHost& out, int nthreads = 16);
 
+void repack_ggml_slices_iq2s_mt(uint32_t ggml_type, const std::vector<const uint8_t*>& srcs,
+                                const std::vector<int>& Ms, int K,
+                                RepackedMatrixHost& out, int nthreads = 16);
+
 } // namespace q4sm75

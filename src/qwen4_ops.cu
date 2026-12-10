@@ -783,16 +783,23 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
     __shared__ float sm_wss[128][4];
     constexpr float kInvSqrt128 = 0.08838834764831844f;
 
-    // Detect optional 1 mid-chain pivot node (tree_parent[k] > 0 && tree_parent[k] != k - 1)
-    int pivot_node = -1;
+    // v10 Pillar 2C: Discover up to 4 unique mid-chain pivot parents in pure scalar registers (0 bytes stack frame!)
+    const size_t pivot_slot_stride = (size_t)h_v * S * S;
+    int pn0 = -1, pn1 = -1, pn2 = -1, pn3 = -1;
+    int n_piv = 0;
     if (tree_parent != nullptr && d_pivot_buf != nullptr) {
         for (int k = 2; k < T; ++k) {
             const int pk = tree_parent[k];
-            if (pk > 0 && pk != k - 1) { pivot_node = pk; break; }
+            if (pk > 0 && pk != k - 1 && pk != pn0 && pk != pn1 && pk != pn2 && pk != pn3) {
+                if      (n_piv == 0) { pn0 = pk; n_piv = 1; }
+                else if (n_piv == 1) { pn1 = pk; n_piv = 2; }
+                else if (n_piv == 2) { pn2 = pk; n_piv = 3; }
+                else if (n_piv == 3) { pn3 = pk; n_piv = 4; }
+            }
         }
     }
 
-    // ZERO __syncthreads() across the ENTIRE T-step recurrence (linear, root-branch, OR 1-pivot mid-chain tree!)
+    // ZERO __syncthreads() & ZERO stack frame across the ENTIRE T-step recurrence!
     for (int t = 0; t < T; ++t) {
         if (t > 1 && tree_parent != nullptr) {
             const int pt = tree_parent[t];
@@ -800,7 +807,7 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
                 // Secondary branch from root 0: reload S_0 from state_v (just stored by THIS thread at t==0 -> hot L1 hit!)
                 if constexpr (FP16_STATE) {
                     const half* sb = reinterpret_cast<const half*>(state_v) + head_base;
-#pragma unroll 1
+#pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         uint2 h4 = *reinterpret_cast<const uint2*>(sb + (size_t)j * 128);
                         float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h4.x));
@@ -810,16 +817,17 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
                     }
                 } else {
                     const float* sb = reinterpret_cast<const float*>(state_v) + head_base;
-#pragma unroll 1
+#pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         float4 fv = *reinterpret_cast<const float4*>(sb + (size_t)j * 128);
                         s[j][0] = fv.x; s[j][1] = fv.y; s[j][2] = fv.z; s[j][3] = fv.w;
                     }
                 }
             } else if (pt > 0 && pt != t - 1 && d_pivot_buf != nullptr) {
-                // Mid-chain 1-pivot fork: reload exact S_{pivot} from L2-resident 2 MiB d_pivot_buf (0-ULP exact!)
-                const float* pb = d_pivot_buf + head_base;
-#pragma unroll 1
+                // Mid-chain multi-pivot fork: reload exact S_{pt} from its assigned slot in d_pivot_buf (0-ULP exact!)
+                const int slot = (pt == pn0) ? 0 : ((pt == pn1) ? 1 : ((pt == pn2) ? 2 : 3));
+                const float* pb = d_pivot_buf + (size_t)slot * pivot_slot_stride + head_base;
+#pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     float4 fv = *reinterpret_cast<const float4*>(pb + (size_t)j * 128);
                     s[j][0] = fv.x; s[j][1] = fv.y; s[j][2] = fv.z; s[j][3] = fv.w;
@@ -865,17 +873,23 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
             }
         }
         if (lane == 0) sm_wss[t][warp] = wss;
-        if (t == pivot_node && d_pivot_buf != nullptr) {
-            float* pb = d_pivot_buf + head_base;
-#pragma unroll 1
-            for (int j = 0; j < 8; ++j) {
-                *reinterpret_cast<float4*>(pb + (size_t)j * 128) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+        if (n_piv > 0 && d_pivot_buf != nullptr) {
+            const int save_slot = (t == pn0) ? 0
+                                : ((t == pn1) ? 1
+                                : ((t == pn2) ? 2
+                                : ((t == pn3) ? 3 : -1)));
+            if (save_slot >= 0) {
+                float* pb = d_pivot_buf + (size_t)save_slot * pivot_slot_stride + head_base;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    *reinterpret_cast<float4*>(pb + (size_t)j * 128) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+                }
             }
         }
         if (t == 0 && commit_root) {
             if constexpr (FP16_STATE) {
                 half* sb = reinterpret_cast<half*>(state_v) + head_base;
-#pragma unroll 1
+#pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     half2 h0 = __float22half2_rn(make_float2(s[j][0] * 16.0f, s[j][1] * 16.0f));
                     half2 h1 = __float22half2_rn(make_float2(s[j][2] * 16.0f, s[j][3] * 16.0f));
@@ -886,7 +900,7 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
                 }
             } else {
                 float* sb = reinterpret_cast<float*>(state_v) + head_base;
-#pragma unroll 1
+#pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     *reinterpret_cast<float4*>(sb + (size_t)j * 128) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
                 }

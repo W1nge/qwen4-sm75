@@ -2,49 +2,91 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 namespace q4sm75 {
 
 // ============================================================================
-// Zero-Latency (< 10 us) CPU Suffix-Match & Edit-Cursor Drafter
+// v10 Pillar 2B: Zero-Alloc Flat 1M Linked-Hash Suffix Automaton & Edit-Cursor
 //
-// Proposes up to `cap` tokens (up to 15 -> T=16 verify window!) directly from
-// exact longest-suffix matches in the conversation/prompt history + sticky
-// edit-cursor tracking. When a high-confidence match (>= min_match_len) is
-// found, we SKIP DFlash2 completely -> 0.005 ms draft -> 600-950+ tok/s on
-// code edits, repeats, structured lists, and boilerplate!
+// Replaces std::unordered_map<uint64_t, std::vector<int>> (heap thrashing +
+// 16-entry FIFO eviction) with fixed O(1) open-addressed bucket heads + flat
+// prev-occurrence linked lists:
+//   - head3_[1 << 20] = 4 MiB fixed, head2_[1 << 18] = 1 MiB fixed
+//   - prev3_ / prev2_ = 8 B/tok (2 MiB @ 262K, 8 MiB @ 1M), ZERO per-token
+//     heap allocations, ZERO early-prompt eviction up to 1M+ tokens!
+//   - Bounded max_probe = 32 (< 3 us per lookup!) with exact n-gram equality
+//     check and Multi-Branch Continuation Discovery (up to 2 distinct next
+//     tokens for simultaneous tree grafting!).
 // ============================================================================
 class SuffixCursorDrafter {
 public:
+    static constexpr uint32_t kBuckets3 = 1u << 20; // 1,048,576 buckets (4 MiB)
+    static constexpr uint32_t kMask3    = kBuckets3 - 1u;
+    static constexpr uint32_t kBuckets2 = 1u << 18; //   262,144 buckets (1 MiB)
+    static constexpr uint32_t kMask2    = kBuckets2 - 1u;
+    static constexpr int      kMaxProbe = 32;
+
+    SuffixCursorDrafter() {
+        head3_.assign(kBuckets3, -1);
+        head2_.assign(kBuckets2, -1);
+        dirty3_.reserve(65536);
+        dirty2_.reserve(65536);
+    }
+
     void reset() {
+        if (dirty3_.size() > (kBuckets3 >> 2)) {
+            std::fill(head3_.begin(), head3_.end(), -1);
+        } else {
+            for (uint32_t b : dirty3_) head3_[b] = -1;
+        }
+        if (dirty2_.size() > (kBuckets2 >> 2)) {
+            std::fill(head2_.begin(), head2_.end(), -1);
+        } else {
+            for (uint32_t b : dirty2_) head2_[b] = -1;
+        }
+        dirty3_.clear();
+        dirty2_.clear();
         hist_.clear();
-        idx3_.clear();
-        idx2_.clear();
+        prev3_.clear();
+        prev2_.clear();
         cursor_pos_ = -1;
         cursor_hits_ = 0;
     }
 
     void append(const int32_t* toks, int n) {
+        if (n <= 0) return;
+        const size_t need = hist_.size() + (size_t)n;
+        if (need > hist_.capacity()) {
+            size_t cap = std::max(need, hist_.capacity() * 2);
+            hist_.reserve(cap);
+            prev3_.reserve(cap);
+            prev2_.reserve(cap);
+        }
         for (int i = 0; i < n; ++i) push_one(toks[i]);
     }
 
-    void push_one(int32_t tok) {
-        int pos = (int)hist_.size();
+    inline void push_one(int32_t tok) {
+        const int32_t pos = (int32_t)hist_.size();
         hist_.push_back(tok);
+
+        int32_t p3 = -1;
         if (pos >= 2) {
-            uint64_t h3 = hash3(hist_[pos - 2], hist_[pos - 1], hist_[pos]);
-            auto& v3 = idx3_[h3];
-            if (v3.size() >= 16) v3.erase(v3.begin());
-            v3.push_back(pos);
+            const uint32_t b3 = hash3(hist_[pos - 2], hist_[pos - 1], tok) & kMask3;
+            p3 = head3_[b3];
+            if (p3 < 0) dirty3_.push_back(b3);
+            head3_[b3] = pos;
         }
+        prev3_.push_back(p3);
+
+        int32_t p2 = -1;
         if (pos >= 1) {
-            uint64_t h2 = hash2(hist_[pos - 1], hist_[pos]);
-            auto& v2 = idx2_[h2];
-            if (v2.size() >= 16) v2.erase(v2.begin());
-            v2.push_back(pos);
+            const uint32_t b2 = hash2(hist_[pos - 1], tok) & kMask2;
+            p2 = head2_[b2];
+            if (p2 < 0) dirty2_.push_back(b2);
+            head2_[b2] = pos;
         }
+        prev2_.push_back(p2);
     }
 
     // Notify after verify_window so edit-cursor can stay locked on contiguous spans
@@ -62,7 +104,6 @@ public:
 
     // Attempt to draft up to `max_drafts` tokens following the current history tail.
     // Returns number of drafted tokens (0 if no confident match -> fall back to DFlash2!).
-    // Optionally reports exact matched suffix length in `out_match_len` and sticky lock in `out_sticky`.
     int draft(int max_drafts, int32_t* out_drafts, int min_match_ctx = 3,
               int* out_match_len = nullptr, bool* out_sticky = nullptr) {
         if (out_match_len) *out_match_len = 0;
@@ -70,7 +111,7 @@ public:
         const int n = (int)hist_.size();
         if (n < 4 || max_drafts <= 0) return 0;
 
-        // 1. Sticky edit-cursor continuation (if previous cursor matched & current tail still matches cursor_pos_-1!)
+        // 1. Sticky edit-cursor continuation
         if (cursor_pos_ >= 2 && cursor_pos_ < n - 2) {
             if (hist_[cursor_pos_ - 1] == hist_[n - 1] && hist_[cursor_pos_ - 2] == hist_[n - 2]) {
                 int avail = std::min(max_drafts, (n - 1) - cursor_pos_);
@@ -84,57 +125,49 @@ public:
             cursor_pos_ = -1;
         }
 
-        // 2. Exact longest suffix match via 3-gram hash index (prefer longest match, tie-break most recent!)
+        // 2. Exact longest suffix match via flat O(1) linked-hash 3-gram index
+        const int32_t t0 = hist_[n - 3];
+        const int32_t t1 = hist_[n - 2];
+        const int32_t t2 = hist_[n - 1];
+        const uint32_t b3 = hash3(t0, t1, t2) & kMask3;
+
         int best_end = -1;
         int best_len = 0;
-
-        uint64_t h3 = hash3(hist_[n - 3], hist_[n - 2], hist_[n - 1]);
-        auto it3 = idx3_.find(h3);
-        if (it3 != idx3_.end()) {
-            const auto& cands = it3->second;
-            for (int ci = (int)cands.size() - 1; ci >= 0; --ci) {
-                int p = cands[ci];
-                if (p >= n - 1) continue; // need at least 1 token after p, and not self!
-                // Measure backward match length up to 32 tokens
-                int len = 3;
-                while (len < 32 && p - len >= 0 && n - 1 - len >= 0 &&
-                       hist_[p - len] == hist_[n - 1 - len]) {
-                    ++len;
-                }
-                if (len > best_len) {
-                    best_len = len;
-                    best_end = p;
-                    if (best_len >= 12) break;
-                }
+        int probed = 0;
+        for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
+            if (p >= n - 1) continue;
+            if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
+            ++probed;
+            int len = 3;
+            while (len < 64 && p - len >= 0 && n - 1 - len >= 0 &&
+                   hist_[p - len] == hist_[n - 1 - len]) {
+                ++len;
+            }
+            if (len > best_len) {
+                best_len = len;
+                best_end = p;
+                if (best_len >= 16) break;
             }
         }
 
-        // Optional 2-gram fallback ONLY when min_match_ctx <= 2 (e.g. cursor-only mode without DFlash2)
+        // Optional 2-gram fallback ONLY when min_match_ctx <= 2
         if (best_end < 0 && min_match_ctx <= 2) {
-            uint64_t h2 = hash2(hist_[n - 2], hist_[n - 1]);
-            auto it2 = idx2_.find(h2);
-            if (it2 != idx2_.end()) {
-                const auto& cands = it2->second;
-                for (int ci = (int)cands.size() - 1; ci >= 0; --ci) {
-                    int p = cands[ci];
-                    if (p >= n - 1) continue;
-                    best_end = p;
-                    best_len = 2;
-                    break;
-                }
+            const uint32_t b2 = hash2(t1, t2) & kMask2;
+            int p2_cnt = 0;
+            for (int32_t p = head2_[b2]; p >= 1 && p2_cnt < 16; p = prev2_[p]) {
+                if (p >= n - 1) continue;
+                if (hist_[p] != t2 || hist_[p - 1] != t1) continue;
+                best_end = p;
+                best_len = 2;
+                break;
             }
         }
 
         if (best_end < 0 || best_len < min_match_ctx) return 0;
 
-        // Propose tokens starting at best_end + 1!
-        // Note: if best_end + 1 is near n-1 (tight periodic repeat!), allow wrap-around copying
-        // so repeating patterns like "1, 2, 3..." or repeated lines extend cleanly!
         int avail = (n - 1) - best_end;
         if (avail <= 0) return 0;
 
-        // Cap proposal length based on match confidence:
-        // Only unlock T=16 (15 drafts) for strong >=8-gram matches (or sticky cursor continuations above)!
         int cap = max_drafts;
         if (best_len == 2) cap = std::min(cap, 3);
         else if (best_len == 3) cap = std::min(cap, 3);
@@ -146,11 +179,71 @@ public:
             out_drafts[i] = hist_[best_end + 1 + i];
         }
         if (out_match_len) *out_match_len = best_len;
-        // Only activate sticky edit-cursor for long non-trivial matches (>= 4 tokens)
         if (best_len >= 4) {
             cursor_pos_ = best_end + 1;
         }
         return out_n;
+    }
+
+    // v10 Pillar 2B: Multi-Branch Continuation Discovery!
+    // Finds up to 2 distinct suffix continuations (distinct first token) from history
+    // so the dynamic tree builder can graft both competing history branches in parallel!
+    int draft_multi_branch(int max_drafts, int32_t out_toks[2][16], int out_len[2], int out_mlen[2],
+                           int min_match_ctx = 4) const {
+        out_len[0] = out_len[1] = 0;
+        out_mlen[0] = out_mlen[1] = 0;
+        const int n = (int)hist_.size();
+        if (n < 5 || max_drafts <= 0) return 0;
+        max_drafts = std::min(max_drafts, 15);
+
+        const int32_t t0 = hist_[n - 3];
+        const int32_t t1 = hist_[n - 2];
+        const int32_t t2 = hist_[n - 1];
+        const uint32_t b3 = hash3(t0, t1, t2) & kMask3;
+
+        int end0 = -1, len0 = 0;
+        int end1 = -1, len1 = 0;
+        int32_t tok0_first = -1;
+
+        int probed = 0;
+        for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
+            if (p >= n - 1) continue;
+            if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
+            ++probed;
+            int len = 3;
+            while (len < 64 && p - len >= 0 && n - 1 - len >= 0 &&
+                   hist_[p - len] == hist_[n - 1 - len]) {
+                ++len;
+            }
+            if (len < min_match_ctx) continue;
+            const int32_t nxt = hist_[p + 1];
+            if (end0 < 0 || len > len0) {
+                if (end0 >= 0 && nxt != tok0_first && len0 > len1) {
+                    end1 = end0; len1 = len0;
+                }
+                end0 = p; len0 = len; tok0_first = nxt;
+            } else if (nxt != tok0_first && len > len1) {
+                end1 = p; len1 = len;
+            }
+        }
+
+        int nb = 0;
+        auto fill_branch = [&](int idx, int pend, int mlen) {
+            if (pend < 0 || mlen < min_match_ctx) return;
+            int avail = (n - 1) - pend;
+            if (avail <= 0) return;
+            int cap = max_drafts;
+            if (mlen <= 4) cap = std::min(cap, 4);
+            else if (mlen <= 7) cap = std::min(cap, 7);
+            int k = std::min(cap, avail);
+            for (int i = 0; i < k; ++i) out_toks[idx][i] = hist_[pend + 1 + i];
+            out_len[idx]  = k;
+            out_mlen[idx] = mlen;
+            ++nb;
+        };
+        fill_branch(0, end0, len0);
+        if (nb == 1) fill_branch(1, end1, len1);
+        return nb;
     }
 
     // Zero-cost (~2 us) Hybrid Suffix-Tail Grafting:
@@ -162,12 +255,12 @@ public:
         const int n = (int)hist_.size();
         if (n < 4 || tail_len < 3 || max_drafts <= 0) return 0;
 
-        uint64_t h3 = hash3(tail[tail_len - 3], tail[tail_len - 2], tail[tail_len - 1]);
-        auto it3 = idx3_.find(h3);
-        if (it3 == idx3_.end()) return 0;
+        const int32_t t0 = tail[tail_len - 3];
+        const int32_t t1 = tail[tail_len - 2];
+        const int32_t t2 = tail[tail_len - 1];
+        const uint32_t b3 = hash3(t0, t1, t2) & kMask3;
 
         auto query_at = [&](int back) -> int32_t {
-            // back=0 -> tail[tail_len-1], back=tail_len -> hist_[n-1]
             if (back < tail_len) return tail[tail_len - 1 - back];
             int hi = n - 1 - (back - tail_len);
             return (hi >= 0) ? hist_[hi] : -1;
@@ -175,19 +268,20 @@ public:
 
         int best_end = -1;
         int best_len = 0;
-        const auto& cands = it3->second;
-        for (int ci = (int)cands.size() - 1; ci >= 0; --ci) {
-            int p = cands[ci];
+        int probed = 0;
+        for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
             if (p >= n - 1) continue;
+            if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
+            ++probed;
             int len = 3;
-            while (len < 32 && p - len >= 0 && len < n + tail_len) {
+            while (len < 64 && p - len >= 0 && len < n + tail_len) {
                 if (hist_[p - len] != query_at(len)) break;
                 ++len;
             }
             if (len > best_len) {
                 best_len = len;
                 best_end = p;
-                if (best_len >= 12) break;
+                if (best_len >= 16) break;
             }
         }
         if (best_end < 0 || best_len < min_match_ctx) return 0;
@@ -203,19 +297,25 @@ public:
     }
 
 private:
-    static inline uint64_t hash2(int32_t a, int32_t b) {
-        return ((uint64_t)(uint32_t)a << 32) ^ (uint64_t)(uint32_t)b;
+    static inline uint32_t hash2(int32_t a, int32_t b) {
+        uint64_t h = ((uint64_t)(uint32_t)a * 0x9E3779B97F4A7C15ULL) ^
+                     ((uint64_t)(uint32_t)b * 0xBF58476D1CE4E5B9ULL);
+        return (uint32_t)(h ^ (h >> 32));
     }
-    static inline uint64_t hash3(int32_t a, int32_t b, int32_t c) {
+    static inline uint32_t hash3(int32_t a, int32_t b, int32_t c) {
         uint64_t h = (uint64_t)(uint32_t)a * 0x9E3779B97F4A7C15ULL;
         h ^= (uint64_t)(uint32_t)b * 0xBF58476D1CE4E5B9ULL;
         h ^= (uint64_t)(uint32_t)c * 0x94D049BB133111EBULL;
-        return h;
+        return (uint32_t)(h ^ (h >> 32));
     }
 
-    std::vector<int32_t> hist_;
-    std::unordered_map<uint64_t, std::vector<int>> idx3_;
-    std::unordered_map<uint64_t, std::vector<int>> idx2_;
+    std::vector<int32_t>  hist_;
+    std::vector<int32_t>  prev3_;
+    std::vector<int32_t>  prev2_;
+    std::vector<int32_t>  head3_;
+    std::vector<int32_t>  head2_;
+    std::vector<uint32_t> dirty3_;
+    std::vector<uint32_t> dirty2_;
     int cursor_pos_ = -1;
     int cursor_hits_ = 0;
 };

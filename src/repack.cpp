@@ -1687,4 +1687,135 @@ void repack_ggml_slices_iq3s_mt(uint32_t ggml_type, const std::vector<const uint
     for (auto& w : workers) w.join();
 }
 
+void repack_ggml_slices_iq2s_mt(uint32_t ggml_type, const std::vector<const uint8_t*>& srcs,
+                                const std::vector<int>& Ms, int K,
+                                RepackedMatrixHost& out, int nthreads) {
+    int M_tot = 0;
+    for (int m : Ms) M_tot += m;
+    out.fmt = Sm75Format::IQ2S;
+    out.M = M_tot;
+    out.M_pad = ceil16(M_tot);
+    out.K = K;
+    size_t total = sm75_matrix_bytes(out.fmt, M_tot, K, &out.qs_bytes, &out.qh_off, &out.qh_bytes,
+                                     &out.meta_off, &out.meta_bytes);
+    out.blob.assign(total, 0);
+
+    size_t rb = ggml_row_bytes(ggml_type, K);
+    auto row_ptr = [&](int r) -> const uint8_t* {
+        int acc = 0;
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            if (r < acc + Ms[i]) return srcs[i] + (size_t)(r - acc) * rb;
+            acc += Ms[i];
+        }
+        return nullptr;
+    };
+
+    const int ntiles = out.M_pad / 16;
+    const int nblk32 = K / 32;
+    const int nsb256 = K / 256;
+    uint32_t* qs32 = (uint32_t*)out.blob.data();
+    Iq4xsMetaTile* meta = (Iq4xsMetaTile*)(out.blob.data() + out.meta_off);
+
+    int nt = std::max(1, std::min(nthreads, ntiles));
+    std::vector<std::thread> workers;
+    workers.reserve(nt);
+    for (int wi = 0; wi < nt; ++wi) {
+        workers.emplace_back([&, wi]() {
+            static constexpr int8_t kIQ2[4] = { -112, -34, 34, 112 };
+            float tmp0[256], tmp1[256];
+            auto deq_sb = [&](const uint8_t* rp, int sb, float* dst) {
+                if (!rp) { std::memset(dst, 0, 256 * 4); return; }
+                if (ggml_type == GGML_Q6_K) dequant_q6_K(rp + (size_t)sb * 210, dst);
+                else if (ggml_type == GGML_Q8_0) {
+                    for (int ib = 0; ib < 8; ++ib) dequant_q8_0(rp + ((size_t)sb * 8 + ib) * 34, dst + ib * 32);
+                } else if (ggml_type == GGML_Q4_K) dequant_q4_K(rp + (size_t)sb * 144, dst);
+                else if (ggml_type == GGML_Q5_K) dequant_q5_K(rp + (size_t)sb * 176, dst);
+                else if (ggml_type == GGML_F32) std::memcpy(dst, (const float*)rp + (size_t)sb * 256, 256 * 4);
+                else std::memset(dst, 0, 256 * 4);
+            };
+            auto quant_sb_iq2s = [&](const float* x, uint16_t& d_h, int8_t ls[8], uint8_t q[8][32]) {
+                float scales[8];
+                float max_s = 0.0f;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float* xb = x + ib * 32;
+                    float ss = 0.0f, amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        float a = std::fabs(xb[j]);
+                        ss += a * a;
+                        if (a > amax) amax = a;
+                    }
+                    if (amax == 0.0f) { scales[ib] = 0.0f; continue; }
+                    float s = std::max(std::sqrt(ss * (1.0f / 32.0f)) * (1.0f / 74.152f), amax * (1.0f / 160.0f));
+                    for (int it = 0; it < 3 && s > 1e-12f; ++it) {
+                        float inv = 1.0f / s;
+                        float num = 0.0f, den = 0.0f;
+                        for (int j = 0; j < 32; ++j) {
+                            float u = xb[j] * inv;
+                            float a = std::fabs(u);
+                            int k = (a < 73.0f) ? 2 : 3;
+                            if (u < 0.0f) k = 3 - k;
+                            float c = (float)kIQ2[k];
+                            num += xb[j] * c;
+                            den += c * c;
+                        }
+                        if (den > 0.0f && num > 0.0f) s = num / den;
+                    }
+                    scales[ib] = s;
+                    if (s > max_s) max_s = s;
+                }
+                float d = max_s * (1.0f / 127.0f);
+                d_h = fp32_to_fp16(d);
+                float d_eff = fp16_to_fp32(d_h);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float* xb = x + ib * 32;
+                    int s_i = (d_eff > 0.0f) ? (int)std::lround(scales[ib] / d_eff) : 0;
+                    s_i = std::clamp(s_i, 0, 127);
+                    ls[ib] = (int8_t)s_i;
+                    float dl = d_eff * (float)s_i;
+                    float inv = (dl > 0.0f) ? (1.0f / dl) : 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        float u = xb[j] * inv;
+                        float a = std::fabs(u);
+                        int k = (a < 73.0f) ? 2 : 3;
+                        if (u < 0.0f) k = 3 - k;
+                        q[ib][j] = (uint8_t)k;
+                    }
+                }
+            };
+            int t0 = (ntiles * wi) / nt;
+            int t1 = (ntiles * (wi + 1)) / nt;
+            for (int t = t0; t < t1; ++t) {
+                for (int sb = 0; sb < nsb256; ++sb) {
+                    Iq4xsMetaTile& mt = meta[(size_t)t * nsb256 + sb];
+                    for (int grp = 0; grp < 8; ++grp) {
+                        int r0 = t * 16 + grp, r1 = t * 16 + 8 + grp;
+                        deq_sb(r0 < M_tot ? row_ptr(r0) : nullptr, sb, tmp0);
+                        deq_sb(r1 < M_tot ? row_ptr(r1) : nullptr, sb, tmp1);
+                        uint8_t q0[8][32]{}, q1[8][32]{};
+                        quant_sb_iq2s(tmp0, mt.d0[grp], mt.ls0[grp], q0);
+                        quant_sb_iq2s(tmp1, mt.d1[grp], mt.ls1[grp], q1);
+                        for (int ib = 0; ib < 8; ++ib) {
+                            size_t tb = (size_t)t * nblk32 + (size_t)sb * 8 + ib;
+                            uint32_t* blk_out = qs32 + tb * 32;
+                            for (int sub = 0; sub < 4; ++sub) {
+                                int lane = grp * 4 + sub;
+                                uint32_t pk = 0;
+                                for (int k = 0; k < 4; ++k) {
+                                    uint8_t bk = (uint8_t)((q0[ib][4 * sub + k] & 3u)
+                                               | ((q0[ib][16 + 4 * sub + k] & 3u) << 2)
+                                               | ((q1[ib][4 * sub + k] & 3u) << 4)
+                                               | ((q1[ib][16 + 4 * sub + k] & 3u) << 6));
+                                    pk |= ((uint32_t)bk << (8 * k));
+                                }
+                                blk_out[lane] = pk;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+}
+
 } // namespace q4sm75

@@ -28,12 +28,12 @@ struct Dflash2TreeCands {
     float   alt2_prob[2]   = {}; // conditional probs of alt2_next[0..1]
     int32_t alt3_next      = 0;  // depth-2 continuation of alt_tok[3]
     float   alt3_prob      = 0.f;// conditional prob of alt3_next
-    // v7 Pillar 3b: Best mid-chain 1-pivot fork (parent = win[piv_depth], piv_depth in 1..6!)
-    int32_t piv_depth      = 0;  // main-chain 1-based parent index (0 = none)
-    int32_t piv_tok        = 0;  // alternative token at depth piv_depth+1
-    float   piv_prob       = 0.f;// conditional prob of piv_tok given main[0..piv_depth-1]
-    int32_t piv_next[2]    = {}; // up to 2 continuations conditioned on piv_tok
-    float   piv_next_prob[2] = {};
+    // v10 Pillar 2C: Top-4 ranked mid-chain pivot forks (each parent = win[piv_depth[p]], piv_depth[p] in 1..6!)
+    int32_t piv_depth[4]      = {}; // main-chain 1-based parent index (0 = none)
+    int32_t piv_tok[4]        = {}; // alternative token at depth piv_depth[p]+1
+    float   piv_prob[4]       = {}; // conditional prob of piv_tok[p] given main[0..piv_depth[p]-1]
+    int32_t piv_next[4][2]    = {}; // up to 2 continuations conditioned on piv_tok[p]
+    float   piv_next_prob[4][2] = {};
 };
 
 struct Df2Top16 {
@@ -54,7 +54,7 @@ class Dflash2Sm75 {
 public:
     static constexpr int kRows   = 8;     // 1 anchor + 7 mask tokens
     static constexpr int kDrafts = 7;
-    static constexpr int kOutMax = 32;    // [0..6] main, [7..11] alt0..4, [12..14] alt0_c1..3, [15..16] alt1_c1..2, [17..18] alt2_c1..2, [19] alt3_c1
+    static constexpr int kOutMax = 48;    // [0..6] main, [7..11] alt0..4, [12..19] alt cont, [20..35] 4x mid-chain pivots!
     static constexpr int kRing   = 2064;  // sliding window 2048 + slack
     static constexpr int kTopK   = 16;
 
@@ -63,15 +63,17 @@ public:
     Dflash2Sm75(const Dflash2Sm75&) = delete;
     Dflash2Sm75& operator=(const Dflash2Sm75&) = delete;
 
-    // Load DF2P pack, repack to SM75 TC tiles, bind shared target LM Head (or build fast Core-152k Q4K/Q2K draft head!) & RAM embeddings
-    // draft_head_bits: 4 = Core-152k Q4K (default, full acc, 172 MiB), 2 = Core-152k Q2K (97 MiB), 6 = Shared 248k Q6K
+    // Load DF2P pack, repack to SM75 TC tiles, bind shared target LM Head (or build fast multilingual draft head!) & RAM embeddings
+    // draft_head_bits: 1 = IQ2_S (2.06bpw, 77MiB@152k), 2 = Q2K (97MiB@152k), 3 = IQ3S (123MiB@152k), 4 = Q4K (172MiB@152k), 6 = Shared 248k Q6K
+    // draft_vocab_mode: 152 (99.92% EN+ZH), 96 (65.5k EN + 30.6k ZH), 64 (45k EN + 20.4k ZH), 248 (full shared)
     bool init(const std::string& pack_path,
               const Sm75Matrix& target_lm_head,
               const TokenEmbedRam& embed_ram,
               cudaStream_t stream,
               std::string& err,
               const std::string& trunk_gguf = "",
-              int draft_head_bits = 4);
+              int draft_head_bits = 4,
+              int draft_vocab_mode = 152);
 
     void destroy();
     void reset();
@@ -140,6 +142,9 @@ private:
     Sm75Matrix draft_lm_head_;
     uint8_t* d_draft_lm_slab_ = nullptr;
     int draft_vocab_ = 248320;
+    int draft_en_cnt_ = 0;      // 0 = full 248k (no remap), else Slice 0 count [0..draft_en_cnt_)
+    int draft_cjk_start_ = 0;   // Slice 1 start ID (e.g., 95744 for Core-64k/96k)
+    int draft_cjk_cnt_ = 0;     // Slice 1 count (0 for Core-152k)
     bool core_152k_ = false;
     const TokenEmbedRam* embed_ram_ = nullptr;
     cudaStream_t s_ = nullptr;

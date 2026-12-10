@@ -5185,7 +5185,10 @@ void df2_gu_swiglu_quant_q4_0(const Sm75Matrix& W_gu, const QuantAct& act_in,
 
 void df2_lm_topk16_sm75(const Sm75Matrix& W_lm, const QuantAct& act,
                         float* d_cval, int32_t* d_cidx, int n_blocks, cudaStream_t stream) {
-    if (W_lm.fmt == Sm75Format::Q2K) {
+    if (W_lm.fmt == Sm75Format::IQ2S) {
+        k_df2_lm_topk16_tc<Sm75Format::IQ2S><<<n_blocks, 256, 0, stream>>>(
+            W_lm.d_qs, W_lm.d_qh, W_lm.d_meta, act.q_tc, act.ds, d_cval, d_cidx, W_lm.M, W_lm.K);
+    } else if (W_lm.fmt == Sm75Format::Q2K) {
         k_df2_lm_topk16_tc<Sm75Format::Q2K><<<n_blocks, 256, 0, stream>>>(
             W_lm.d_qs, W_lm.d_qh, W_lm.d_meta, act.q_tc, act.ds, d_cval, d_cidx, W_lm.M, W_lm.K);
     } else if (W_lm.fmt == Sm75Format::IQ3S) {

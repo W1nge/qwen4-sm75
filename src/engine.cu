@@ -1149,7 +1149,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
         d_gdn_ab_   = c.take<float>((size_t)MAX_T * 64);
         d_gdn_y_    = c.take<float>((size_t)MAX_T * 4096);
         d_gdn_ss_   = c.take<float>((size_t)GDN_HV * MAX_T * 4);
-        d_gdn_pivot_= c.take<float>((size_t)GDN_HV * GDN_S * GDN_S);
+        d_gdn_pivot_= c.take<float>((size_t)4 * GDN_HV * GDN_S * GDN_S); // v10 Pillar 2C: 4-slot (8 MiB) shared mid-chain pivot scratch!
         d_hc_ss_part_ = c.take<float>((size_t)MAX_T * HC * (D >> 4));
         d_qsa_qkv_  = c.take<float>((size_t)MAX_T * 9216);
         d_qsa_qrot_ = c.take<float>((size_t)MAX_T * 4096);
