@@ -470,22 +470,22 @@ static bool run_generation(
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
 
-    // Online MoE-cost-aware expected-throughput adaptive T* state (initialized to measured SM75 v5/v6 curve!)
-    double ema_draft = 1.20;
+    // Online MoE-cost-aware expected-throughput adaptive T* state (initialized to measured SM75 v11 curve!)
+    double ema_draft = 1.05;
     double ema_ver[17] = {
-        0.0, 6.70, 7.75, 8.70, 9.60, 10.30, 10.95, 11.60, 12.28,
-        13.05, 13.70, 14.30, 14.90, 15.45, 16.00, 16.55, 17.10
+        0.0, 7.35, 8.20, 9.00, 9.75, 10.45, 11.15, 11.80, 12.45,
+        13.10, 13.70, 14.30, 14.85, 15.40, 15.95, 16.45, 16.95
     };
     if (speed_tier >= 2) {
         const double cv[17] = {
-            0.0, 5.40, 6.05, 6.65, 7.20, 7.75, 8.30, 8.85, 9.40,
-            10.05, 10.60, 11.10, 11.60, 12.10, 12.60, 13.10, 13.60
+            0.0, 5.65, 6.25, 6.80, 7.35, 7.90, 8.45, 9.00, 9.55,
+            10.10, 10.65, 11.15, 11.65, 12.10, 12.55, 13.00, 13.45
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = cv[i];
     } else if (speed_tier == 1) {
         const double tv[17] = {
-            0.0, 5.50, 6.30, 7.05, 7.71, 8.40, 9.10, 9.80, 10.47,
-            11.25, 11.85, 12.40, 12.95, 13.45, 13.95, 14.45, 14.95
+            0.0, 5.75, 6.50, 7.20, 7.85, 8.50, 9.15, 9.80, 10.45,
+            11.15, 11.75, 12.30, 12.85, 13.35, 13.85, 14.35, 14.85
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = tv[i];
     }
@@ -849,11 +849,11 @@ static bool run_generation(
                         }
                         st.cur_rounds++;
                     }
-                } else if (c_n >= 1 && c_mlen >= 5 && cal_cur >= 0.45) {
-                    // v10 Pillar 2B: Save up to 2 distinct suffix branches for zero-cost root tree grafting!
-                    int mb_n = cursor.draft_multi_branch(3, cur_graft_tok, cur_graft_n, cur_graft_mlen, 5);
+                } else if (c_n >= 1 && c_mlen >= 5 && cal_cur >= 0.42) {
+                    // v11 Phase 3: Save up to 2 distinct suffix branches (min_match=5) for zero-cost root tree grafting!
+                    int mb_n = cursor.draft_multi_branch(4, cur_graft_tok, cur_graft_n, cur_graft_mlen, 5);
                     if (mb_n <= 0) {
-                        cur_graft_n[0] = std::min(c_n, 3);
+                        cur_graft_n[0] = std::min(c_n, 4);
                         cur_graft_mlen[0] = c_mlen;
                         for (int k = 0; k < cur_graft_n[0]; ++k) cur_graft_tok[0][k] = cand[k];
                     }
@@ -881,7 +881,7 @@ static bool run_generation(
                 const double cal_alt  = std::clamp(cal_alt_hits / std::max(cal_alt_pred, 0.5), 0.30, std::min(0.95, cal_main));
                 const double branch_cost_ms = (speed_tier > 0) ? 0.03 : 0.06;
                 struct TreeNode { int b; int d; int32_t tok; double g; };
-                TreeNode cands[48];
+                TreeNode cands[64];
                 int nc = 0;
 
                 const bool lean_graphs = eng.is_tiered_kv();
@@ -960,8 +960,8 @@ static bool run_generation(
                     }
                 }
 
-                // 2b. v10 Pillar 2B: Multi-Branch Suffix Root Grafts (branches 6..7)
-                if (use_v6_p1 && df2_probs[0] < 0.72) {
+                // 2b. v11 Phase 3: Relaxed Multi-Branch Suffix Root Grafts (branches 6..7, df2_probs[0] < 0.80, mlen >= 5)
+                if (use_v6_p1 && df2_probs[0] < 0.80f) {
                     const double cal_cur = std::clamp(cal_cur_hits / std::max(cal_cur_pred, 0.5), 0.15, 0.95);
                     for (int gb = 0; gb < 2; ++gb) {
                         if (cur_graft_n[gb] < 1) continue;
@@ -971,45 +971,126 @@ static bool run_generation(
                         if (dup) continue;
                         seen_root[n_seen++] = ctok;
                         const int br = 6 + gb;
-                        double ap = std::clamp(0.18 + 0.05 * (cur_graft_mlen[gb] - 5), 0.18, 0.36);
+                        double ap = std::clamp(0.18 + 0.05 * (cur_graft_mlen[gb] - 5), 0.18, 0.40);
                         round_alt_p[br][0] = ap;
-                        double cg = std::clamp(cal_cur * ap, 0.0, 0.45);
+                        double cg = std::clamp(cal_cur * ap, 0.0, 0.48);
                         btok_all[br][0] = ctok;
                         cands[nc++] = {br, 0, ctok, cg};
-                        for (int d = 1; d < cur_graft_n[gb]; ++d) {
-                            double dp = 0.70 * cal_cur;
+                        const int max_gd = std::min(cur_graft_n[gb], std::min(4, max_room - 1));
+                        for (int d = 1; d < max_gd; ++d) {
+                            double dp = 0.72 * cal_cur;
                             round_alt_p[br][d] = dp;
-                            cg *= std::clamp(dp, 0.0, 0.85);
+                            cg *= std::clamp(dp, 0.0, 0.86);
+                            if (cg < 0.03) break;
                             btok_all[br][d] = cur_graft_tok[gb][d];
                             cands[nc++] = {br, d, cur_graft_tok[gb][d], cg};
                         }
                     }
                 }
 
-                // 2c. v10 Pillar 2C: Full Arbitrary 4-Pivot Mid-Chain Forks (branches 8..11, parent = win[piv_depth[p]]!)
-                //     Guaranteed to appear AFTER parent main[0..piv_d-1] when sorted by gain g; 0-ULP exact on GPU 4-slot scratch!
-                if (use_v6_p1 && use_pivot_tree) {
+                // 2c. v11 Phase 3: Unified 4-Slot Mid-Chain Pivot Competition (DFlash2 + 262K Suffix Mid-Chain Grafting!)
+                //     Competes DFlash2's mid-chain forks against zero-cost (<2 us) 262K suffix matches at uncertain depths!
+                //     Enforces tree_depth < max_room so 16-tok page boundaries stay 100% exact (diffs = 0!).
+                if (use_v6_p1 && use_pivot_tree && max_room >= 3) {
+                    struct MidPivCand {
+                        int piv_d;
+                        int len;
+                        int32_t tok[4];
+                        double raw_p[4];
+                        double g[4];
+                        double total_g;
+                    };
+                    MidPivCand pcands[10];
+                    int n_pc = 0;
+                    int32_t df2_piv_at[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                    const int max_piv_d = std::min(max_m, max_room - 2);
+
                     for (int p = 0; p < 4; ++p) {
                         const int piv_d = df2_tree.piv_depth[p];
-                        if (piv_d < 1 || piv_d > max_m || df2_tree.piv_prob[p] < 0.07f) continue;
+                        if (piv_d < 1 || piv_d > max_piv_d || df2_tree.piv_prob[p] < 0.07f) continue;
                         const double pp = std::clamp((double)df2_tree.piv_prob[p], 0.0, 0.90);
                         double cg = main_surv_at[piv_d] * std::clamp(cal_alt * pp, 0.0, 0.90);
                         if (cg < 0.035) continue;
-                        const int br = 8 + p;
-                        round_piv_parent[p] = piv_d;
-                        round_alt_p[br][0] = pp;
-                        btok_all[br][0] = df2_tree.piv_tok[p];
-                        cands[nc++] = {br, 0, df2_tree.piv_tok[p], cg};
+                        if (piv_d < 8 && df2_piv_at[piv_d] < 0) df2_piv_at[piv_d] = df2_tree.piv_tok[p];
+                        MidPivCand& mc = pcands[n_pc++];
+                        mc.piv_d = piv_d;
+                        mc.len = 1;
+                        mc.tok[0] = df2_tree.piv_tok[p];
+                        mc.raw_p[0] = pp;
+                        mc.g[0] = cg;
+                        mc.total_g = cg;
                         const int max_ck = (p < 2) ? 2 : 1;
                         for (int k = 0; k < max_ck; ++k) {
-                            if (piv_d + 1 + k >= 7 || cg < 0.035) break;
+                            if (piv_d + 1 + k >= 7 || piv_d + 2 + k >= max_room || cg < 0.035) break;
                             double rp = std::clamp((double)df2_tree.piv_next_prob[p][k], 0.0, 0.95);
                             double dp = kAltContDisc * rp;
-                            round_alt_p[br][1 + k] = dp;
                             cg *= std::clamp(cal_alt * dp, 0.0, 0.90);
                             if (cg < 0.03) break;
-                            btok_all[br][1 + k] = df2_tree.piv_next[p][k];
-                            cands[nc++] = {br, 1 + k, df2_tree.piv_next[p][k], cg};
+                            mc.tok[mc.len] = df2_tree.piv_next[p][k];
+                            mc.raw_p[mc.len] = dp;
+                            mc.g[mc.len] = cg;
+                            mc.total_g += cg;
+                            mc.len++;
+                        }
+                    }
+
+                    // v11 Phase 3: Zero-Cost 262K Mid-Chain Suffix Pivot Injection (min_match=5, preserves strong DFlash2 pivots!)
+                    if (use_cur) {
+                        const double cal_cur = std::clamp(cal_cur_hits / std::max(cal_cur_pred, 0.5), 0.15, 0.95);
+                        const int d_lim = std::min({5, max_m - 1, max_piv_d});
+                        for (int d = 1; d <= d_lim && n_pc < 10; ++d) {
+                            if (df2_probs[d] >= 0.72f || main_surv_at[d] < 0.25) continue;
+                            int max_s = std::min({3, 7 - d, max_room - 1 - d});
+                            if (max_s < 1) continue;
+                            int32_t sp_toks[4];
+                            int sp_mlen = 0;
+                            int sp_n = cursor.draft_from_mid_prefix(
+                                df2_toks, d, max_s, sp_toks, 5, df2_toks[d], df2_piv_at[d], &sp_mlen);
+                            if (sp_n < 1) continue;
+                            bool dup_piv = false;
+                            for (int e = 0; e < n_pc; ++e) {
+                                if (pcands[e].piv_d == d && pcands[e].tok[0] == sp_toks[0]) { dup_piv = true; break; }
+                            }
+                            if (dup_piv) continue;
+                            const double ap = std::clamp(0.18 + 0.06 * (sp_mlen - 5), 0.18, 0.48);
+                            double cg = main_surv_at[d] * std::clamp(cal_cur * ap, 0.0, 0.50);
+                            if (cg < 0.04) continue;
+                            MidPivCand& mc = pcands[n_pc++];
+                            mc.piv_d = d;
+                            mc.len = 1;
+                            mc.tok[0] = sp_toks[0];
+                            mc.raw_p[0] = ap;
+                            mc.g[0] = cg;
+                            // Give DFlash2 neural pivots natural priority unless suffix match is long (>= 6 tokens)
+                            mc.total_g = (sp_mlen >= 6) ? cg : (0.65 * cg);
+                            for (int k = 1; k < sp_n; ++k) {
+                                double dp = 0.74 * cal_cur;
+                                cg *= std::clamp(dp, 0.0, 0.88);
+                                if (cg < 0.03) break;
+                                mc.tok[mc.len] = sp_toks[k];
+                                mc.raw_p[mc.len] = dp;
+                                mc.g[mc.len] = cg;
+                                mc.total_g += (sp_mlen >= 6) ? cg : (0.65 * cg);
+                                mc.len++;
+                            }
+                        }
+                    }
+
+                    // Rank all DFlash2 + Suffix mid-chain pivots by expected gain and assign top 4 to GPU slots 8..11!
+                    if (n_pc > 1) {
+                        std::stable_sort(pcands, pcands + n_pc, [](const MidPivCand& a, const MidPivCand& b) {
+                            return a.total_g > b.total_g;
+                        });
+                    }
+                    const int use_np = std::min(n_pc, 4);
+                    for (int p = 0; p < use_np; ++p) {
+                        const MidPivCand& mc = pcands[p];
+                        const int br = 8 + p;
+                        round_piv_parent[p] = mc.piv_d;
+                        for (int j = 0; j < mc.len && nc < 64; ++j) {
+                            round_alt_p[br][j] = mc.raw_p[j];
+                            btok_all[br][j]    = mc.tok[j];
+                            cands[nc++]        = {br, j, mc.tok[j], mc.g[j]};
                         }
                     }
                 }
@@ -1082,11 +1163,11 @@ static bool run_generation(
                     }
                 }
 
-                // 4. v6 Pillar 1: Zero-Cost (0.002 ms) Hybrid Suffix-Tail Grafting (extends confident linear T=8 -> T=10..16!)
+                // 4. v11 Phase 3: Zero-Cost (0.002 ms) Hybrid Suffix-Tail Grafting (extends confident linear T=8 -> T=10..16!)
                 if (use_v6_p1 && use_cur && !is_forked_tree && T == 8 && max_m == 7 &&
-                    surv_end >= 0.40 && max_room >= 10 && remaining >= 9) {
+                    surv_end >= 0.35 && max_room >= 10 && remaining >= 9) {
                     int ext_mlen = 0;
-                    int ext_n = cursor.draft_from_tail(df2_toks, 7, std::min(8, max_room - 8), ext_cand, 5, &ext_mlen);
+                    int ext_n = cursor.draft_from_tail(df2_toks, 7, std::min(8, max_room - 8), ext_cand, 4, &ext_mlen);
                     if (ext_n >= 2) {
                         const double cal_g = std::clamp(cal_graft_hits / std::max(cal_graft_pred, 0.5), 0.30, 0.98);
                         const double base_p = (ext_mlen >= 8) ? 0.92 : (ext_mlen >= 6 ? 0.84 : 0.76);

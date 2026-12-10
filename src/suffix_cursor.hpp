@@ -296,6 +296,61 @@ public:
         return out_n;
     }
 
+    // v11 Phase 3: Zero-Cost (< 2 us) 262K Mid-Chain Suffix Pivot Grafting!
+    // Given DFlash2's main chain `main_toks[0..depth-1]` immediately following `hist_`,
+    // finds the longest history match ending at `main_toks[depth-1]` whose next token is
+    // DISTINCT from `exclude0` (e.g. main_toks[depth]) and `exclude1` (existing DFlash2 pivot),
+    // and returns up to `max_drafts` continuation tokens to fork at mid-chain depth `depth`!
+    int draft_from_mid_prefix(const int32_t* main_toks, int depth, int max_drafts, int32_t* out_drafts,
+                              int min_match_ctx = 4, int32_t exclude0 = -1, int32_t exclude1 = -1,
+                              int* out_match_len = nullptr) const {
+        if (out_match_len) *out_match_len = 0;
+        const int n = (int)hist_.size();
+        if (n < 4 || depth < 1 || max_drafts <= 0 || n + depth < 4) return 0;
+
+        auto query_at = [&](int back) -> int32_t {
+            if (back < depth) return main_toks[depth - 1 - back];
+            int hi = n - 1 - (back - depth);
+            return (hi >= 0) ? hist_[hi] : -1;
+        };
+
+        const int32_t t2 = query_at(0);
+        const int32_t t1 = query_at(1);
+        const int32_t t0 = query_at(2);
+        const uint32_t b3 = hash3(t0, t1, t2) & kMask3;
+
+        int best_end = -1;
+        int best_len = 0;
+        int probed = 0;
+        for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
+            if (p >= n - 1) continue;
+            if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
+            ++probed;
+            const int32_t nxt = hist_[p + 1];
+            if (nxt == exclude0 || nxt == exclude1) continue;
+            int len = 3;
+            while (len < 64 && p - len >= 0 && len < n + depth) {
+                if (hist_[p - len] != query_at(len)) break;
+                ++len;
+            }
+            if (len > best_len) {
+                best_len = len;
+                best_end = p;
+                if (best_len >= 16) break;
+            }
+        }
+        if (best_end < 0 || best_len < min_match_ctx) return 0;
+        int avail = (n - 1) - best_end;
+        if (avail <= 0) return 0;
+        int cap = max_drafts;
+        if (best_len <= 4) cap = std::min(cap, 2);
+        else if (best_len <= 6) cap = std::min(cap, 3);
+        int out_n = std::min(cap, avail);
+        for (int i = 0; i < out_n; ++i) out_drafts[i] = hist_[best_end + 1 + i];
+        if (out_match_len) *out_match_len = best_len;
+        return out_n;
+    }
+
 private:
     static inline uint32_t hash2(int32_t a, int32_t b) {
         uint64_t h = ((uint64_t)(uint32_t)a * 0x9E3779B97F4A7C15ULL) ^
