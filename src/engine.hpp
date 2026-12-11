@@ -41,7 +41,7 @@ struct EngineConfig {
     float moe_drop_w = 0.0f;  // optional per-token min normalized weight cutoff for ranks 4..top_k-1 (0=off)
     bool use_graphs = true;
     int max_spec_T = 8;       // captured verify widths 1..max_spec_T (up to 16)
-    int prefill_chunk = 1024; // v11 Phase 1: Full-T=1024 MoE+QSA Prefill (4x less PCIe DMA & 2x MoE reuse, auto-512/256/128 if VRAM tight!)
+    int prefill_chunk = 1088; // v13 Phase 2B: 68-SM Exact-Wave 1088t (68x16=136 QSA CTAs = 2.000 waves, 0 idle SMs!)
     int coop_hc_mode = 1;     // v7 Pillar 2: 0=off, 1=T1..3 (optimal default!), 2=T1..16, 3=T4..16
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
@@ -256,8 +256,8 @@ private:
     static constexpr int QSA_ROT = 64;
     static constexpr float ROPE_THETA = 10000000.0f;
     static constexpr int MAX_T = 16;
-    static constexpr int PREFILL_T = 1024;
-    static constexpr int PREFILL_SUB_T = 512; // v12 Phase 1: 2x512 GDN/PLE (76.6 MiB <= 77.1 MiB QSA union -> 0 extra VRAM, 2x less GDN W & state reloads!)
+    static constexpr int PREFILL_T = 1088;     // v13: 68 SMs x 16 = 1088 (17x64 -> exact 2.000 QSA waves on TU102!)
+    static constexpr int PREFILL_SUB_T = 576;  // 576 + 512 = 1088 (optimal GDN_proj tile & -19 MiB VRAM!)
 
     EngineConfig cfg_;
     PleRamTable ple_ram_;
@@ -397,6 +397,9 @@ private:
     int32_t* h_pf_pos0_pin_    = nullptr; // [2]
     cudaEvent_t ev_pf_h2d_[2]  = {};
     cudaGraphExec_t graph_pf_[2] = {}; // [0]=no_taps, [1]=with_taps for chunk==pf_cap_T_
+    cudaGraphExec_t graph_pf_seg_[2][N_QSA + 1] = {}; // v13 Phase 2D: 11-segment Tiered 262K Prefill Graphs!
+    bool graph_pf_seg_ready_[2] = {};
+    bool graph_pf_seg_tried_[2] = {};
     float* pf_x0_       = nullptr;
     float* pf_ple_emb_  = nullptr;
     float* pf_R_        = nullptr;
@@ -407,6 +410,7 @@ private:
     float* pf_ple_kv_   = nullptr;
     float* pf_ple_gated_= nullptr;
     float* pf_ple_normg_= nullptr;
+    float* pf_gdn_ab_   = nullptr; // [cap_T, 64] non-aliased GDN alpha/beta precomp inside GDN union!
     float* pf_gdn_qkvz_ = nullptr;
     float* pf_gdn_qkv_  = nullptr;
     float* pf_gdn_gate_ = nullptr;
@@ -432,12 +436,14 @@ private:
     MoeGroupPlan pf_moe_plan_;
     bool ensure_prefill_slab();
     bool ensure_graph_pf(bool need_taps, std::string& err);
+    bool ensure_graph_pf_seg(bool need_taps, std::string& err);
+    void launch_prefill_tiered_graphed(int T, bool need_taps, cudaStream_t st, int pos0_val, bool is_last_chunk);
     void run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
                                 const float* q_rot, const float* qkv_all,
                                 const int32_t* pos_ptr,
                                 float* qsa_scr, float* qsa_out, QuantAct& out_act4096,
                                 cudaStream_t st, bool warm_lru = false, int prestaged_batches = 0);
-    void record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val = 0, bool is_last_chunk = false);
+    void record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val = 0, bool is_last_chunk = false, int seg_idx = -1);
 
     cudaStream_t s_ = nullptr;
     cudaStream_t s_sh_ = nullptr; // secondary stream for overlapping async Commit Graph with next round's DFlash2!
@@ -480,9 +486,42 @@ private:
     int pos_ = 0;
     int32_t ple_ctx_[2] = {-1, -1};
 
+    struct StageEvTimer {
+        static constexpr int kNStages = 14;
+        std::vector<cudaEvent_t> evs;
+        std::vector<int>         stage_id;
+        int                      cur = 0;
+        void init(int cap) {
+            evs.resize(cap * 2);
+            stage_id.reserve(cap);
+            for (auto& e : evs) cudaEventCreate(&e);
+            cur = 0;
+        }
+        void destroy() {
+            for (auto& e : evs) cudaEventDestroy(e);
+            evs.clear(); stage_id.clear(); cur = 0;
+        }
+        void reset() { cur = 0; stage_id.clear(); }
+        int begin(int sid, cudaStream_t st) {
+            int id = cur++;
+            stage_id.push_back(sid);
+            cudaEventRecord(evs[id * 2], st);
+            return id;
+        }
+        void end(int id, cudaStream_t st) { cudaEventRecord(evs[id * 2 + 1], st); }
+        void sum_ms(double out[kNStages]) const {
+            for (int i = 0; i < kNStages; ++i) out[i] = 0.0;
+            for (int i = 0; i < cur; ++i) {
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, evs[i * 2], evs[i * 2 + 1]);
+                out[stage_id[i]] += ms;
+            }
+        }
+    };
+
     void record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st,
                         uint32_t skip_mask = 0, bool allow_sparse = true, bool tiered_resolve = false,
-                        bool warm_lru = false, int seg_idx = -1);
+                        bool warm_lru = false, int seg_idx = -1, StageEvTimer* stimer = nullptr);
     void record_commit(cudaStream_t st);
     bool ensure_graph_t1(std::string& err);
     bool ensure_graph_t1_seg(std::string& err);

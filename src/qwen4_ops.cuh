@@ -72,7 +72,7 @@ void op_gdn_preprocess(const float* d_qkvz, const half* d_w_ab, const float* d_m
                        const float* d_conv_w, const float* d_dt_bias, const float* d_ssm_a,
                        float* d_conv_hist, float* d_qkv_out, float* d_gate_out, float* d_beta_out,
                        int T, int D, int h_k, int h_v, int S, float eps, bool commit_hist, cudaStream_t s,
-                       const int32_t* d_tree_parent = nullptr);
+                       const int32_t* d_tree_parent = nullptr, const float* d_ab_precomp = nullptr);
 
 //    Fuses: DeltaNet recurrence (steps t=0..T-1 IN REGISTERS!) + RMSNorm(o, ssm_norm) * sigmoid(z)
 //           + quantize y_gdn[T, 4096] directly into QuantAct!

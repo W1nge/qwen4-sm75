@@ -76,7 +76,8 @@ void router_topk_fused_sm75(const Sm75Matrix& W_router_sh, const float* d_mixed,
                             const QuantAct* act_x_opt = nullptr,
                             CpuMoeMailbox* d_cpu_mb = nullptr,
                             GpuCpuSync* d_cpu_sync = nullptr,
-                            int layer = 0, int D = 0);
+                            int layer = 0, int D = 0,
+                            float* d_split = nullptr);
 
 // Fused Target LM Head + Online Argmax + optional SpecAccept / TreeWalk (ZERO d_logits_ VRAM write/read!)
 void sm75_matmul_argmax(const Sm75Matrix& W_lm, const QuantAct& act,

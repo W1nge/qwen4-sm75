@@ -208,6 +208,12 @@ void TieredKvManager::touch_chunks_for_profile(int n_blks) {
                  n_chunks, n_pin, n_pag, pinned_bytes_ / 1073741824.0, host_ram_bytes_ / 1073741824.0);
 }
 
+void TieredKvManager::prealloc_chunk_for_block(int blk) {
+    if (!ready_ || blk < 0 || blk >= max_blks_) return;
+    const int c_idx = blk >> 8;
+    for (int qi = 0; qi < kNLayers; ++qi) ensure_chunk(qi, c_idx);
+}
+
 void TieredKvManager::record_dma_event(int buf_idx) {
     cudaEventRecord(ev_dma_[buf_idx & 1], s_dma_);
 }

@@ -131,6 +131,7 @@ public:
     uint64_t stat_dma_misses() const { return stat_misses_; }
     uint64_t stat_dma_bytes() const { return stat_dma_bytes_; }
     void touch_chunks_for_profile(int n_blks);
+    void prealloc_chunk_for_block(int blk);
 
 private:
     struct HostChunk {

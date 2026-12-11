@@ -470,22 +470,22 @@ static bool run_generation(
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
 
-    // Online MoE-cost-aware expected-throughput adaptive T* state (calibrated to measured SM75 V12 hardware curve!)
-    double ema_draft = 1.05;
+    // Online MoE-cost-aware expected-throughput adaptive T* state (calibrated to measured SM75 V13 hardware curve!)
+    double ema_draft = 0.95;
     double ema_ver[17] = {
-        0.0, 7.15, 8.20, 9.15, 10.07, 10.85, 11.60, 12.30, 12.97,
-        13.60, 14.20, 14.80, 15.35, 15.90, 16.45, 16.95, 17.45
+        0.0, 7.05, 8.05, 8.98, 9.87, 10.56, 11.22, 11.86, 12.50,
+        13.10, 13.68, 14.25, 14.80, 15.35, 15.88, 16.40, 16.90
     };
     if (speed_tier >= 2) {
         const double cv[17] = {
-            0.0, 5.40, 6.00, 6.60, 7.16, 7.68, 8.20, 8.70, 9.20,
-            9.70, 10.18, 10.65, 11.12, 11.58, 12.04, 12.50, 12.95
+            0.0, 5.30, 5.88, 6.45, 7.00, 7.46, 7.92, 8.37, 8.82,
+            9.27, 9.72, 10.16, 10.60, 11.04, 11.48, 11.92, 12.35
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = cv[i];
     } else if (speed_tier == 1) {
         const double tv[17] = {
-            0.0, 5.75, 6.50, 7.20, 7.85, 8.50, 9.15, 9.80, 10.45,
-            11.15, 11.75, 12.30, 12.85, 13.35, 13.85, 14.35, 14.85
+            0.0, 5.65, 6.38, 7.06, 7.68, 8.28, 8.88, 9.48, 10.08,
+            10.72, 11.30, 11.85, 12.40, 12.90, 13.40, 13.90, 14.40
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = tv[i];
     }
@@ -522,13 +522,13 @@ static bool run_generation(
     // ========================================================================
     if (!greedy_fast) {
         // Static deterministic latency curve so same seed -> 100% reproducible tokens (0 wall-clock jitter!)
-        const double st_draft_ms = 1.25;
-        double st_ver_ms[9] = {0.0, 7.40, 8.45, 9.40, 10.30, 11.00, 11.70, 12.40, 13.10};
+        const double st_draft_ms = 1.15;
+        double st_ver_ms[9] = {0.0, 7.25, 8.25, 9.18, 10.05, 10.72, 11.38, 12.02, 12.65};
         if (speed_tier >= 2) {
-            const double cv[9] = {0.0, 5.95, 6.70, 7.35, 7.95, 8.55, 9.15, 9.75, 10.35};
+            const double cv[9] = {0.0, 5.65, 6.30, 6.90, 7.45, 7.95, 8.45, 8.95, 9.45};
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] = cv[i];
         } else if (speed_tier == 1) {
-            const double tv[9] = {0.0, 6.20, 7.05, 7.80, 8.50, 9.20, 9.90, 10.60, 11.30};
+            const double tv[9] = {0.0, 6.00, 6.80, 7.50, 8.15, 8.80, 9.45, 10.10, 10.75};
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] = tv[i];
         }
         Top128Row srows[16];
@@ -1895,7 +1895,6 @@ int main(int argc, char** argv) {
                 int32_t wtoks[Dflash2Sm75::kDrafts];
                 float   wprobs[Dflash2Sm75::kDrafts];
                 for (int nc = 0; nc <= 16; ++nc) {
-                    if (tight_vram && nc > 8 && nc != 16) continue;
                     df2.draft_round(eng.d_taps_packed(), nc, 0, nt, 0, wtoks, wprobs);
                 }
             }
