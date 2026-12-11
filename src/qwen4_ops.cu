@@ -49,7 +49,7 @@ __device__ __forceinline__ void warp_quantize_32(
     if (lane == 0) ds[(size_t)t * nblk + b] = make_float2(d, d * (float)qsum);
     q_dp[(size_t)t * K + b * 32 + lane] = q8;
 
-    if (write_tc) {
+    if (write_tc && q_tc != nullptr) {
         uint32_t b0 = (uint32_t)(uint8_t)q8;
         uint32_t b1 = (uint32_t)(uint8_t)__shfl_down_sync(0xFFFFFFFFu, (int)q8, 1);
         uint32_t b2 = (uint32_t)(uint8_t)__shfl_down_sync(0xFFFFFFFFu, (int)q8, 2);

@@ -57,7 +57,14 @@ bool hc_mega_sm75(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
                   float* d_xn, QuantAct& act_hd,
                   float* d_inj_opt, float* d_mixed, QuantAct* act_d_opt,
                   float* d_split, int32_t* d_bar_state,
-                  int T, int D, cudaStream_t stream, bool fwht_d = false);
+                  int T, int D, cudaStream_t stream, bool fwht_d = false,
+                  const Sm75Matrix* W_router_sh_opt = nullptr,
+                  float* d_rlogits = nullptr, int32_t* d_topk_ids = nullptr,
+                  float* d_topk_w = nullptr, float* d_sh_gate = nullptr,
+                  int n_exp = 0, int top_k = 0, float drop_w = 0.0f,
+                  const uint8_t* d_exp_is_cold_layer = nullptr,
+                  CpuMoeMailbox* d_cpu_mb = nullptr,
+                  GpuCpuSync* d_cpu_sync = nullptr, int cpu_layer = 0);
 
 // Fused Router FP16 GEMV + Top-K (4..8) + optional min-weight drop + SharedGate + Group-Build (ZERO spin-wait!)
 // Optional fused T=1 CPU cold-expert mailbox kick eliminates all 40 k_moe_cpu_kick_t1 Graph nodes!

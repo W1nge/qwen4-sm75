@@ -793,7 +793,8 @@ static bool run_generation(
             bool c_sticky = false;
             if (!use_df2) {
                 int c_n = cursor.draft(max_c, cand, 2, &c_mlen, &c_sticky);
-                if (c_n >= 15 && max_room >= 16) T = 16;
+                const bool pb_tiered = eng.needs_tiered_resolve();
+                if (c_n >= 15 && max_room >= 16 && !pb_tiered) T = 16;
                 else if (c_n >= 7 && max_room >= 8) T = 8;
                 else if (c_n >= 3 && max_room >= 4) T = 4;
                 if (T >= 4) {
@@ -807,7 +808,8 @@ static bool run_generation(
                 // Legacy v5 exclusive cursor behavior (kept for zero-drift A/B!)
                 int min_m = (anchor_pos >= 1536 ? 6 : 5);
                 int c_n = cursor.draft(max_c, cand, min_m, &c_mlen, &c_sticky);
-                if (c_n >= 15 && max_room >= 16) T = 16;
+                const bool pb_tiered = eng.needs_tiered_resolve();
+                if (c_n >= 15 && max_room >= 16 && !pb_tiered) T = 16;
                 else if (c_n >= 7 && max_room >= 8) T = 8;
                 else if (c_n >= 3 && max_room >= 4) T = 4;
                 if (T >= 4) {
@@ -833,7 +835,8 @@ static bool run_generation(
                     (c_mlen >= strong_m && c_n >= 7 && cal_cur >= 0.45) ||
                     (c_mlen >= strong_m + 2 && c_n >= 4 && cal_cur >= 0.40);
                 if (take_cursor_first) {
-                    if (c_n >= 15 && (c_sticky || c_mlen >= 8) && max_room >= 16 && cal_cur >= 0.55) T = 16;
+                    const bool pb_tiered = eng.needs_tiered_resolve();
+                    if (c_n >= 15 && (c_sticky || c_mlen >= 8) && max_room >= 16 && cal_cur >= 0.55 && !pb_tiered) T = 16;
                     else if (c_n >= 7 && max_room >= 8) T = 8;
                     else if (c_n >= 3 && max_room >= 4) T = 4;
                     if (T >= 4) {
@@ -874,8 +877,9 @@ static bool run_generation(
             const bool cap_dense_long = (anchor_pos >= 32768 && eng.config().qsa_sparse_k == 0);
             const bool cap_cold_uva   = (eng.config().cold_exp_ram_pct > 0 && !eng.config().cpu_cold_moe);
             const bool cap_cold_cpu   = (eng.config().cold_exp_ram_pct > 0 && eng.config().cpu_cold_moe);
+            const bool pb_tiered      = eng.needs_tiered_resolve();
             const int lin_lim  = std::min({draft_cap, cap_cold_uva ? 6 : 8, max_room});
-            const int tree_lim = (use_v6_p1 && !cap_dense_long && !cap_cold_uva && !cap_cold_cpu) ? std::min(16, max_room) : lin_lim;
+            const int tree_lim = (use_v6_p1 && !cap_dense_long && !cap_cold_uva && !cap_cold_cpu && !pb_tiered) ? std::min(16, max_room) : lin_lim;
             if (draft_conf > 0.0f && use_tree && lin_lim >= 2) {
                 const double cal_main = std::clamp(cal_hits / std::max(cal_pred, 0.5), 0.45, 1.05);
                 const double cal_alt  = std::clamp(cal_alt_hits / std::max(cal_alt_pred, 0.5), 0.30, std::min(0.95, cal_main));
@@ -885,8 +889,9 @@ static bool run_generation(
                 int nc = 0;
 
                 const bool lean_graphs = eng.is_tiered_kv();
-                auto allowed_T = [lean_graphs](int t) -> bool {
-                    if (lean_graphs) return (t == 2 || t == 4 || t == 6 || t == 8 || t == 16);
+                auto allowed_T = [lean_graphs, pb_tiered](int t) -> bool {
+                    if (pb_tiered) return (t == 4 || t == 8);
+                    if (lean_graphs) return (t == 2 || t == 4 || t == 8 || t == 16);
                     return (t >= 2 && t <= 8) || (t == 10 || t == 12 || t == 14 || t == 16);
                 };
 
@@ -1245,7 +1250,7 @@ static bool run_generation(
                     surv *= pk;
                     e_acc += surv;
                     int cand_T = k + 1;
-                    if (eng.is_tiered_kv() && !(cand_T == 2 || cand_T == 4 || cand_T == 6 || cand_T == 8 || cand_T == 16)) continue;
+                    if (eng.is_tiered_kv() && (pb_tiered ? !(cand_T == 4 || cand_T == 8) : !(cand_T == 2 || cand_T == 4 || cand_T == 8 || cand_T == 16))) continue;
                     double rate = e_acc / (ema_draft + ema_ver[cand_T]);
                     if (rate > best_rate) {
                         best_rate = rate;
@@ -1877,10 +1882,13 @@ int main(int argc, char** argv) {
             size_t vf_w = 0, vt_w = 0;
             cudaMemGetInfo(&vf_w, &vt_w);
             const bool tight_vram = (vf_w < 2048ULL * 1024ULL * 1024ULL);
-            std::vector<int> warm_ts = tight_vram ? std::vector<int>{2, 4, 6, 8, 16}
+            std::vector<int> warm_ts = tight_vram ? std::vector<int>{2, 4, 8, 16}
                                                   : std::vector<int>{2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
             for (int wt : warm_ts) {
                 eng.verify_window(dummy, wt, kp, nt);
+            }
+            if (eng.is_tiered_kv()) {
+                eng.warmup_tiered_seg_graphs();
             }
             if (df2.is_ready()) {
                 int32_t wtoks[Dflash2Sm75::kDrafts];

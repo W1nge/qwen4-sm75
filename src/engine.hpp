@@ -206,6 +206,11 @@ public:
     int pos() const { return pos_; }
     int max_ctx() const { return cfg_.max_ctx; }
     bool is_tiered_kv() const { return tiered_kv_.is_ready(); }
+    void warmup_tiered_seg_graphs();
+    bool needs_tiered_resolve() const {
+        static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
+        return tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
+    }
     int kv_cap_toks() const { return tiered_kv_.is_ready() ? tiered_kv_.pool_toks() : cfg_.max_ctx; }
     int tiered_ring() const { return tiered_kv_.is_ready() ? TieredKvManager::kLocalRing : 0; }
     const TieredKvManager& tiered_kv() const { return tiered_kv_; }
@@ -446,6 +451,9 @@ private:
     bool graph_t1_seg_ready_ = false;
     bool graph_t1_seg_tried_ = false;
     cudaGraphExec_t graph_ver_[MAX_T + 1] = {};
+    cudaGraphExec_t graph_ver_seg_[MAX_T + 1][N_QSA + 1] = {};
+    bool graph_ver_seg_ready_[MAX_T + 1] = {};
+    bool graph_ver_seg_tried_[MAX_T + 1] = {};
     cudaGraphExec_t graph_com_ = nullptr;
 
     // v8 Pillar 5: Lazy stochastic sampling slab & captured full-logits CUDA Graphs (0 bytes in greedy mode!)
@@ -478,6 +486,7 @@ private:
     void record_commit(cudaStream_t st);
     bool ensure_graph_t1(std::string& err);
     bool ensure_graph_t1_seg(std::string& err);
+    bool ensure_graph_ver_seg(int T, std::string& err);
     bool ensure_graph_spec(int T, std::string& err);
 };
 

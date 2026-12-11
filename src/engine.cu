@@ -132,6 +132,11 @@ void Qwen4Sm75Engine::destroy() {
     }
     for (int i = 0; i <= MAX_T; ++i) {
         if (graph_ver_[i]) { cudaGraphExecDestroy(graph_ver_[i]); graph_ver_[i] = nullptr; }
+        for (int s = 0; s <= N_QSA; ++s) {
+            if (graph_ver_seg_[i][s]) { cudaGraphExecDestroy(graph_ver_seg_[i][s]); graph_ver_seg_[i][s] = nullptr; }
+        }
+        graph_ver_seg_ready_[i] = false;
+        graph_ver_seg_tried_[i] = false;
         if (graph_ver_samp_[i]) { cudaGraphExecDestroy(graph_ver_samp_[i]); graph_ver_samp_[i] = nullptr; }
     }
     if (graph_com_) { cudaGraphExecDestroy(graph_com_); graph_com_ = nullptr; }
@@ -259,9 +264,20 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     if (!embed_ram_.init(gf, err)) return false;
     std::fprintf(stderr, "[qwen4-sm75] token_embd in RAM: %.1f MiB\n", embed_ram_.bytes() / 1048576.0);
 
-    // 3. Load PLE 10.73 GiB table into RAM (ZERO NVMe stalls!)
+    // 3. v12 Phase 3D: Launch PLE 10.73 GiB NVMe->RAM load CONCURRENTLY with .sm75cache GPU streaming!
+    //    PleRamTable::init only reads immutable in-memory KV maps from `gf` (zero file I/O on `gf`).
+    //    RAII guard guarantees safe thread join BEFORE `gf` goes out of scope on any early error return!
+    std::thread ple_thr;
+    bool ple_ok = true;
+    std::string ple_err;
+    struct PleJoiner {
+        std::thread& t;
+        ~PleJoiner() { if (t.joinable()) t.join(); }
+    } ple_joiner{ple_thr};
     if (!cfg_.ple_gguf.empty()) {
-        if (!ple_ram_.init(gf, cfg_.ple_gguf, cfg_.ple_in_ram, err)) return false;
+        ple_thr = std::thread([&]() {
+            ple_ok = ple_ram_.init(gf, cfg_.ple_gguf, cfg_.ple_in_ram, ple_err);
+        });
     }
 
     // 4. Build deterministic manifest for Dense, F32 vectors, and Heterogeneous MoE layers
@@ -1292,6 +1308,10 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
 
     reset();
 
+    // Join concurrent PLE RAM load thread before returning READY!
+    if (ple_thr.joinable()) ple_thr.join();
+    if (!ple_ok) { err = ple_err; return false; }
+
     size_t vfree1 = 0, vtot1 = 0;
     cudaMemGetInfo(&vfree1, &vtot1);
     double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -1521,20 +1541,39 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
             }
         }
 
-        run_hc_read(lw.hc_ffn, true, true, st, lw.fwht_gu);
-
         const int active_k = cfg_.layer_topk(l);
         const bool run_sh  = !(skip_mask & 32u);
         const bool run_moe = !(skip_mask & 64u);
         const bool fuse_cpu_t1_kick = (T == 1 && run_moe && cpu_moe_.ready() && !imat_cal_active_ && !(skip_mask & 16u));
-        if (!(skip_mask & 16u)) {
-            router_topk_fused_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
-                                   moe_plan_, d_bar_state_ + 9, T, N_EXP, active_k, st, cfg_.moe_drop_w,
-                                   fuse_cpu_t1_kick ? (d_exp_is_cold_ + (size_t)l * N_EXP) : nullptr,
-                                   fuse_cpu_t1_kick ? &act_d_ : nullptr,
-                                   fuse_cpu_t1_kick ? d_cpu_mb_ : nullptr,
-                                   fuse_cpu_t1_kick ? d_cpu_sync_ : nullptr,
-                                   l, D);
+        bool did_fused_router = false;
+        if (T == 1 && use_mega_hc && !(skip_mask & (1u | 16u)) && !imat_cal_active_) {
+            const float* d_R_opt  = hc_norm_done ? nullptr : d_R_;
+            const float* d_ss_opt = (!hc_norm_done && hc_ss_ready) ? d_hc_ss_part_ : nullptr;
+            const float* d_wn_opt = hc_norm_done ? nullptr : lw.hc_ffn.d_norm;
+            if (hc_mega_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_opt, d_ss_opt, d_wn_opt, EPS,
+                             d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
+                             1, D, st, lw.fwht_gu,
+                             &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                             N_EXP, active_k, cfg_.moe_drop_w,
+                             fuse_cpu_t1_kick ? (d_exp_is_cold_ + (size_t)l * N_EXP) : nullptr,
+                             fuse_cpu_t1_kick ? d_cpu_mb_ : nullptr,
+                             fuse_cpu_t1_kick ? d_cpu_sync_ : nullptr, l)) {
+                hc_norm_done = false;
+                hc_ss_ready  = false;
+                did_fused_router = true;
+            }
+        }
+        if (!did_fused_router) {
+            run_hc_read(lw.hc_ffn, true, true, st, lw.fwht_gu);
+            if (!(skip_mask & 16u)) {
+                router_topk_fused_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                       moe_plan_, d_bar_state_ + 9, T, N_EXP, active_k, st, cfg_.moe_drop_w,
+                                       fuse_cpu_t1_kick ? (d_exp_is_cold_ + (size_t)l * N_EXP) : nullptr,
+                                       fuse_cpu_t1_kick ? &act_d_ : nullptr,
+                                       fuse_cpu_t1_kick ? d_cpu_mb_ : nullptr,
+                                       fuse_cpu_t1_kick ? d_cpu_sync_ : nullptr,
+                                       l, D);
+            }
         }
         if (imat_cal_active_) {
             op_imat_accum_gu(d_mixed_, d_cal_h_gu_ + (size_t)l * D, T, D, st);
@@ -1713,6 +1752,56 @@ bool Qwen4Sm75Engine::ensure_graph_t1_seg(std::string& err) {
     return true;
 }
 
+bool Qwen4Sm75Engine::ensure_graph_ver_seg(int T, std::string& err) {
+    if (T < 2 || T > MAX_T) return false;
+    if (graph_ver_seg_ready_[T]) return true;
+    if (graph_ver_seg_tried_[T]) return false;
+    graph_ver_seg_tried_[T] = true;
+    size_t vf0 = 0, vt0 = 0;
+    cudaMemGetInfo(&vf0, &vt0);
+    if (vf0 < (180ULL << 20)) {
+        std::fprintf(stderr, "[qwen4-sm75] Skipping 11-seg T=%d Tiered Verify Graphs (only %.0f MiB free)\n", T, vf0 / 1048576.0);
+        return false;
+    }
+    size_t tot_nodes = 0;
+    for (int seg = 0; seg <= N_QSA; ++seg) {
+        CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture ver seg");
+        record_forward(T, false, true, true, s_, 0, true, true, false, seg);
+        cudaGraph_t g = nullptr;
+        CK_RET(cudaStreamEndCapture(s_, &g), "end capture ver seg");
+        size_t nn = 0;
+        cudaGraphGetNodes(g, nullptr, &nn);
+        tot_nodes += nn;
+        CK_RET(cudaGraphInstantiate(&graph_ver_seg_[T][seg], g, 0), "instantiate ver seg");
+        cudaGraphDestroy(g);
+        CK_RET(cudaGraphUpload(graph_ver_seg_[T][seg], s_), "upload ver seg");
+    }
+    CK_RET(cudaStreamSynchronize(s_), "sync ver seg upload");
+    size_t vf1 = 0, vt1 = 0;
+    cudaMemGetInfo(&vf1, &vt1);
+    graph_ver_seg_ready_[T] = true;
+    std::fprintf(stderr, "[qwen4-sm75] Captured v12 11-Segment T=%d Tiered Verify Graphs (%zu nodes | VRAM: %.0f -> %.0f MiB)\n",
+                 T, tot_nodes, vf0 / 1048576.0, vf1 / 1048576.0);
+    return true;
+}
+
+void Qwen4Sm75Engine::warmup_tiered_seg_graphs() {
+    if (!tiered_kv_.is_ready() || !cfg_.use_graphs) return;
+    std::string gerr;
+    // Capture & warm-launch 11-seg T=1, T=4, T=8 Tiered graphs ONCE during serve warmup (before reset())
+    // so first real long-context page boundary has 0 WDDM JIT/residency stutter (gt50 = 0)!
+    if (ensure_graph_t1_seg(gerr)) {
+        for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_t1_seg_[seg], s_);
+        cudaStreamSynchronize(s_);
+    }
+    for (int wt : {4, 8}) {
+        if (ensure_graph_ver_seg(wt, gerr)) {
+            for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_ver_seg_[wt][seg], s_);
+            cudaStreamSynchronize(s_);
+        }
+    }
+}
+
 bool Qwen4Sm75Engine::ensure_graph_spec(int T, std::string& err) {
     if (graph_ver_[T]) return true;
     // Capture Verify Graph
@@ -1763,7 +1852,7 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
         auto alloc_qa_in = [&](AllocCursor& ac, QuantAct& qa, int maxT, int maxK) {
             qa.max_T = maxT; qa.max_K = maxK;
             qa.q_dp = ac.take<int8_t>((size_t)maxT * maxK);
-            qa.q_tc = ac.take<int32_t>((size_t)((maxT + 7) / 8) * (maxK / 16) * 32);
+            qa.q_tc = nullptr; // v12 Phase 3C: HMMA prefill reads q_dp directly -> saves 18 MiB VRAM & dead q_tc writes!
             qa.ds   = ac.take<float2>((size_t)maxT * (maxK / 32));
         };
         alloc_qa_in(c, pf_act_hd_,   cap_T, HD);
@@ -1854,7 +1943,9 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
     // Prefer full-width pf_taps_packed_ (zero chunk-splitting, 0-diff parity & max 4K PP!), alias only if VRAM tight!
     for (int cand : {req_T, 1024, 512, 256, 128}) {
         if (cand > req_T || cand <= MAX_T) continue;
-        size_t guard = (cand >= 1024) ? (384ULL << 20)
+        // If 11-seg Tiered graphs are already pre-captured during serve warmup, 288 MiB post-slab headroom is ample!
+        const bool segs_pre = graph_ver_seg_ready_[8] && graph_t1_seg_ready_;
+        size_t guard = (cand >= 1024) ? ((segs_pre ? 288ULL : 384ULL) << 20)
                      : ((cand >= 512) ? (320ULL << 20)
                      : ((cand >= 256) ? (288ULL << 20) : (224ULL << 20)));
         for (bool al : {false, true}) {
@@ -2115,7 +2206,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         QuantAct s = qa;
         s.max_T = tc;
         s.q_dp  = qa.q_dp + (size_t)t0 * qa.max_K;
-        s.q_tc  = qa.q_tc + (size_t)(t0 >> 3) * (qa.max_K >> 4) * 32;
+        s.q_tc  = qa.q_tc ? (qa.q_tc + (size_t)(t0 >> 3) * (qa.max_K >> 4) * 32) : nullptr;
         s.ds    = qa.ds   + (size_t)t0 * (qa.max_K >> 5);
         return s;
     };
@@ -2521,6 +2612,21 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
         next_token = out_top128->ids[0];
     } else {
         next_token = h_meta_pin_[32];
+        // v12 Phase 3C: Pre-capture decode & Tiered 11-seg graphs before returning from prefill -> 0 first-token / first-page capture spikes!
+        if (cfg_.use_graphs && !imat_cal_active_) {
+            std::string gerr;
+            static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
+            const bool need_seg = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos);
+            if (on_chunk_taps == nullptr) {
+                if (!graph_t1_) ensure_graph_t1(gerr);
+                if (need_seg && !graph_t1_seg_tried_) ensure_graph_t1_seg(gerr);
+            } else {
+                if (!graph_ver_[8]) ensure_graph_spec(8, gerr);
+                if (!graph_ver_[4]) ensure_graph_spec(4, gerr);
+                if (need_seg && !graph_ver_seg_tried_[8]) ensure_graph_ver_seg(8, gerr);
+                if (need_seg && !graph_ver_seg_tried_[4]) ensure_graph_ver_seg(4, gerr);
+            }
+        }
     }
     if (prefill_ms) *prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
@@ -2649,6 +2755,19 @@ bool Qwen4Sm75Engine::verify_tree(const int32_t* draft_ids, const int32_t* paren
     const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_ver_[T], s_);
+    } else if (cfg_.use_graphs && need_tiered_res && ensure_graph_ver_seg(T, err)) {
+        for (int seg = 0; seg <= N_QSA; ++seg) {
+            cudaGraphLaunch(graph_ver_seg_[T][seg], s_);
+            if (seg < N_QSA) {
+                tiered_kv_.finish_gpu_try_resolve(
+                    seg, pos_,
+                    d_qsa_blk_list_    + (size_t)seg * QSA_NKV * 512,
+                    d_qsa_n_blks_      + (size_t)seg * QSA_NKV,
+                    d_qsa_slot_list_   + (size_t)seg * QSA_NKV * 512,
+                    d_qsa_slot_n_blks_ + (size_t)seg * QSA_NKV, s_);
+            }
+        }
+        tiered_last_page_ = pos_ >> 4;
     } else {
         record_forward(T, false, true, true, s_, 0, true, need_tiered_res);
         if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
@@ -2825,7 +2944,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         QuantAct s = qa;
         s.max_T = tc;
         s.q_dp  = qa.q_dp + (size_t)t0 * qa.max_K;
-        s.q_tc  = qa.q_tc + (size_t)(t0 >> 3) * (qa.max_K >> 4) * 32;
+        s.q_tc  = qa.q_tc ? (qa.q_tc + (size_t)(t0 >> 3) * (qa.max_K >> 4) * 32) : nullptr;
         s.ds    = qa.ds   + (size_t)t0 * (qa.max_K >> 5);
         return s;
     };
