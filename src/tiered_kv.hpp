@@ -130,6 +130,7 @@ public:
     uint64_t stat_dma_hits() const { return stat_hits_; }
     uint64_t stat_dma_misses() const { return stat_misses_; }
     uint64_t stat_dma_bytes() const { return stat_dma_bytes_; }
+    void touch_chunks_for_profile(int n_blks);
 
 private:
     struct HostChunk {
@@ -141,6 +142,7 @@ private:
     void copy_blk_h2d_locked(int qi, int blk_id, int gpu_slot);
 
     bool ready_ = false;
+    bool logged_pageable_fallback_ = false;
     int max_ctx_ = 0;
     int max_blks_ = 0;
     int pool_blks_ = 548;

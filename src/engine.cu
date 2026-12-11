@@ -1922,7 +1922,7 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
                                              const float* q_rot, const float* qkv_all,
                                              const int32_t* pos_ptr,
                                              float* qsa_scr, float* qsa_out, QuantAct& out_act4096,
-                                             cudaStream_t st, bool warm_lru) {
+                                             cudaStream_t st, bool warm_lru, int prestaged_batches) {
     const int pool_toks = tiered_kv_.pool_toks();
     const int tring     = TieredKvManager::kLocalRing;
     const int b_start   = sub_pos0 >> 6;
@@ -2012,33 +2012,54 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
             }
             has_past = true;
         } else {
-            // v10 Pillar 3A (Track I): 100% Exact Double-Buffered Streaming FlashAttention over ALL [0 .. past_blks)!
-            // Uses slots [36..291] (buf 0) and [292..547] (buf 1) overlapped 100% between Stream 1 H2D DMA & Stream 0 HMMA!
+            // v10 Pillar 3A / v12 Phase 2 (Track I): 100% Exact Double-Buffered Streaming FlashAttention over ALL [0 .. past_blks)!
+            // Uses slots [36..291] (buf 0) and [292..547] (buf 1) overlapped 100% between Stream 1 H2D DMA & Stream 0 IMMA+HMMA!
+            // When prestaged_batches >= 1 (up to 2), batch 0 (& batch 1) were already staged on s_dma_ 3 GDN layers (~22 ms) earlier!
             constexpr int kBatch = 256;
             const int slot_base[2] = { TieredKvManager::kDistStart, TieredKvManager::kDistStart + kBatch };
             const int n_batches = (past_blks + kBatch - 1) / kBatch;
 
-            // Pre-stage batch 0 on s_dma_ (strictly serialized on s_dma_ after all prior D2H flushes!)
-            tiered_kv_.stage_prefill_batch_h2d(qi, 0, std::min(kBatch, past_blks), slot_base[0], 0);
-            tiered_kv_.record_dma_event(0);
-
-            for (int bi = 0; bi < n_batches; ++bi) {
-                const int buf = bi & 1;
-                const int nb  = std::min(kBatch, past_blks - bi * kBatch);
-                if (bi + 1 < n_batches) {
-                    const int nbuf = buf ^ 1;
-                    const int n_nb = std::min(kBatch, past_blks - (bi + 1) * kBatch);
-                    if (bi >= 1) tiered_kv_.wait_comp_on_dma(nbuf);
-                    tiered_kv_.stage_prefill_batch_h2d(qi, (bi + 1) * kBatch, n_nb, slot_base[nbuf], nbuf);
-                    tiered_kv_.record_dma_event(nbuf);
+            if (prestaged_batches >= 1) {
+                for (int bi = 0; bi < n_batches; ++bi) {
+                    const int buf = bi & 1;
+                    const int nb  = std::min(kBatch, past_blks - bi * kBatch);
+                    tiered_kv_.wait_dma_on_compute(buf, st);
+                    op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                                               slot_base[buf], nb, /*pass_mode=*/0, /*accumulate=*/(bi > 0),
+                                               QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+                    tiered_kv_.record_comp_event(buf, st);
+                    if (bi + prestaged_batches < n_batches) {
+                        const int next_bi = bi + prestaged_batches;
+                        const int nbuf    = next_bi & 1;
+                        const int n_nb    = std::min(kBatch, past_blks - next_bi * kBatch);
+                        tiered_kv_.wait_comp_on_dma(nbuf);
+                        tiered_kv_.stage_prefill_batch_h2d(qi, next_bi * kBatch, n_nb, slot_base[nbuf], nbuf);
+                        tiered_kv_.record_dma_event(nbuf);
+                    }
                 }
-                tiered_kv_.wait_dma_on_compute(buf, st);
-                op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
-                                           slot_base[buf], nb, /*pass_mode=*/0, /*accumulate=*/(bi > 0),
-                                           QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
-                tiered_kv_.record_comp_event(buf, st);
+            } else {
+                // Fallback when called without lookahead pre-staging
+                tiered_kv_.stage_prefill_batch_h2d(qi, 0, std::min(kBatch, past_blks), slot_base[0], 0);
+                tiered_kv_.record_dma_event(0);
+
+                for (int bi = 0; bi < n_batches; ++bi) {
+                    const int buf = bi & 1;
+                    const int nb  = std::min(kBatch, past_blks - bi * kBatch);
+                    if (bi + 1 < n_batches) {
+                        const int nbuf = buf ^ 1;
+                        const int n_nb = std::min(kBatch, past_blks - (bi + 1) * kBatch);
+                        if (bi >= 1) tiered_kv_.wait_comp_on_dma(nbuf);
+                        tiered_kv_.stage_prefill_batch_h2d(qi, (bi + 1) * kBatch, n_nb, slot_base[nbuf], nbuf);
+                        tiered_kv_.record_dma_event(nbuf);
+                    }
+                    tiered_kv_.wait_dma_on_compute(buf, st);
+                    op_qsa_prefill_tiered_pass(q_rot, d_qsa_k_[qi], d_qsa_v_[qi], pool_toks, sub_pos0, tc,
+                                               slot_base[buf], nb, /*pass_mode=*/0, /*accumulate=*/(bi > 0),
+                                               QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
+                    tiered_kv_.record_comp_event(buf, st);
+                }
             }
-            // Ensure s_dma_ does not overwrite either pool half for a later layer before HMMA finishes reading it!
+            // Ensure s_dma_ does not overwrite either pool half for a later layer before IMMA+HMMA finishes reading it!
             tiered_kv_.wait_comp_on_dma(0);
             if (n_batches > 1) tiered_kv_.wait_comp_on_dma(1);
             has_past = true;
@@ -2099,8 +2120,29 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         return s;
     };
 
+    const int pf_past_blks = pos0_val >> 6;
+    const int pf_tail_b1   = (pos0_val + T - 1) >> 6;
+    const bool pf_track1_stream = tiered_kv_.is_ready() && (pf_past_blks > 0) &&
+                                  (pf_tail_b1 >= TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) &&
+                                  !(cfg_.pf_sparse_k > 0 && pf_past_blks > cfg_.pf_sparse_k + 34);
+    const int pf_n_batches = (pf_past_blks + 255) >> 8;
+    const int pf_prestage  = pf_track1_stream ? std::min(2, pf_n_batches) : 0;
+
     for (int l = 0; l < L; ++l) {
         const LayerWeights& lw = layers_[l];
+        // v12 Phase 2: Pre-stage batch 0 (& batch 1) for upcoming QSA layer qi = l/4 three GDN layers (~22 ms) ahead!
+        if (pf_prestage > 0 && (l & 3) == 0) {
+            const int qi_next = l >> 2;
+            constexpr int kBatch = 256;
+            tiered_kv_.stage_prefill_batch_h2d(qi_next, 0, std::min(kBatch, pf_past_blks),
+                                               TieredKvManager::kDistStart, 0);
+            tiered_kv_.record_dma_event(0);
+            if (pf_prestage >= 2) {
+                tiered_kv_.stage_prefill_batch_h2d(qi_next, kBatch, std::min(kBatch, pf_past_blks - kBatch),
+                                                   TieredKvManager::kDistStart + kBatch, 1);
+                tiered_kv_.record_dma_event(1);
+            }
+        }
         if (l == 1 && !cfg_.ple_gguf.empty()) {
             for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
                 const int tc = std::min(PREFILL_SUB_T, T - t0);
@@ -2164,7 +2206,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
                                        QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode, tring);
             if (tiered_kv_.is_ready()) {
                 run_qsa_prefill_tiered(qi, pos0_val, T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_,
-                                       pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, is_last_chunk);
+                                       pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, is_last_chunk, pf_prestage);
             } else {
                 op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_,
                                                T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
@@ -2752,9 +2794,18 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
     cudaMemcpyAsync(d_pos0_, h_meta_pin_, 16, cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(pf_x0_, h_pf_x0_pin_[0], (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(pf_ple_emb_, h_pf_ple_pin_[0], (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
-    // Warm up 2 full chunks
+    if (tiered_kv_.is_ready() && h_meta_pin_[0] > 0) {
+        tiered_kv_.touch_chunks_for_profile(h_meta_pin_[0] >> 6);
+    }
+    // Warm up 2 full chunks + time true un-synced chunk wall time
     for (int w = 0; w < 2; ++w) record_prefill_chunk(T, false, s_, h_meta_pin_[0]);
     cudaStreamSynchronize(s_);
+    auto tw0 = std::chrono::steady_clock::now();
+    record_prefill_chunk(T, false, s_, h_meta_pin_[0]);
+    cudaStreamSynchronize(s_);
+    double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+    std::fprintf(stderr, "[qwen4-sm75] Un-synced full chunk wall time (T=%d, pos=%d): %.2f ms = %.1f tok/s\n",
+                 T, h_meta_pin_[0], wall_ms, T * 1000.0 / std::max(wall_ms, 1e-3));
 
     cudaEvent_t ea, eb;
     cudaEventCreate(&ea); cudaEventCreate(&eb);
@@ -2779,10 +2830,30 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         return s;
     };
 
+    const int pf_past_blks = h_meta_pin_[0] >> 6;
+    const int pf_tail_b1   = (h_meta_pin_[0] + T - 1) >> 6;
+    const bool pf_track1_stream = tiered_kv_.is_ready() && (pf_past_blks > 0) &&
+                                  (pf_tail_b1 >= TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) &&
+                                  !(cfg_.pf_sparse_k > 0 && pf_past_blks > cfg_.pf_sparse_k + 34);
+    const int pf_n_batches = (pf_past_blks + 255) >> 8;
+    const int pf_prestage  = pf_track1_stream ? std::min(2, pf_n_batches) : 0;
+
     bool hc_norm_done = true;
     timed(t_hc, [&]() { op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, layers_[0].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, s_); });
     for (int l = 0; l < L; ++l) {
         const LayerWeights& lw = layers_[l];
+        if (pf_prestage > 0 && (l & 3) == 0) {
+            const int qi_next = l >> 2;
+            constexpr int kBatch = 256;
+            tiered_kv_.stage_prefill_batch_h2d(qi_next, 0, std::min(kBatch, pf_past_blks),
+                                               TieredKvManager::kDistStart, 0);
+            tiered_kv_.record_dma_event(0);
+            if (pf_prestage >= 2) {
+                tiered_kv_.stage_prefill_batch_h2d(qi_next, kBatch, std::min(kBatch, pf_past_blks - kBatch),
+                                                   TieredKvManager::kDistStart + kBatch, 1);
+                tiered_kv_.record_dma_event(1);
+            }
+        }
         if (l == 1 && !cfg_.ple_gguf.empty()) {
             timed(t_ple, [&]() {
                 for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
@@ -2827,7 +2898,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 if (tiered_kv_.is_ready()) tiered_kv_.wait_flush_done_on_compute(s_);
                 op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, cfg_.kv_qmode, tiered_ring());
                 if (tiered_kv_.is_ready()) {
-                    run_qsa_prefill_tiered(qi, h_meta_pin_[0], T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_);
+                    run_qsa_prefill_tiered(qi, h_meta_pin_[0], T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_, false, pf_prestage);
                 } else {
                     op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_, cfg_.kv_qmode);
                 }

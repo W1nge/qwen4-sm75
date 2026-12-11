@@ -431,7 +431,7 @@ private:
                                 const float* q_rot, const float* qkv_all,
                                 const int32_t* pos_ptr,
                                 float* qsa_scr, float* qsa_out, QuantAct& out_act4096,
-                                cudaStream_t st, bool warm_lru = false);
+                                cudaStream_t st, bool warm_lru = false, int prestaged_batches = 0);
     void record_prefill_chunk(int T, bool need_taps, cudaStream_t st, int pos0_val = 0, bool is_last_chunk = false);
 
     cudaStream_t s_ = nullptr;

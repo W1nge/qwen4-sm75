@@ -183,7 +183,29 @@ TieredKvManager::HostChunk* TieredKvManager::ensure_chunk(int qi, int c_idx) {
     hc.pinned = false;
     host_ram_bytes_ += kChunkBytes;
     n_chunks_alloc_++;
+    if (!logged_pageable_fallback_) {
+        logged_pageable_fallback_ = true;
+        std::fprintf(stderr, "[tiered-kv] NOTE: chunk (%d,%d) fell back to pageable RAM (pinned=%.2f GiB / cap=%.2f GiB, chunks=%d)\n",
+                     qi, c_idx, pinned_bytes_ / 1073741824.0, max_pinned_bytes_ / 1073741824.0, n_chunks_alloc_);
+    }
     return &hc;
+}
+
+void TieredKvManager::touch_chunks_for_profile(int n_blks) {
+    if (!ready_ || n_blks <= 0) return;
+    const int n_chunks = std::min(kMaxChunks, (n_blks + kChunkBlks - 1) / kChunkBlks);
+    int n_pin = 0, n_pag = 0;
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        for (int c = 0; c < n_chunks; ++c) {
+            HostChunk* hc = ensure_chunk(qi, c);
+            if (hc) {
+                if (hc->pinned) ++n_pin;
+                else            ++n_pag;
+            }
+        }
+    }
+    std::fprintf(stderr, "[tiered-kv] Profile touched %d chunks/layer (%d pinned, %d pageable | pinned=%.2f GiB / ram=%.2f GiB)\n",
+                 n_chunks, n_pin, n_pag, pinned_bytes_ / 1073741824.0, host_ram_bytes_ / 1073741824.0);
 }
 
 void TieredKvManager::record_dma_event(int buf_idx) {
@@ -224,21 +246,32 @@ bool TieredKvManager::flush_layer_blocks_d2h(int qi, int b_start, int b_end, cud
     wait_compute_on_dma(compute_stream);
     const uint8_t* dk = static_cast<const uint8_t*>(d_qsa_k_[qi]);
     const uint8_t* dv = static_cast<const uint8_t*>(d_qsa_v_[qi]);
-    for (int b = b_start; b < b_end; ++b) {
-        const int gslot = local_slot(b);
-        const int c_idx = b >> 8;
-        const int c_off = b & 255;
+    // v12 Phase 2: Coalesce contiguous (chunk, local_slot) runs -> 4..8 DMAs/layer instead of 64!
+    int b = b_start;
+    while (b < b_end) {
+        const int gslot0 = local_slot(b);
+        const int c_idx  = b >> 8;
+        const int c_off0 = b & 255;
+        int n = 1;
+        while (b + n < b_end &&
+               ((b + n) >> 8) == c_idx &&
+               local_slot(b + n) == gslot0 + n) {
+            ++n;
+        }
         HostChunk* hc = ensure_chunk(qi, c_idx);
         if (!hc) return false;
-        const size_t gpu_qs_off   = (size_t)gslot * kQsBlkBytes;
-        const size_t gpu_meta_off = gpu_meta_off_ + (size_t)gslot * kMetaBlkBytes;
-        const size_t h_qs_off     = (size_t)c_off * kQsBlkBytes;
-        const size_t h_meta_off   = (size_t)c_off * kMetaBlkBytes;
-        cudaMemcpyAsync(hc->ptr + kOffKQs   + h_qs_off,   dk + gpu_qs_off,   kQsBlkBytes,   cudaMemcpyDeviceToHost, s_dma_);
-        cudaMemcpyAsync(hc->ptr + kOffKMeta + h_meta_off, dk + gpu_meta_off, kMetaBlkBytes, cudaMemcpyDeviceToHost, s_dma_);
-        cudaMemcpyAsync(hc->ptr + kOffVQs   + h_qs_off,   dv + gpu_qs_off,   kQsBlkBytes,   cudaMemcpyDeviceToHost, s_dma_);
-        cudaMemcpyAsync(hc->ptr + kOffVMeta + h_meta_off, dv + gpu_meta_off, kMetaBlkBytes, cudaMemcpyDeviceToHost, s_dma_);
-        stat_dma_bytes_ += 2 * (kQsBlkBytes + kMetaBlkBytes);
+        const size_t qs_bytes     = (size_t)n * kQsBlkBytes;
+        const size_t meta_bytes   = (size_t)n * kMetaBlkBytes;
+        const size_t gpu_qs_off   = (size_t)gslot0 * kQsBlkBytes;
+        const size_t gpu_meta_off = gpu_meta_off_ + (size_t)gslot0 * kMetaBlkBytes;
+        const size_t h_qs_off     = (size_t)c_off0 * kQsBlkBytes;
+        const size_t h_meta_off   = (size_t)c_off0 * kMetaBlkBytes;
+        cudaMemcpyAsync(hc->ptr + kOffKQs   + h_qs_off,   dk + gpu_qs_off,   qs_bytes,   cudaMemcpyDeviceToHost, s_dma_);
+        cudaMemcpyAsync(hc->ptr + kOffKMeta + h_meta_off, dk + gpu_meta_off, meta_bytes, cudaMemcpyDeviceToHost, s_dma_);
+        cudaMemcpyAsync(hc->ptr + kOffVQs   + h_qs_off,   dv + gpu_qs_off,   qs_bytes,   cudaMemcpyDeviceToHost, s_dma_);
+        cudaMemcpyAsync(hc->ptr + kOffVMeta + h_meta_off, dv + gpu_meta_off, meta_bytes, cudaMemcpyDeviceToHost, s_dma_);
+        stat_dma_bytes_ += 2 * (qs_bytes + meta_bytes);
+        b += n;
     }
     flush_pending_ = true;
     return true;
