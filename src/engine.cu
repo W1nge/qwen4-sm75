@@ -1832,7 +1832,13 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             pf_moe_plan_.pair_slot = u.take<int32_t>(max_p);
             pf_moe_plan_.dn_x_dp   = u.take<int8_t>((size_t)max_p * I_MOE);
             pf_moe_plan_.dn_x_ds   = u.take<float2>((size_t)max_p * (I_MOE / 32));
-            pf_moe_plan_.dn_out    = u.take<float>((size_t)max_p * D);
+            if (!cpu_moe_.ready()) {
+                pf_moe_plan_.dn_out   = nullptr;
+                pf_moe_plan_.dn_out_h = u.take<half>((size_t)max_p * D); // v12 Phase 1: FP16 dn_out (-32 MiB VRAM, -2.68 GB R/W!)
+            } else {
+                pf_moe_plan_.dn_out   = u.take<float>((size_t)max_p * D);
+                pf_moe_plan_.dn_out_h = nullptr;
+            }
             if (u.pos > union_end) union_end = u.pos;
         }
         c.pos = union_end;
@@ -2208,13 +2214,24 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         }
         const bool fuse_next_norm = (l + 1 < L) && !(l == 0 && !cfg_.ple_gguf.empty());
         if (fuse_next_norm) {
-            op_moe_combine_inject_norm_quant_f16xn(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_,
-                                                   layers_[l + 1].hc_attn.d_norm, pf_xn_h_, pf_act_hd_,
-                                                   T, D, HC, active_k, 1, EPS, st);
+            if (pf_moe_plan_.dn_out_h) {
+                op_moe_combine_inject_norm_quant_f16xn_f16dn(pf_R_, pf_moe_plan_.dn_out_h, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_,
+                                                             layers_[l + 1].hc_attn.d_norm, pf_xn_h_, pf_act_hd_,
+                                                             T, D, HC, active_k, 1, EPS, st);
+            } else {
+                op_moe_combine_inject_norm_quant_f16xn(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_,
+                                                       layers_[l + 1].hc_attn.d_norm, pf_xn_h_, pf_act_hd_,
+                                                       T, D, HC, active_k, 1, EPS, st);
+            }
             hc_norm_done = true;
         } else {
-            op_moe_combine_inject(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_,
-                                  T, D, HC, active_k, 1, st, nullptr);
+            if (pf_moe_plan_.dn_out_h) {
+                op_moe_combine_inject_f16dn(pf_R_, pf_moe_plan_.dn_out_h, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_,
+                                            T, D, HC, active_k, 1, st);
+            } else {
+                op_moe_combine_inject(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_,
+                                      T, D, HC, active_k, 1, st, nullptr);
+            }
             hc_norm_done = false;
         }
     }
@@ -2847,10 +2864,22 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         });
         const bool fuse_next_norm = (l + 1 < L) && !(l == 0 && !cfg_.ple_gguf.empty());
         if (fuse_next_norm) {
-            timed(t_comb, [&]() { op_moe_combine_inject_norm_quant_f16xn(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_, layers_[l + 1].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, HC, active_k, 1, EPS, s_); });
+            timed(t_comb, [&]() {
+                if (pf_moe_plan_.dn_out_h) {
+                    op_moe_combine_inject_norm_quant_f16xn_f16dn(pf_R_, pf_moe_plan_.dn_out_h, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_, layers_[l + 1].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, HC, active_k, 1, EPS, s_);
+                } else {
+                    op_moe_combine_inject_norm_quant_f16xn(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_, layers_[l + 1].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, HC, active_k, 1, EPS, s_);
+                }
+            });
             hc_norm_done = true;
         } else {
-            timed(t_comb, [&]() { op_moe_combine_inject(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_, T, D, HC, active_k, 1, s_, nullptr); });
+            timed(t_comb, [&]() {
+                if (pf_moe_plan_.dn_out_h) {
+                    op_moe_combine_inject_f16dn(pf_R_, pf_moe_plan_.dn_out_h, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_, T, D, HC, active_k, 1, s_);
+                } else {
+                    op_moe_combine_inject(pf_R_, pf_moe_plan_.dn_out, pf_topk_w_, pf_sh_y_, pf_sh_gate_, pf_inj_, T, D, HC, active_k, 1, s_, nullptr);
+                }
+            });
             hc_norm_done = false;
         }
     }

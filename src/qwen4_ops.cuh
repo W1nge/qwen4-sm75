@@ -227,6 +227,9 @@ void op_moe_combine_inject(float* d_R, const float* d_dn_out, const float* d_top
                            const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
                            int T, int D, int HC, int top_k, int sh_SK, cudaStream_t s,
                            float* d_hc_ss_part = nullptr);
+void op_moe_combine_inject_f16dn(float* d_R, const half* d_dn_out_h, const float* d_topk_w,
+                                 const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
+                                 int T, int D, int HC, int top_k, int sh_SK, cudaStream_t s);
 void op_moe_combine_inject_norm_quant(float* d_R, const float* d_dn_out, const float* d_topk_w,
                                       const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
                                       const float* d_wnorm, float* d_xn, QuantAct& act_hd,
@@ -235,6 +238,10 @@ void op_moe_combine_inject_norm_quant_f16xn(float* d_R, const float* d_dn_out, c
                                             const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
                                             const float* d_wnorm, half* d_xn_h, QuantAct& act_hd,
                                             int T, int D, int HC, int top_k, int sh_SK, float eps, cudaStream_t s);
+void op_moe_combine_inject_norm_quant_f16xn_f16dn(float* d_R, const half* d_dn_out_h, const float* d_topk_w,
+                                                  const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
+                                                  const float* d_wnorm, half* d_xn_h, QuantAct& act_hd,
+                                                  int T, int D, int HC, int top_k, int sh_SK, float eps, cudaStream_t s);
 
 // 7. Greedy Argmax + Speculative Verification Accept + Exact Full-Vocab NLL Evaluator (--eval-ppl) + Top-128 Sampler
 void op_argmax_rows(const float* d_logits, int32_t* d_argmax, int T, int V, cudaStream_t s);

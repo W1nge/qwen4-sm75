@@ -120,7 +120,8 @@ struct MoeGroupPlan {
     int8_t*  dn_x_dp     = nullptr; // [max_pairs, I]
     int32_t* dn_x_tc     = nullptr;
     float2*  dn_x_ds     = nullptr; // [max_pairs, I/32]
-    float*   dn_out      = nullptr; // [max_pairs, D]
+    float*   dn_out      = nullptr; // [max_pairs, D] (FP32 path: decode / cpu_moe)
+    half*    dn_out_h    = nullptr; // [max_pairs, D] (v12 Phase 1 FP16 prefill path: -32 MiB VRAM & -2.68 GB R/W!)
 };
 
 void moe_build_groups(const int32_t* d_topk_ids, int T, int top_k, MoeGroupPlan& plan, cudaStream_t stream);

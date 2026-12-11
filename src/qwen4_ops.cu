@@ -1155,35 +1155,41 @@ __global__ void __launch_bounds__(128) k_gdn_wy_prep(
 
     __shared__ union {
         half  smX[64][136]; // 17,408 B
-        float smA[64][64];  // 16,384 B
+        float smA[64][68];  // 17,408 B (+4 pad -> 0 SMEM bank conflicts!)
     } u0;
     __shared__ union {
         half  smY[64][136];     // 17,408 B
-        float smM[64][64];      // 16,384 B
+        float smM[64][68];      // 17,408 B (+4 pad -> 0 SMEM bank conflicts!)
         half  smA16[2][64][72]; // 18,432 B
     } u1;
     __shared__ float sm_G[64];
     __shared__ float sm_gam[64];
     __shared__ float sm_beta[64];
 
-    // 0. Load gate/beta & compute cumulative log-decay G[0..63], gamma[0..63], kdec[0..63]
-    if (tid == 0) {
-        float acc_g = 0.0f;
-        for (int i = 0; i < 64; ++i) {
-            if (i < ceff) {
-                acc_g += __ldg(gate + (size_t)(t0 + i) * h_v + head);
-                sm_beta[i] = __ldg(beta + (size_t)(t0 + i) * h_v + head);
-            } else {
-                sm_beta[i] = 0.0f;
-            }
-            sm_G[i]   = acc_g;
-            sm_gam[i] = __expf(acc_g);
-            dst_sc[i] = sm_gam[i];
+    // 0. Parallel gate/beta load + warp-inclusive prefix sum + parallel __expf (64 threads!)
+    if (tid < 64) {
+        const float g_in = (tid < ceff) ? __ldg(gate + (size_t)(t0 + tid) * h_v + head) : 0.0f;
+        sm_beta[tid] = (tid < ceff) ? __ldg(beta + (size_t)(t0 + tid) * h_v + head) : 0.0f;
+        float v = g_in;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            float o = __shfl_up_sync(0xFFFFFFFFu, v, off);
+            if (lane >= off) v += o;
         }
+        sm_G[tid] = v;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        float g_tot = sm_G[tid] + ((tid >= 32) ? sm_G[31] : 0.0f);
+        sm_G[tid] = g_tot;
+        float gam = __expf(g_tot);
+        sm_gam[tid] = gam;
+        dst_sc[tid] = gam;
+    }
+    __syncthreads();
+    if (tid < 64) {
         const float g_end = sm_G[63];
-        for (int i = 0; i < 64; ++i) {
-            dst_sc[64 + i] = (i < ceff) ? __expf(g_end - sm_G[i]) : 0.0f;
-        }
+        dst_sc[64 + tid] = (tid < ceff) ? __expf(g_end - sm_G[tid]) : 0.0f;
     }
 
     // 1. Vectorized float4 load K[64, 128] -> u0.smX (128 threads: 32 threads/row x 4 rows per step = 16 steps!)
@@ -1233,15 +1239,72 @@ __global__ void __launch_bounds__(128) k_gdn_wy_prep(
     }
     __syncthreads();
 
-    // 3. Exact FP32 Unit Lower-Triangular Inversion A = (I + M)^{-1} into u0.smA
-    if (tid < 64) {
-        const int col = tid;
-        for (int i = 0; i < col; ++i) u0.smA[i][col] = 0.0f;
-        u0.smA[col][col] = 1.0f;
-        for (int i = col + 1; i < 64; ++i) {
-            float acc = -u1.smM[i][col];
-            for (int k = col + 1; k < i; ++k) acc = fmaf(-u1.smM[i][k], u0.smA[k][col], acc);
-            u0.smA[i][col] = acc;
+    // 3. v12 Phase 1C: Exact FP32 Block-16 Parallel Unit Lower-Triangular Inversion A = (I + M)^{-1}
+    //    Replaces 1,953-deep serial col=0 loop + 64-way bank conflicts with 4-warp parallel 16x16 inv + 128-thread block merges!
+    for (int idx = tid; idx < 64 * 64; idx += 128) {
+        const int r = idx >> 6;
+        const int c = idx & 63;
+        u0.smA[r][c] = (r == c) ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+    // 3a. 4 warps invert the 4 diagonal 16x16 blocks A_bb = (I + M_bb)^{-1} in parallel (max depth 15, 0 bank conflicts!)
+    if (lane < 16) {
+        const int base = warp * 16;
+        const int col  = base + lane;
+        for (int i = lane + 1; i < 16; ++i) {
+            float acc = -u1.smM[base + i][col];
+            for (int k = lane + 1; k < i; ++k) acc = fmaf(-u1.smM[base + i][base + k], u0.smA[base + k][col], acc);
+            u0.smA[base + i][col] = acc;
+        }
+    }
+    __syncthreads();
+    // 3b. Assemble A_10 = -A_11 M_10 A_00 and A_32 = -A_33 M_32 A_22 (all 128 threads, scratch in unused upper triangle of smM!)
+    {
+        const int pair_b = tid >> 6;  // 0 (blocks 0,1) or 1 (blocks 2,3)
+        const int lt     = tid & 63;  // 0..63 -> 4 elements per thread of 16x16
+        const int blk_c  = pair_b * 32;
+        const int blk_r  = blk_c + 16;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int idx = lt + s * 64;
+            const int r   = idx >> 4;
+            const int c   = idx & 15;
+            float acc = 0.0f;
+            for (int k = c; k < 16; ++k) acc = fmaf(u1.smM[blk_r + r][blk_c + k], u0.smA[blk_c + k][blk_c + c], acc);
+            u1.smM[blk_c + r][blk_r + c] = -acc; // T_10 in smM[0..15][16..31], T_32 in smM[32..47][48..63]
+        }
+        __syncthreads();
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int idx = lt + s * 64;
+            const int r   = idx >> 4;
+            const int c   = idx & 15;
+            float acc = u1.smM[blk_c + r][blk_r + c]; // k == r term (A_11[r][r] == 1)
+            for (int k = 0; k < r; ++k) acc = fmaf(u0.smA[blk_r + r][blk_r + k], u1.smM[blk_c + k][blk_r + c], acc);
+            u0.smA[blk_r + r][blk_c + c] = acc;
+        }
+    }
+    __syncthreads();
+    // 3c. Assemble 32x32 lower-left A_bot_top = -A_bot M_bot_top A_top (all 128 threads, scratch in unused smM[0..31][32..63]!)
+    {
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int idx = tid + s * 128;
+            const int r   = idx >> 5; // 0..31
+            const int c   = idx & 31; // 0..31
+            float acc = 0.0f;
+            for (int k = c; k < 32; ++k) acc = fmaf(u1.smM[32 + r][k], u0.smA[k][c], acc);
+            u1.smM[r][32 + c] = -acc;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int idx = tid + s * 128;
+            const int r   = idx >> 5;
+            const int c   = idx & 31;
+            float acc = u1.smM[r][32 + c]; // k == r term (A_bot[r][r] == 1)
+            for (int k = 0; k < r; ++k) acc = fmaf(u0.smA[32 + r][32 + k], u1.smM[k][32 + c], acc);
+            u0.smA[32 + r][c] = acc;
         }
     }
     __syncthreads();
@@ -1645,30 +1708,43 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
         }
     }
 
-    // 4. Last of 2 blocks for this head finishes exact deterministic RMSNorm * sigmoid(z) + Q8_1 quant (2 tokens/step!)
-    __shared__ int sm_last;
-    if (tid == 0) {
-        __threadfence();
-        int old = atomicAdd(&d_bar_head[head], 1);
-        sm_last = (old == 1) ? 1 : 0;
-        if (sm_last) d_bar_head[head] = 0;
-    }
-    __syncthreads();
-    if (!sm_last) return;
+    (void)qkvz; (void)gamma; (void)q_dp; (void)q_tc; (void)ds; (void)d_bar_head; (void)eps;
+}
 
-    const int half_w = warp >> 2; // 0 or 1 (2 tokens processed in parallel!)
-    const int w4     = warp & 3;  // 0..3 -> 32 cols each = 128 cols
+// v12 Phase 1C: High-Occupancy 68-SM GDN WY Post-Norm + Gate + Q8_1 Quant (replaces 32-CTA serial tail & dead y_out store!)
+__global__ void __launch_bounds__(256) k_gdn_wy_norm_quant(
+    const float* __restrict__ y_in,
+    const float* __restrict__ qkvz,
+    const float* __restrict__ gamma,
+    const float* __restrict__ d_gdn_ss,
+    int8_t* __restrict__ q_dp, int32_t* __restrict__ q_tc, float2* __restrict__ ds,
+    int T, int h_k, int h_v, int S, float eps, bool write_tc)
+{
+    const int head   = blockIdx.x;        // 0..31
+    const int t_base = blockIdx.y * 8;    // 8 tokens per CTA -> 1,024 CTAs @ T=256 (100% 68-SM saturation!)
+    const int tid    = threadIdx.x;       // 0..255
+    const int warp   = tid >> 5;          // 0..7
+    const int lane   = tid & 31;
+    const int half_w = warp >> 2;         // 0 or 1 (2 tokens/step)
+    const int w4     = warp & 3;          // 0..3 -> 32 cols each = 128 cols
     const int col    = w4 * 32 + lane;
-    const float gam  = __ldg(gamma + col);
-    for (int t = half_w; t < T; t += 2) {
-        const float* ssp = d_gdn_ss + (size_t)(head * T + t) * 2;
-        const float tot   = __ldcg(ssp + 0) + __ldcg(ssp + 1);
-        const float scale = rsqrtf(tot * (1.0f / 128.0f) + eps);
-        const float oc = __ldcg(y_out + (size_t)t * y_dim + head * S + col);
-        const float zz = __ldg(qkvz + (size_t)t * z_stride + C + head * S + col);
-        const float yv = oc * scale * gam * sigmoidf_(zz);
-        y_out[(size_t)t * y_dim + head * S + col] = yv;
-        warp_quantize_32(yv, t, head * 4 + w4, y_dim, T, q_dp, q_tc, ds, true);
+    const int C        = (2 * h_k + h_v) * S;
+    const int z_stride = C + h_v * S;
+    const int y_dim    = h_v * S;
+    const float gam    = __ldg(gamma + col);
+
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int t = t_base + step * 2 + half_w;
+        if (t < T) {
+            const float* ssp  = d_gdn_ss + (size_t)(head * T + t) * 2;
+            const float tot   = __ldg(ssp + 0) + __ldg(ssp + 1);
+            const float scale = rsqrtf(tot * (1.0f / 128.0f) + eps);
+            const float oc    = __ldg(y_in + (size_t)t * y_dim + head * S + col);
+            const float zz    = __ldg(qkvz + (size_t)t * z_stride + C + head * S + col);
+            const float yv    = oc * scale * gam * sigmoidf_(zz);
+            warp_quantize_32(yv, t, head * 4 + w4, y_dim, T, q_dp, q_tc, ds, write_tc);
+        }
     }
 }
 
@@ -4691,10 +4767,11 @@ __global__ void __launch_bounds__(128) k_shexp_swiglu_quant(
 }
 
 // Fused MoE Combine (8 routed + 1 gated shared w/ Split-K reduce!) + HC Inject into R[T, 4, D]!
-// Vectorized float4 coalesced loads (128-bit transactions on dn_out, sh_y, R!) — 100% bit-exact fmaf order!
+// Vectorized float4 / uint2(half4) coalesced loads — 100% bit-exact fmaf order!
+template <bool F16_DN>
 __global__ void __launch_bounds__(32) k_moe_combine_inject(
     float4* __restrict__ R4,             // [T, 4, D/4]
-    const float4* __restrict__ dn_out4,  // [T * top_k, D/4]
+    const void* __restrict__ dn_out_v,   // [T * top_k, D/4] float4 or uint2(half4)
     const float* __restrict__ topk_w,    // [T, top_k]
     const float4* __restrict__ sh_y4,    // [sh_SK, T, D/4]
     const float* __restrict__ sh_gate,   // [T]
@@ -4717,11 +4794,20 @@ __global__ void __launch_bounds__(32) k_moe_combine_inject(
     const float sg = sh_gate[t];
     float4 sum = make_float4(sy.x * sg, sy.y * sg, sy.z * sg, sy.w * sg);
     const float* wt = topk_w + (size_t)t * top_k;
-    const float4* dp = dn_out4 + (size_t)t * top_k * D4 + d4;
     for (int k = 0; k < top_k; ++k) {
         const float wk = wt[k];
         if (wk > 0.0f) {
-            float4 dk = __ldg(dp + (size_t)k * D4);
+            float4 dk;
+            if constexpr (F16_DN) {
+                const uint2* dp2 = reinterpret_cast<const uint2*>(dn_out_v) + (size_t)t * top_k * D4 + d4;
+                uint2 hv = __ldg(dp2 + (size_t)k * D4);
+                float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&hv.x));
+                float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&hv.y));
+                dk = make_float4(f0.x, f0.y, f1.x, f1.y);
+            } else {
+                const float4* dp4 = reinterpret_cast<const float4*>(dn_out_v) + (size_t)t * top_k * D4 + d4;
+                dk = __ldg(dp4 + (size_t)k * D4);
+            }
             sum.x = fmaf(wk, dk.x, sum.x);
             sum.y = fmaf(wk, dk.y, sum.y);
             sum.z = fmaf(wk, dk.z, sum.z);
@@ -4758,10 +4844,10 @@ __global__ void __launch_bounds__(32) k_moe_combine_inject(
 }
 
 // Fused MoE Combine + HC Inject + Next HC RMSNorm + Quant (DELETES 39 k_hc_norm_quant launches for T>=2!)
-template <typename XnT>
-__global__ void __launch_bounds__(256) k_moe_combine_inject_norm_quant(
+template <typename XnT, typename DnT = float>
+__global__ void __launch_bounds__(256, 2) k_moe_combine_inject_norm_quant(
     float* __restrict__ R,             // [T, 4, D]
-    const float* __restrict__ dn_out,  // [T * top_k, D]
+    const DnT* __restrict__ dn_out,    // [T * top_k, D]
     const float* __restrict__ topk_w,  // [T, top_k]
     const float* __restrict__ sh_y,    // [sh_SK, T, D]
     const float* __restrict__ sh_gate, // [T]
@@ -4782,14 +4868,14 @@ __global__ void __launch_bounds__(256) k_moe_combine_inject_norm_quant(
     const float sg = sh_gate[t];
     const float gw = 2.0f * sigmoidf_(inj[(size_t)t * HC + c] * (1.0f / (float)HC));
     const float* wt = topk_w + (size_t)t * top_k;
-    const float* dp_base = dn_out + (size_t)t * top_k * D;
+    const DnT* dp_base = dn_out + (size_t)t * top_k * D;
     float* rp = R + base;
     const float* wp = wnorm + (size_t)c * D;
     XnT* xnp = xn + base;
 
-    float w_reg[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) w_reg[k] = (k < top_k) ? wt[k] : 0.0f;
+    __shared__ float sm_w[8];
+    if (threadIdx.x < 8) sm_w[threadIdx.x] = ((int)threadIdx.x < top_k) ? wt[threadIdx.x] : 0.0f;
+    __syncthreads();
 
     float vals[8];
     float ss = 0.0f;
@@ -4804,7 +4890,12 @@ __global__ void __launch_bounds__(256) k_moe_combine_inject_norm_quant(
         float sum = sy * sg;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            if (k < top_k) sum = fmaf(w_reg[k], dp_base[(size_t)k * D + idx], sum);
+            if (k < top_k) {
+                float dv;
+                if constexpr (sizeof(DnT) == 2) dv = __half2float(__ldg(dp_base + (size_t)k * D + idx));
+                else                            dv = dp_base[(size_t)k * D + idx];
+                sum = fmaf(sm_w[k], dv, sum);
+            }
         }
         float rn = fmaf(sum, gw, rp[idx]);
         rp[idx] = rn;
@@ -4947,20 +5038,20 @@ void op_embed_broadcast_norm_quant(const float* d_x0, float* d_R, const float* d
 
 void op_embed_broadcast_norm_quant_f16xn(const float* d_x0, float* d_R, const float* d_wnorm, half* d_xn_h,
                                          QuantAct& act_hd, int T, int D, float eps, cudaStream_t s) {
-    bool write_tc = (T >= 4);
+    bool write_tc = (T >= 4 && T < 64);
     k_embed_broadcast_norm_quant<half><<<dim3(4, T), 256, 0, s>>>(
         d_x0, d_R, d_wnorm, d_xn_h, act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, eps, write_tc);
 }
 
 void op_hc_norm_quant(const float* d_R, const float* d_wnorm, float* d_xn,
                       QuantAct& act_hd, int T, int D, float eps, cudaStream_t s) {
-    bool write_tc = (T >= 4);
+    bool write_tc = (T >= 4 && T < 64);
     k_hc_norm_quant<float><<<dim3(4, T), 256, 0, s>>>(d_R, d_wnorm, d_xn, act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, eps, write_tc);
 }
 
 void op_hc_norm_quant_f16xn(const float* d_R, const float* d_wnorm, half* d_xn_h,
                             QuantAct& act_hd, int T, int D, float eps, cudaStream_t s) {
-    bool write_tc = (T >= 4);
+    bool write_tc = (T >= 4 && T < 64);
     k_hc_norm_quant<half><<<dim3(4, T), 256, 0, s>>>(d_R, d_wnorm, d_xn_h, act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, eps, write_tc);
 }
 
@@ -4973,7 +5064,7 @@ void op_hc_norm_quant_hiocc(const float* d_R, const float* d_hc_ss_part, const f
 
 void op_hc_down_silu_quant(const float* d_down_inj, float* d_inj_out, bool has_inj,
                            QuantAct& act_lr, int T, int LR, int HC, int SK, cudaStream_t s) {
-    bool write_tc = (T >= 4);
+    bool write_tc = (T >= 4 && T < 64);
     k_hc_down_silu_quant<<<T, LR, 0, s>>>(d_down_inj, d_inj_out, has_inj, act_lr.q_dp, act_lr.q_tc, act_lr.ds, T, LR, HC, SK, write_tc);
 }
 
@@ -5008,7 +5099,7 @@ void op_hc_inject_norm_quant(float* d_R, const float* d_block_out, const float* 
 void op_hc_inject_norm_quant_f16xn(float* d_R, const float* d_block_out, const float* d_inj,
                                    const float* d_wnorm, half* d_xn_h, QuantAct& act_hd,
                                    int T, int D, int HC, int SK, float eps, cudaStream_t s) {
-    bool write_tc = (T >= 4);
+    bool write_tc = (T >= 4 && T < 64);
     k_hc_inject_norm_quant<half><<<dim3(HC, T), 256, 0, s>>>(
         d_R, d_block_out, d_inj, d_wnorm, d_xn_h, act_hd.q_dp, act_hd.q_tc, act_hd.ds,
         T, D, HC, SK, eps, write_tc);
@@ -5106,6 +5197,10 @@ void op_gdn_wy_prefill_norm_quant(void* d_state, const float* d_qkv, const float
             d_y_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
             T, n_chunks, h_k, h_v, S, eps);
     }
+    const bool write_tc = (T >= 4 && T < 64);
+    k_gdn_wy_norm_quant<<<dim3(h_v, (T + 7) / 8), 256, 0, s>>>(
+        d_y_out, d_qkvz, d_ssm_norm, d_gdn_ss, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+        T, h_k, h_v, S, eps, write_tc);
 }
 
 void op_gdn_commit_all(float* const* d_conv_hists, float* const* d_qkvz_saved,
@@ -5285,7 +5380,7 @@ void op_qsa_prefill_tiered_merge(const float* d_attn_scratch, const float* d_qkv
                                  const int32_t* d_pos0, int T,
                                  int n_head, int n_head_kv, int head_dim, cudaStream_t s) {
     (void)d_pos0;
-    const bool write_tc = (T >= 4);
+    const bool write_tc = (T >= 4 && T < 64);
     const int ns = qsa_pf_nsplits_for_T(T);
     if (ns == 1) {
         k_qsa_merge_gate_quant<1><<<dim3(n_head, T), head_dim, 0, s>>>(
@@ -5927,7 +6022,7 @@ void op_router_topk_group(const float* d_rlogits_and_sg,
 }
 
 void op_shexp_swiglu_quant(const float* d_gu, QuantAct& act_512, int T, int I_sh, int SK, cudaStream_t s) {
-    bool write_tc = (T >= 4);
+    bool write_tc = (T >= 4 && T < 64);
     k_shexp_swiglu_quant<<<dim3((I_sh + 127) / 128, T), 128, 0, s>>>(
         d_gu, act_512.q_dp, act_512.q_tc, act_512.ds, T, I_sh, SK, write_tc);
 }
@@ -5937,17 +6032,26 @@ void op_moe_combine_inject(float* d_R, const float* d_dn_out, const float* d_top
                            int T, int D, int HC, int top_k, int sh_SK, cudaStream_t s,
                            float* d_hc_ss_part) {
     int D4 = D >> 2;
-    k_moe_combine_inject<<<dim3((D4 + 31) / 32, T), 32, 0, s>>>(
-        (float4*)d_R, (const float4*)d_dn_out, d_topk_w, (const float4*)d_sh_y, d_sh_gate, d_inj,
+    k_moe_combine_inject<false><<<dim3((D4 + 31) / 32, T), 32, 0, s>>>(
+        (float4*)d_R, d_dn_out, d_topk_w, (const float4*)d_sh_y, d_sh_gate, d_inj,
         d_hc_ss_part, T, D4, HC, top_k, sh_SK);
+}
+
+void op_moe_combine_inject_f16dn(float* d_R, const half* d_dn_out_h, const float* d_topk_w,
+                                 const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
+                                 int T, int D, int HC, int top_k, int sh_SK, cudaStream_t s) {
+    int D4 = D >> 2;
+    k_moe_combine_inject<true><<<dim3((D4 + 31) / 32, T), 32, 0, s>>>(
+        (float4*)d_R, d_dn_out_h, d_topk_w, (const float4*)d_sh_y, d_sh_gate, d_inj,
+        nullptr, T, D4, HC, top_k, sh_SK);
 }
 
 void op_moe_combine_inject_norm_quant(float* d_R, const float* d_dn_out, const float* d_topk_w,
                                       const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
                                       const float* d_wnorm, float* d_xn, QuantAct& act_hd,
                                       int T, int D, int HC, int top_k, int sh_SK, float eps, cudaStream_t s) {
-    bool write_tc = (T >= 4);
-    k_moe_combine_inject_norm_quant<float><<<dim3(HC, T), 256, 0, s>>>(
+    bool write_tc = (T >= 4 && T < 64);
+    k_moe_combine_inject_norm_quant<float, float><<<dim3(HC, T), 256, 0, s>>>(
         d_R, d_dn_out, d_topk_w, d_sh_y, d_sh_gate, d_inj, d_wnorm, d_xn,
         act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, HC, top_k, sh_SK, eps, write_tc);
 }
@@ -5956,9 +6060,19 @@ void op_moe_combine_inject_norm_quant_f16xn(float* d_R, const float* d_dn_out, c
                                             const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
                                             const float* d_wnorm, half* d_xn_h, QuantAct& act_hd,
                                             int T, int D, int HC, int top_k, int sh_SK, float eps, cudaStream_t s) {
-    bool write_tc = (T >= 4);
-    k_moe_combine_inject_norm_quant<half><<<dim3(HC, T), 256, 0, s>>>(
+    bool write_tc = (T >= 4 && T < 64);
+    k_moe_combine_inject_norm_quant<half, float><<<dim3(HC, T), 256, 0, s>>>(
         d_R, d_dn_out, d_topk_w, d_sh_y, d_sh_gate, d_inj, d_wnorm, d_xn_h,
+        act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, HC, top_k, sh_SK, eps, write_tc);
+}
+
+void op_moe_combine_inject_norm_quant_f16xn_f16dn(float* d_R, const half* d_dn_out_h, const float* d_topk_w,
+                                                  const float* d_sh_y, const float* d_sh_gate, const float* d_inj,
+                                                  const float* d_wnorm, half* d_xn_h, QuantAct& act_hd,
+                                                  int T, int D, int HC, int top_k, int sh_SK, float eps, cudaStream_t s) {
+    bool write_tc = (T >= 4 && T < 64);
+    k_moe_combine_inject_norm_quant<half, half><<<dim3(HC, T), 256, 0, s>>>(
+        d_R, d_dn_out_h, d_topk_w, d_sh_y, d_sh_gate, d_inj, d_wnorm, d_xn_h,
         act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, HC, top_k, sh_SK, eps, write_tc);
 }
 

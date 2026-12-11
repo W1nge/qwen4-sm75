@@ -252,7 +252,7 @@ private:
     static constexpr float ROPE_THETA = 10000000.0f;
     static constexpr int MAX_T = 16;
     static constexpr int PREFILL_T = 1024;
-    static constexpr int PREFILL_SUB_T = 256;
+    static constexpr int PREFILL_SUB_T = 512; // v12 Phase 1: 2x512 GDN/PLE (76.6 MiB <= 77.1 MiB QSA union -> 0 extra VRAM, 2x less GDN W & state reloads!)
 
     EngineConfig cfg_;
     PleRamTable ple_ram_;
