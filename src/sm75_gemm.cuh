@@ -42,6 +42,20 @@ void hc_down_silu_quant_v4_sm75(const Sm75Matrix& W_down, const QuantAct& act_hd
                                 float* d_split, int32_t* d_bar_grp,
                                 int T, cudaStream_t stream);
 
+// Odyssey Canto I: Router v2 (pure FP32 reference & 1-wave 68-CTA HMMA.1688.F32 for T=2..16!)
+void router_topk_v2_fp32_sm75(const Sm75Matrix& W_router_sh, const float* d_mixed,
+                              float* d_rlogits, int32_t* d_topk_ids, float* d_topk_w, float* d_sh_gate,
+                              struct MoeGroupPlan& plan, int32_t* d_bar_cnt,
+                              int T, int n_exp, int top_k, cudaStream_t stream, float drop_w = 0.0f);
+void router_topk_v2_hmma_sm75(const Sm75Matrix& W_router_sh, const float* d_mixed,
+                              float* d_rlogits, int32_t* d_topk_ids, float* d_topk_w, float* d_sh_gate,
+                              struct MoeGroupPlan& plan, float* d_split, int32_t* d_bar_cnt,
+                              int T, int n_exp, int top_k, cudaStream_t stream, float drop_w = 0.0f);
+void router_topk_v1_ref_sm75(const Sm75Matrix& W_router_sh, const float* d_mixed,
+                             float* d_rlogits, int32_t* d_topk_ids, float* d_topk_w, float* d_sh_gate,
+                             struct MoeGroupPlan& plan, int32_t* d_bar_cnt,
+                             int T, int n_exp, int top_k, cudaStream_t stream, float drop_w = 0.0f);
+
 // Fused Zero-Split-K gdn_out/qsa_out [2048, 4096] + HC Residual Inject + 128-tile Partial Sum-of-Squares!
 // Eliminates 40x SK=4 d_split_ roundtrips & 4-block k_hc_inject_norm_quant bottleneck!
 void sm75_out_proj_hc_inject(const Sm75Matrix& W_out, const QuantAct& act_4096,
@@ -51,6 +65,7 @@ void sm75_out_proj_hc_inject(const Sm75Matrix& W_out, const QuantAct& act_4096,
 // All-in-one 68-block L2-coherent (__ldcg) zero-spin Mega-Fused HC kernel (v7 Pillar 2, T=1..16!)
 // Collapses hc_norm_quant_hiocc + hc_down_silu_quant + hc_up_mix_quant (242 -> 81 Graph nodes, 0 act_lr DRAM roundtrip!)
 bool hc_mega_supported();
+bool hc_mega_v2_supported();
 bool hc_mega_sm75(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
                   const float* d_R_opt, const float* d_hc_ss_part_opt,
                   const float* d_wnorm_opt, float eps,
@@ -65,6 +80,23 @@ bool hc_mega_sm75(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
                   const uint8_t* d_exp_is_cold_layer = nullptr,
                   CpuMoeMailbox* d_cpu_mb = nullptr,
                   GpuCpuSync* d_cpu_sync = nullptr, int cpu_layer = 0);
+
+// Odyssey Canto I: 512-thread (16 warps/SM = 2x occupancy!) Mega-HC v2 + Fused Router (T=1..8!)
+bool hc_mega_v2_sm75(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
+                     const float* d_R_opt, const float* d_hc_ss_part_opt,
+                     const float* d_wnorm_opt, float eps,
+                     float* d_xn, QuantAct& act_hd,
+                     float* d_inj_opt, float* d_mixed, QuantAct* act_d_opt,
+                     float* d_split, int32_t* d_bar_state,
+                     int T, int D, cudaStream_t stream, bool fwht_d = false,
+                     const Sm75Matrix* W_router_sh_opt = nullptr,
+                     float* d_rlogits = nullptr, int32_t* d_topk_ids = nullptr,
+                     float* d_topk_w = nullptr, float* d_sh_gate = nullptr,
+                     struct MoeGroupPlan* plan_opt = nullptr,
+                     int n_exp = 0, int top_k = 0, float drop_w = 0.0f,
+                     const uint8_t* d_exp_is_cold_layer = nullptr,
+                     CpuMoeMailbox* d_cpu_mb = nullptr,
+                     GpuCpuSync* d_cpu_sync = nullptr, int cpu_layer = 0);
 
 // Fused Router FP16 GEMV + Top-K (4..8) + optional min-weight drop + SharedGate + Group-Build (ZERO spin-wait!)
 // Optional fused T=1 CPU cold-expert mailbox kick eliminates all 40 k_moe_cpu_kick_t1 Graph nodes!

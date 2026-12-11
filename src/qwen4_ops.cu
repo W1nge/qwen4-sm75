@@ -928,10 +928,11 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
     }
 
     __shared__ int sm_last;
-    __threadfence();
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
     __syncthreads();
     if (tid == 0) {
-        int old = atomicAdd(&d_bar_head[head], 1);
+        int old;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;" : "=r"(old) : "l"(&d_bar_head[head]) : "memory");
         sm_last = (old == 3) ? 1 : 0;
         if (sm_last) { d_bar_head[head] = 0; __threadfence(); }
     }
@@ -944,6 +945,392 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
         const float* ssp = d_gdn_ss + (size_t)(head * T + t) * 4;
         const float tot = (__ldcg(ssp + 0) + __ldcg(ssp + 1)) + (__ldcg(ssp + 2) + __ldcg(ssp + 3));
         const float scale = rsqrtf(tot * (1.0f / 128.0f) + eps);
+        const float oc = __ldcg(y_out + (size_t)t * y_dim + head * S + col);
+        const float zz = __ldg(qkvz + (size_t)t * z_stride + C + head * S + col);
+        const float yv = oc * scale * gam * sigmoidf_(zz);
+        y_out[(size_t)t * y_dim + head * S + col] = yv;
+        warp_quantize_32(yv, t, head * 4 + warp, y_dim, T, q_dp, q_tc, ds, write_tc);
+    }
+}
+
+// Odyssey Canto I: 128-CTA (dim3(32, 4)) Zero-Scale-Multiply s16 FP16 GDN Step!
+// Combines low-overhead 4-block head reduction with s16=16*S register pre-scaling (0 *16/*0.0625 ops!).
+__global__ void __launch_bounds__(128) k_gdn_step_norm_quant_4cb_s16(
+    void* __restrict__ state_v,
+    const float* __restrict__ qkv,
+    const float* __restrict__ qkvz,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    const float* __restrict__ gamma,
+    float* __restrict__ y_out,
+    int8_t* __restrict__ q_dp, int32_t* __restrict__ q_tc, float2* __restrict__ ds,
+    float* __restrict__ d_gdn_ss,
+    int32_t* __restrict__ d_bar_head,
+    const int32_t* __restrict__ tree_parent,
+    float* __restrict__ d_pivot_buf,
+    int T, int h_k, int h_v, int S, float eps, bool commit_state, bool commit_root, bool write_tc)
+{
+    const int head = blockIdx.x;
+    const int cb   = blockIdx.y; // 0..3
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qh   = head % h_k;
+    const int C    = (2 * h_k + h_v) * S;
+    const int z_stride = C + h_v * S;
+    const int y_dim = h_v * S;
+    const int col0 = cb * 32 + warp * 8;
+
+    float s[8][4];
+    const size_t head_base = ((size_t)head * 128 + col0) * 128 + lane * 4;
+    auto load_state = [&]() {
+        const half* sb = reinterpret_cast<const half*>(state_v) + head_base;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint2 h4 = *reinterpret_cast<const uint2*>(sb + (size_t)j * 128);
+            float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h4.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h4.y));
+            s[j][0] = f0.x; s[j][1] = f0.y;
+            s[j][2] = f1.x; s[j][3] = f1.y;
+        }
+    };
+    auto store_state = [&]() {
+        half* sb = reinterpret_cast<half*>(state_v) + head_base;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            half2 h0 = __float22half2_rn(make_float2(s[j][0], s[j][1]));
+            half2 h1 = __float22half2_rn(make_float2(s[j][2], s[j][3]));
+            uint2 pk;
+            pk.x = *reinterpret_cast<const uint32_t*>(&h0);
+            pk.y = *reinterpret_cast<const uint32_t*>(&h1);
+            *reinterpret_cast<uint2*>(sb + (size_t)j * 128) = pk;
+        }
+    };
+    load_state();
+
+    __shared__ float sm_wss[16][4];
+    constexpr float kOutScale = 0.08838834764831844f * 0.0625f;
+
+    const size_t pivot_slot_stride = (size_t)h_v * S * S;
+    int pn0 = -1, pn1 = -1, pn2 = -1, pn3 = -1;
+    int n_piv = 0;
+    if (tree_parent != nullptr && d_pivot_buf != nullptr) {
+        for (int k = 2; k < T; ++k) {
+            const int pk = tree_parent[k];
+            if (pk > 0 && pk != k - 1 && pk != pn0 && pk != pn1 && pk != pn2 && pk != pn3) {
+                if      (n_piv == 0) { pn0 = pk; n_piv = 1; }
+                else if (n_piv == 1) { pn1 = pk; n_piv = 2; }
+                else if (n_piv == 2) { pn2 = pk; n_piv = 3; }
+                else if (n_piv == 3) { pn3 = pk; n_piv = 4; }
+            }
+        }
+    }
+
+    for (int t = 0; t < T; ++t) {
+        if (t > 1 && tree_parent != nullptr) {
+            const int pt = tree_parent[t];
+            if (pt == 0) {
+                load_state();
+            } else if (pt > 0 && pt != t - 1 && d_pivot_buf != nullptr) {
+                const int slot = (pt == pn0) ? 0 : ((pt == pn1) ? 1 : ((pt == pn2) ? 2 : 3));
+                const float* pb = d_pivot_buf + (size_t)slot * pivot_slot_stride + head_base;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float4 fv = *reinterpret_cast<const float4*>(pb + (size_t)j * 128);
+                    s[j][0] = fv.x; s[j][1] = fv.y; s[j][2] = fv.z; s[j][3] = fv.w;
+                }
+            }
+        }
+        const float* qt = qkv + (size_t)t * C;
+        const float* kt = qt + h_k * S;
+        const float* vt = qt + 2 * h_k * S + head * S;
+        const float4 k4 = __ldg(reinterpret_cast<const float4*>(kt + qh * 128 + lane * 4));
+        const float4 q4 = __ldg(reinterpret_cast<const float4*>(qt + qh * 128 + lane * 4));
+        const float4 v4a = __ldg(reinterpret_cast<const float4*>(vt + col0));
+        const float4 v4b = __ldg(reinterpret_cast<const float4*>(vt + col0 + 4));
+        const float va[8] = {v4a.x, v4a.y, v4a.z, v4a.w, v4b.x, v4b.y, v4b.z, v4b.w};
+        const float g   = __expf(__ldg(gate + (size_t)t * h_v + head));
+        const float bt  = __ldg(beta + (size_t)t * h_v + head);
+        float* yt = y_out + (size_t)t * y_dim + head * S;
+
+        float wss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = col0 + j;
+            float kv = fmaf(s[j][0], k4.x, fmaf(s[j][1], k4.y, fmaf(s[j][2], k4.z, s[j][3] * k4.w)));
+            kv = warp_sum(kv);
+            const float delta = fmaf(-g, kv, __fmul_rn(va[j], 16.0f)) * bt;
+            s[j][0] = fmaf(g, s[j][0], k4.x * delta);
+            s[j][1] = fmaf(g, s[j][1], k4.y * delta);
+            s[j][2] = fmaf(g, s[j][2], k4.z * delta);
+            s[j][3] = fmaf(g, s[j][3], k4.w * delta);
+            float o = fmaf(s[j][0], q4.x, fmaf(s[j][1], q4.y, fmaf(s[j][2], q4.z, s[j][3] * q4.w)));
+            o = warp_sum(o);
+            if (t + 1 < T) {
+                half2 h0 = __float22half2_rn(make_float2(s[j][0], s[j][1]));
+                half2 h1 = __float22half2_rn(make_float2(s[j][2], s[j][3]));
+                float2 f0 = __half22float2(h0);
+                float2 f1 = __half22float2(h1);
+                s[j][0] = f0.x; s[j][1] = f0.y;
+                s[j][2] = f1.x; s[j][3] = f1.y;
+            }
+            if (lane == 0) {
+                const float oc = o * kOutScale;
+                yt[col] = oc;
+                wss = fmaf(oc, oc, wss);
+            }
+        }
+        if (lane == 0) sm_wss[t][warp] = wss;
+        if (n_piv > 0 && d_pivot_buf != nullptr) {
+            const int save_slot = (t == pn0) ? 0
+                                : ((t == pn1) ? 1
+                                : ((t == pn2) ? 2
+                                : ((t == pn3) ? 3 : -1)));
+            if (save_slot >= 0) {
+                float* pb = d_pivot_buf + (size_t)save_slot * pivot_slot_stride + head_base;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    *reinterpret_cast<float4*>(pb + (size_t)j * 128) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+                }
+            }
+        }
+        if (t == 0 && commit_root) store_state();
+    }
+
+    if (commit_state) store_state();
+
+    __syncthreads();
+    if (tid < T) {
+        d_gdn_ss[(size_t)(head * T + tid) * 4 + cb] =
+            (sm_wss[tid][0] + sm_wss[tid][1]) + (sm_wss[tid][2] + sm_wss[tid][3]);
+    }
+
+    __shared__ int sm_last;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+        int old;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;" : "=r"(old) : "l"(&d_bar_head[head]) : "memory");
+        sm_last = (old == 3) ? 1 : 0;
+        if (sm_last) { d_bar_head[head] = 0; __threadfence(); }
+    }
+    __syncthreads();
+    if (!sm_last) return;
+
+    const int col = warp * 32 + lane;
+    const float gam = __ldg(gamma + col);
+    for (int t = 0; t < T; ++t) {
+        const float* ssp = d_gdn_ss + (size_t)(head * T + t) * 4;
+        const float tot = (__ldcg(ssp + 0) + __ldcg(ssp + 1)) + (__ldcg(ssp + 2) + __ldcg(ssp + 3));
+        const float scale = rsqrtf(tot * (1.0f / 128.0f) + eps);
+        const float oc = __ldcg(y_out + (size_t)t * y_dim + head * S + col);
+        const float zz = __ldg(qkvz + (size_t)t * z_stride + C + head * S + col);
+        const float yv = oc * scale * gam * sigmoidf_(zz);
+        y_out[(size_t)t * y_dim + head * S + col] = yv;
+        warp_quantize_32(yv, t, head * 4 + warp, y_dim, T, q_dp, q_tc, ds, write_tc);
+    }
+}
+
+// Odyssey Canto I: 256-CTA (dim3(32, 8)) <=64-Reg 100%-Occupancy GDN Recurrence + Norm + Quant!
+//   - Half registers (s[4][4] = 16 vs 32 regs -> 8 CTAs/SM = 32 warps/SM on SM75, 2x occupancy!)
+//   - Vectorized float4 v-loads & zero-scale-mul s16=16*S register representation for FP16_STATE
+//     (eliminates ALL 8 FMULs per col per token in Crazy FP16 -> beats FP32 while bit-exact!)
+//   - Requires d_gdn_ss sized [h_v, MAX_T, 8] floats!
+template <bool FP16_STATE>
+__global__ void __launch_bounds__(128) k_gdn_step_norm_quant_v2(
+    void* __restrict__ state_v,       // [32, 128, 128] (head, col, r) FP32 or scaled FP16 (x16)
+    const float* __restrict__ qkv,    // [T, 8192]
+    const float* __restrict__ qkvz,   // [T, 12288] (z starts at +8192)
+    const float* __restrict__ gate,   // [T, 32]
+    const float* __restrict__ beta,   // [T, 32]
+    const float* __restrict__ gamma,  // [128]
+    float* __restrict__ y_out,        // [T, 4096]
+    int8_t* __restrict__ q_dp, int32_t* __restrict__ q_tc, float2* __restrict__ ds,
+    float* __restrict__ d_gdn_ss,     // [32, MAX_T, 8] partial sum-of-squares per head/t/cb
+    int32_t* __restrict__ d_bar_head, // [32] per-head atomic completion counter
+    const int32_t* __restrict__ tree_parent,
+    float* __restrict__ d_pivot_buf,  // [4, 32, 128, 128] L2-resident scratch for pivot forks
+    int T, int h_k, int h_v, int S, float eps, bool commit_state, bool commit_root, bool write_tc)
+{
+    const int head = blockIdx.x;  // 0..31
+    const int cb   = blockIdx.y;  // 0..7 (16 cols/block -> 4 cols/warp!)
+    const int tid  = threadIdx.x; // 0..127
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;    // 0..31 -> r = lane*4..+3
+    const int qh   = head % h_k;  // GGUF tiled pairing!
+    const int C    = (2 * h_k + h_v) * S; // 8192
+    const int z_stride = C + h_v * S;     // 12288
+    const int y_dim = h_v * S;            // 4096
+    const int col0 = cb * 16 + warp * 4;  // 4 consecutive cols per warp
+
+    float s[4][4];
+    const size_t head_base = ((size_t)head * 128 + col0) * 128 + lane * 4;
+    auto load_state = [&]() {
+        if constexpr (FP16_STATE) {
+            const half* sb = reinterpret_cast<const half*>(state_v) + head_base;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint2 h4 = *reinterpret_cast<const uint2*>(sb + (size_t)j * 128);
+                float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h4.x));
+                float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h4.y));
+                // Keep s pre-scaled by 16x in registers (exact power-of-2 exponent shift -> 0 ULP!)
+                s[j][0] = f0.x; s[j][1] = f0.y;
+                s[j][2] = f1.x; s[j][3] = f1.y;
+            }
+        } else {
+            const float* sb = reinterpret_cast<const float*>(state_v) + head_base;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float4 fv = *reinterpret_cast<const float4*>(sb + (size_t)j * 128);
+                s[j][0] = fv.x; s[j][1] = fv.y; s[j][2] = fv.z; s[j][3] = fv.w;
+            }
+        }
+    };
+    auto store_state = [&]() {
+        if constexpr (FP16_STATE) {
+            half* sb = reinterpret_cast<half*>(state_v) + head_base;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                half2 h0 = __float22half2_rn(make_float2(s[j][0], s[j][1]));
+                half2 h1 = __float22half2_rn(make_float2(s[j][2], s[j][3]));
+                uint2 pk;
+                pk.x = *reinterpret_cast<const uint32_t*>(&h0);
+                pk.y = *reinterpret_cast<const uint32_t*>(&h1);
+                *reinterpret_cast<uint2*>(sb + (size_t)j * 128) = pk;
+            }
+        } else {
+            float* sb = reinterpret_cast<float*>(state_v) + head_base;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                *reinterpret_cast<float4*>(sb + (size_t)j * 128) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+            }
+        }
+    };
+    load_state();
+
+    __shared__ float sm_wss[16][4];
+    constexpr float kInvSqrt128 = 0.08838834764831844f;
+    constexpr float kOutScale   = FP16_STATE ? (kInvSqrt128 * 0.0625f) : kInvSqrt128;
+
+    const size_t pivot_slot_stride = (size_t)h_v * S * S;
+    int pn0 = -1, pn1 = -1, pn2 = -1, pn3 = -1;
+    int n_piv = 0;
+    if (tree_parent != nullptr && d_pivot_buf != nullptr) {
+        for (int k = 2; k < T; ++k) {
+            const int pk = tree_parent[k];
+            if (pk > 0 && pk != k - 1 && pk != pn0 && pk != pn1 && pk != pn2 && pk != pn3) {
+                if      (n_piv == 0) { pn0 = pk; n_piv = 1; }
+                else if (n_piv == 1) { pn1 = pk; n_piv = 2; }
+                else if (n_piv == 2) { pn2 = pk; n_piv = 3; }
+                else if (n_piv == 3) { pn3 = pk; n_piv = 4; }
+            }
+        }
+    }
+
+    for (int t = 0; t < T; ++t) {
+        if (t > 1 && tree_parent != nullptr) {
+            const int pt = tree_parent[t];
+            if (pt == 0) {
+                load_state();
+            } else if (pt > 0 && pt != t - 1 && d_pivot_buf != nullptr) {
+                const int slot = (pt == pn0) ? 0 : ((pt == pn1) ? 1 : ((pt == pn2) ? 2 : 3));
+                const float* pb = d_pivot_buf + (size_t)slot * pivot_slot_stride + head_base;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float4 fv = *reinterpret_cast<const float4*>(pb + (size_t)j * 128);
+                    s[j][0] = fv.x; s[j][1] = fv.y; s[j][2] = fv.z; s[j][3] = fv.w;
+                }
+            }
+        }
+        const float* qt = qkv + (size_t)t * C;
+        const float* kt = qt + h_k * S;
+        const float* vt = qt + 2 * h_k * S + head * S;
+        const float4 k4 = __ldg(reinterpret_cast<const float4*>(kt + qh * 128 + lane * 4));
+        const float4 q4 = __ldg(reinterpret_cast<const float4*>(qt + qh * 128 + lane * 4));
+        const float4 v4 = __ldg(reinterpret_cast<const float4*>(vt + col0));
+        const float va[4] = {v4.x, v4.y, v4.z, v4.w};
+        const float g   = __expf(__ldg(gate + (size_t)t * h_v + head));
+        const float bt  = __ldg(beta + (size_t)t * h_v + head);
+        float* yt = y_out + (size_t)t * y_dim + head * S;
+
+        float wss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = col0 + j;
+            float kv = fmaf(s[j][0], k4.x, fmaf(s[j][1], k4.y, fmaf(s[j][2], k4.z, s[j][3] * k4.w)));
+            kv = warp_sum(kv);
+            const float vj = FP16_STATE ? __fmul_rn(va[j], 16.0f) : va[j];
+            const float delta = fmaf(-g, kv, vj) * bt;
+            s[j][0] = fmaf(g, s[j][0], k4.x * delta);
+            s[j][1] = fmaf(g, s[j][1], k4.y * delta);
+            s[j][2] = fmaf(g, s[j][2], k4.z * delta);
+            s[j][3] = fmaf(g, s[j][3], k4.w * delta);
+            float o = fmaf(s[j][0], q4.x, fmaf(s[j][1], q4.y, fmaf(s[j][2], q4.z, s[j][3] * q4.w)));
+            o = warp_sum(o);
+            if constexpr (FP16_STATE) {
+                if (t + 1 < T) {
+                    half2 h0 = __float22half2_rn(make_float2(s[j][0], s[j][1]));
+                    half2 h1 = __float22half2_rn(make_float2(s[j][2], s[j][3]));
+                    float2 f0 = __half22float2(h0);
+                    float2 f1 = __half22float2(h1);
+                    s[j][0] = f0.x; s[j][1] = f0.y;
+                    s[j][2] = f1.x; s[j][3] = f1.y;
+                }
+            }
+            if (lane == 0) {
+                const float oc = o * kOutScale;
+                yt[col] = oc;
+                wss = fmaf(oc, oc, wss);
+            }
+        }
+        if (lane == 0) sm_wss[t][warp] = wss;
+        if (n_piv > 0 && d_pivot_buf != nullptr) {
+            const int save_slot = (t == pn0) ? 0
+                                : ((t == pn1) ? 1
+                                : ((t == pn2) ? 2
+                                : ((t == pn3) ? 3 : -1)));
+            if (save_slot >= 0) {
+                float* pb = d_pivot_buf + (size_t)save_slot * pivot_slot_stride + head_base;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    *reinterpret_cast<float4*>(pb + (size_t)j * 128) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+                }
+            }
+        }
+        if (t == 0 && commit_root) {
+            store_state();
+        }
+    }
+
+    if (commit_state) {
+        store_state();
+    }
+
+    __syncthreads();
+    if (tid < T) {
+        d_gdn_ss[(size_t)(head * T + tid) * 8 + cb] =
+            (sm_wss[tid][0] + sm_wss[tid][1]) + (sm_wss[tid][2] + sm_wss[tid][3]);
+    }
+
+    __shared__ int sm_last;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+        int old;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;" : "=r"(old) : "l"(&d_bar_head[head]) : "memory");
+        sm_last = (old == 7) ? 1 : 0;
+        if (sm_last) { d_bar_head[head] = 0; __threadfence(); }
+    }
+    __syncthreads();
+    if (!sm_last) return;
+
+    const int col = warp * 32 + lane;
+    const float gam = __ldg(gamma + col);
+    for (int t = 0; t < T; ++t) {
+        const float* ssp = d_gdn_ss + (size_t)(head * T + t) * 8;
+        const float s0 = (__ldcg(ssp + 0) + __ldcg(ssp + 1)) + (__ldcg(ssp + 2) + __ldcg(ssp + 3));
+        const float s1 = (__ldcg(ssp + 4) + __ldcg(ssp + 5)) + (__ldcg(ssp + 6) + __ldcg(ssp + 7));
+        const float scale = rsqrtf((s0 + s1) * (1.0f / 128.0f) + eps);
         const float oc = __ldcg(y_out + (size_t)t * y_dim + head * S + col);
         const float zz = __ldg(qkvz + (size_t)t * z_stride + C + head * S + col);
         const float yv = oc * scale * gam * sigmoidf_(zz);
@@ -1073,12 +1460,13 @@ __global__ void __launch_bounds__(128) k_gdn_prefill_norm_quant(
     }
 
     __shared__ int sm_last;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
     __syncthreads();
     if (tid == 0) {
-        __threadfence();
-        int old = atomicAdd(&d_bar_head[head], 1);
+        int old;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;" : "=r"(old) : "l"(&d_bar_head[head]) : "memory");
         sm_last = (old == 7) ? 1 : 0;
-        if (sm_last) d_bar_head[head] = 0;
+        if (sm_last) { d_bar_head[head] = 0; __threadfence(); }
     }
     __syncthreads();
     if (!sm_last) return;
@@ -1852,8 +2240,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_state_all(
             uint2 h4 = *reinterpret_cast<const uint2*>(sb + (size_t)j * 128);
             float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h4.x));
             float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h4.y));
-            s[j][0] = f0.x * 0.0625f; s[j][1] = f0.y * 0.0625f;
-            s[j][2] = f1.x * 0.0625f; s[j][3] = f1.y * 0.0625f;
+            s[j][0] = f0.x; s[j][1] = f0.y;
+            s[j][2] = f1.x; s[j][3] = f1.y;
         }
     } else {
         const float* sb = reinterpret_cast<const float*>(state_v) + head_base;
@@ -1876,19 +2264,20 @@ __global__ void __launch_bounds__(128) k_gdn_commit_state_all(
             const int col = col0 + j;
             float kv = fmaf(s[j][0], k4.x, fmaf(s[j][1], k4.y, fmaf(s[j][2], k4.z, s[j][3] * k4.w)));
             kv = warp_sum(kv);
-            const float delta = (__ldg(vt + col) - g * kv) * bt;
+            const float vj = FP16_STATE ? __fmul_rn(__ldg(vt + col), 16.0f) : __ldg(vt + col);
+            const float delta = fmaf(-g, kv, vj) * bt;
             s[j][0] = fmaf(g, s[j][0], k4.x * delta);
             s[j][1] = fmaf(g, s[j][1], k4.y * delta);
             s[j][2] = fmaf(g, s[j][2], k4.z * delta);
             s[j][3] = fmaf(g, s[j][3], k4.w * delta);
             if constexpr (FP16_STATE) {
                 if (step + 1 < K) {
-                    half2 h0 = __float22half2_rn(make_float2(s[j][0] * 16.0f, s[j][1] * 16.0f));
-                    half2 h1 = __float22half2_rn(make_float2(s[j][2] * 16.0f, s[j][3] * 16.0f));
+                    half2 h0 = __float22half2_rn(make_float2(s[j][0], s[j][1]));
+                    half2 h1 = __float22half2_rn(make_float2(s[j][2], s[j][3]));
                     float2 f0 = __half22float2(h0);
                     float2 f1 = __half22float2(h1);
-                    s[j][0] = f0.x * 0.0625f; s[j][1] = f0.y * 0.0625f;
-                    s[j][2] = f1.x * 0.0625f; s[j][3] = f1.y * 0.0625f;
+                    s[j][0] = f0.x; s[j][1] = f0.y;
+                    s[j][2] = f1.x; s[j][3] = f1.y;
                 }
             }
         }
@@ -1898,8 +2287,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_state_all(
         half* sb = reinterpret_cast<half*>(state_v) + head_base;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            half2 h0 = __float22half2_rn(make_float2(s[j][0] * 16.0f, s[j][1] * 16.0f));
-            half2 h1 = __float22half2_rn(make_float2(s[j][2] * 16.0f, s[j][3] * 16.0f));
+            half2 h0 = __float22half2_rn(make_float2(s[j][0], s[j][1]));
+            half2 h1 = __float22half2_rn(make_float2(s[j][2], s[j][3]));
             uint2 pk;
             pk.x = *reinterpret_cast<const uint32_t*>(&h0);
             pk.y = *reinterpret_cast<const uint32_t*>(&h1);
@@ -5842,6 +6231,62 @@ void op_gdn_step_norm_quant(void* d_state, const float* d_qkv, const float* d_qk
         }
         return;
     }
+    bool write_tc = (T >= 4);
+    if (fp16_state) {
+        k_gdn_step_norm_quant_4cb_s16<<<dim3(h_v, 4), 128, 0, s>>>(
+            d_state, d_qkv, d_qkvz, d_gate, d_beta, d_ssm_norm, d_y_out,
+            act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
+            d_tree_parent, d_pivot_buf, T, h_k, h_v, S, eps, commit_state, commit_root, write_tc);
+    } else {
+        k_gdn_step_norm_quant<false><<<dim3(h_v, 4), 128, 0, s>>>(
+            d_state, d_qkv, d_qkvz, d_gate, d_beta, d_ssm_norm, d_y_out,
+            act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
+            d_tree_parent, d_pivot_buf, T, h_k, h_v, S, eps, commit_state, commit_root, write_tc);
+    }
+}
+
+void op_gdn_step_norm_quant_4cb_s16(void* d_state, const float* d_qkv, const float* d_qkvz,
+                                    const float* d_gate, const float* d_beta, const float* d_ssm_norm,
+                                    float* d_y_out, QuantAct& act_4096,
+                                    float* d_gdn_ss, int32_t* d_bar_head,
+                                    int T, int h_k, int h_v, int S, float eps, bool commit_state,
+                                    cudaStream_t s, bool commit_root,
+                                    const int32_t* d_tree_parent, float* d_pivot_buf) {
+    bool write_tc = (T >= 4);
+    k_gdn_step_norm_quant_4cb_s16<<<dim3(h_v, 4), 128, 0, s>>>(
+        d_state, d_qkv, d_qkvz, d_gate, d_beta, d_ssm_norm, d_y_out,
+        act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
+        d_tree_parent, d_pivot_buf, T, h_k, h_v, S, eps, commit_state, commit_root, write_tc);
+}
+
+void op_gdn_step_norm_quant_8cb_test(void* d_state, const float* d_qkv, const float* d_qkvz,
+                                     const float* d_gate, const float* d_beta, const float* d_ssm_norm,
+                                     float* d_y_out, QuantAct& act_4096,
+                                     float* d_gdn_ss, int32_t* d_bar_head,
+                                     int T, int h_k, int h_v, int S, float eps, bool commit_state,
+                                     cudaStream_t s, bool fp16_state, bool commit_root,
+                                     const int32_t* d_tree_parent, float* d_pivot_buf) {
+    bool write_tc = (T >= 4);
+    if (fp16_state) {
+        k_gdn_step_norm_quant_v2<true><<<dim3(h_v, 8), 128, 0, s>>>(
+            d_state, d_qkv, d_qkvz, d_gate, d_beta, d_ssm_norm, d_y_out,
+            act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
+            d_tree_parent, d_pivot_buf, T, h_k, h_v, S, eps, commit_state, commit_root, write_tc);
+    } else {
+        k_gdn_step_norm_quant_v2<false><<<dim3(h_v, 8), 128, 0, s>>>(
+            d_state, d_qkv, d_qkvz, d_gate, d_beta, d_ssm_norm, d_y_out,
+            act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
+            d_tree_parent, d_pivot_buf, T, h_k, h_v, S, eps, commit_state, commit_root, write_tc);
+    }
+}
+
+void op_gdn_step_norm_quant_ref(void* d_state, const float* d_qkv, const float* d_qkvz,
+                                const float* d_gate, const float* d_beta, const float* d_ssm_norm,
+                                float* d_y_out, QuantAct& act_4096,
+                                float* d_gdn_ss, int32_t* d_bar_head,
+                                int T, int h_k, int h_v, int S, float eps, bool commit_state,
+                                cudaStream_t s, bool fp16_state, bool commit_root,
+                                const int32_t* d_tree_parent, float* d_pivot_buf) {
     bool write_tc = (T >= 4);
     if (fp16_state) {
         k_gdn_step_norm_quant<true><<<dim3(h_v, 4), 128, 0, s>>>(

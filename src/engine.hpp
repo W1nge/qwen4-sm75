@@ -42,7 +42,7 @@ struct EngineConfig {
     bool use_graphs = true;
     int max_spec_T = 8;       // captured verify widths 1..max_spec_T (up to 16)
     int prefill_chunk = 1088; // v13 Phase 2B: 68-SM Exact-Wave 1088t (68x16=136 QSA CTAs = 2.000 waves, 0 idle SMs!)
-    int coop_hc_mode = 1;     // v7 Pillar 2: 0=off, 1=T1..3 (optimal default!), 2=T1..16, 3=T4..16
+    int coop_hc_mode = 5;     // Odyssey Canto I: 0=off, 1=v1 T1..3, 2=v1 T1..16, 3=v1 T4..16, 5=v2-512t T1..3 + L1-cached T>=4 (optimal!)
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
     int qsa_sparse_k = -1;    // v11: -1=auto (101 when max_ctx>=131072 && kv_qmode==1 or tiered, else 0), 0=dense exact, >0=base K_top
@@ -221,6 +221,7 @@ public:
     bool profile_forward(const int32_t* tokens, int T);
     bool profile_prefill(int T, int sim_pos);
     void diag_gdn_moe_stats(const int32_t* tokens, int T);
+    bool run_kernel_selftest();
 
     // v7 Pillar 5: Self-Calibrated imatrix collection over calibration prompts!
     bool imat_cal_begin(std::string& err);
@@ -380,6 +381,7 @@ private:
     int32_t* d_arg_idx_   = nullptr; // [MAX_T, 8192] fused LM Head per-block argmax indices
     bool has_68_sms_ = false;
     bool can_mega_hc_ = false;
+    bool can_mega_hc_v2_ = false;
 
     QuantAct act_hd_, act_lr_, act_d_, act_4096_, act_512_;
     MoeGroupPlan moe_plan_;
@@ -521,7 +523,8 @@ private:
 
     void record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st,
                         uint32_t skip_mask = 0, bool allow_sparse = true, bool tiered_resolve = false,
-                        bool warm_lru = false, int seg_idx = -1, StageEvTimer* stimer = nullptr);
+                        bool warm_lru = false, int seg_idx = -1, StageEvTimer* stimer = nullptr,
+                        int stop_layer = -1, int stop_stage = 0);
     void record_commit(cudaStream_t st);
     bool ensure_graph_t1(std::string& err);
     bool ensure_graph_t1_seg(std::string& err);

@@ -88,6 +88,34 @@ void op_gdn_step_norm_quant(void* d_state, const float* d_qkv, const float* d_qk
                             const int32_t* d_tree_parent = nullptr,
                             float* d_pivot_buf = nullptr);
 
+// Reference dim3(32, 4) GDN step kernel for --kernel-selftest bit-exact verification
+void op_gdn_step_norm_quant_ref(void* d_state, const float* d_qkv, const float* d_qkvz,
+                                const float* d_gate, const float* d_beta, const float* d_ssm_norm,
+                                float* d_y_out, QuantAct& act_4096,
+                                float* d_gdn_ss, int32_t* d_bar_head,
+                                int T, int h_k, int h_v, int S, float eps, bool commit_state, cudaStream_t s,
+                                bool fp16_state = false, bool commit_root = false,
+                                const int32_t* d_tree_parent = nullptr,
+                                float* d_pivot_buf = nullptr);
+
+void op_gdn_step_norm_quant_4cb_s16(void* d_state, const float* d_qkv, const float* d_qkvz,
+                                    const float* d_gate, const float* d_beta, const float* d_ssm_norm,
+                                    float* d_y_out, QuantAct& act_4096,
+                                    float* d_gdn_ss, int32_t* d_bar_head,
+                                    int T, int h_k, int h_v, int S, float eps, bool commit_state, cudaStream_t s,
+                                    bool commit_root = false,
+                                    const int32_t* d_tree_parent = nullptr,
+                                    float* d_pivot_buf = nullptr);
+
+void op_gdn_step_norm_quant_8cb_test(void* d_state, const float* d_qkv, const float* d_qkvz,
+                                     const float* d_gate, const float* d_beta, const float* d_ssm_norm,
+                                     float* d_y_out, QuantAct& act_4096,
+                                     float* d_gdn_ss, int32_t* d_bar_head,
+                                     int T, int h_k, int h_v, int S, float eps, bool commit_state, cudaStream_t s,
+                                     bool fp16_state = false, bool commit_root = false,
+                                     const int32_t* d_tree_parent = nullptr,
+                                     float* d_pivot_buf = nullptr);
+
 //    v10 Pillar 1A v2: Chunkwise Parallel WY Gated DeltaNet (C=64, 1-wave register-S HMMA.1688.F32, uint4!)
 struct GdnWyScratch {
     half*  W  = nullptr; // [32, max_chunks, 64, 128]

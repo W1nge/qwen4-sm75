@@ -232,6 +232,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
     has_68_sms_ = (sm_count >= 68);
     can_mega_hc_ = has_68_sms_ && hc_mega_supported();
+    can_mega_hc_v2_ = has_68_sms_ && hc_mega_v2_supported();
     size_t vfree0 = 0, vtot0 = 0;
     cudaMemGetInfo(&vfree0, &vtot0);
     const bool is_lossless = (cfg_.dense_qmode == 0 && !cfg_.w4_hc && !cfg_.w4_lm &&
@@ -1233,7 +1234,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
         d_ple_normg_= c.take<float>((size_t)MAX_T * HD);
         d_gdn_ab_   = c.take<float>((size_t)MAX_T * 64);
         d_gdn_y_    = c.take<float>((size_t)MAX_T * 4096);
-        d_gdn_ss_   = c.take<float>((size_t)GDN_HV * MAX_T * 4);
+        d_gdn_ss_   = c.take<float>((size_t)GDN_HV * MAX_T * 8);
         d_gdn_pivot_= c.take<float>((size_t)4 * GDN_HV * GDN_S * GDN_S); // v10 Pillar 2C: 4-slot (8 MiB) shared mid-chain pivot scratch!
         d_hc_ss_part_ = c.take<float>((size_t)MAX_T * HC * (D >> 4));
         d_qsa_qkv_  = c.take<float>((size_t)MAX_T * 9216);
@@ -1354,7 +1355,7 @@ void Qwen4Sm75Engine::reset() {
     cudaStreamSynchronize(s_);
 }
 
-void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse, bool tiered_resolve, bool warm_lru, int seg_idx, StageEvTimer* stimer) {
+void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logits, bool spec_accept, cudaStream_t st, uint32_t skip_mask, bool allow_sparse, bool tiered_resolve, bool warm_lru, int seg_idx, StageEvTimer* stimer, int stop_layer, int stop_stage) {
     // skip_mask bits (ONLY used by graph ablation profiler; 0 in all normal runs!):
     //  bit 0: skip HC, bit 1: skip GDN proj, bit 2: skip GDN rec, bit 3: skip QSA,
     //  bit 4: skip Router, bit 5: skip SharedExp, bit 6: skip MoE GU/Sw/DN, bit 7: skip Combine, bit 8: skip LMHead
@@ -1382,10 +1383,13 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
     const uint32_t* tm = use_tree ? d_tree_mask_   : nullptr;
     int32_t*        wp = use_tree ? d_win_path_    : nullptr;
 
-    const bool use_mega_hc = can_mega_hc_ && ((skip_mask & (1u | 512u | 1024u | 2048u | 4096u)) == 0u) &&
+    const bool use_mega_hc_v2 = can_mega_hc_v2_ && ((skip_mask & (1u | 512u | 1024u | 2048u | 4096u)) == 0u) &&
+                                ((cfg_.coop_hc_mode == 4 && T <= 8) ||
+                                 (cfg_.coop_hc_mode == 5 && T <= 3));
+    const bool use_mega_hc = use_mega_hc_v2 || (can_mega_hc_ && ((skip_mask & (1u | 512u | 1024u | 2048u | 4096u)) == 0u) &&
                              ((cfg_.coop_hc_mode == 2) ||
                               (cfg_.coop_hc_mode == 1 && T <= 3) ||
-                              (cfg_.coop_hc_mode == 3 && T >= 4));
+                              (cfg_.coop_hc_mode == 3 && T >= 4)));
 
     auto run_hc_read = [&](const HcLayerWeights& hc, bool has_inj, bool quant_mixed, cudaStream_t cs, bool fwht_d = false) {
         if (skip_mask & 1u) { hc_norm_done = false; hc_ss_ready = false; return; }
@@ -1394,9 +1398,17 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
             const float* d_R_opt  = hc_norm_done ? nullptr : d_R_;
             const float* d_ss_opt = (!hc_norm_done && hc_ss_ready) ? d_hc_ss_part_ : nullptr;
             const float* d_wn_opt = hc_norm_done ? nullptr : hc.d_norm;
-            if (hc_mega_sm75(hc.down_inj, hc.up, d_R_opt, d_ss_opt, d_wn_opt, EPS,
-                             d_xn_, act_hd_, has_inj ? d_inj_ : nullptr, d_mixed_,
-                             quant_mixed ? &act_d_ : nullptr, d_split_, d_bar_state_ + 10, T, D, cs, fwht_d)) {
+            bool ok = false;
+            if (use_mega_hc_v2) {
+                ok = hc_mega_v2_sm75(hc.down_inj, hc.up, d_R_opt, d_ss_opt, d_wn_opt, EPS,
+                                     d_xn_, act_hd_, has_inj ? d_inj_ : nullptr, d_mixed_,
+                                     quant_mixed ? &act_d_ : nullptr, d_split_, d_bar_state_ + 10, T, D, cs, fwht_d);
+            } else {
+                ok = hc_mega_sm75(hc.down_inj, hc.up, d_R_opt, d_ss_opt, d_wn_opt, EPS,
+                                  d_xn_, act_hd_, has_inj ? d_inj_ : nullptr, d_mixed_,
+                                  quant_mixed ? &act_d_ : nullptr, d_split_, d_bar_state_ + 10, T, D, cs, fwht_d);
+            }
+            if (ok) {
                 hc_norm_done = false;
                 hc_ss_ready  = false;
                 st_e(_ti);
@@ -1436,6 +1448,7 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
             }
 
             run_hc_read(lw.hc_attn, true, true, st);
+            if (stop_layer == l && stop_stage == 1) return;
 
             if (tap_ptr < 5 && l == kTapLayers[tap_ptr]) {
                 cudaMemcpy2DAsync(d_taps_packed_ + (size_t)tap_ptr * D, (size_t)(5 * D) * 4,
@@ -1571,24 +1584,39 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
             }
         }
 
+        if (stop_layer == l && stop_stage == 2) return;
         const int active_k = cfg_.layer_topk(l);
         const bool run_sh  = !(skip_mask & 32u);
         const bool run_moe = !(skip_mask & 64u);
         const bool fuse_cpu_t1_kick = (T == 1 && run_moe && cpu_moe_.ready() && !imat_cal_active_ && !(skip_mask & 16u));
         bool did_fused_router = false;
-        if (T == 1 && use_mega_hc && !(skip_mask & (1u | 16u)) && !imat_cal_active_) {
+        if (((T == 1) || (use_mega_hc_v2 && T >= 4 && T <= 8)) && use_mega_hc && !(skip_mask & (1u | 16u)) && !imat_cal_active_) {
             const float* d_R_opt  = hc_norm_done ? nullptr : d_R_;
             const float* d_ss_opt = (!hc_norm_done && hc_ss_ready) ? d_hc_ss_part_ : nullptr;
             const float* d_wn_opt = hc_norm_done ? nullptr : lw.hc_ffn.d_norm;
             int _thr = st_b(1);
-            if (hc_mega_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_opt, d_ss_opt, d_wn_opt, EPS,
-                             d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
-                             1, D, st, lw.fwht_gu,
-                             &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
-                             N_EXP, active_k, cfg_.moe_drop_w,
-                             fuse_cpu_t1_kick ? (d_exp_is_cold_ + (size_t)l * N_EXP) : nullptr,
-                             fuse_cpu_t1_kick ? d_cpu_mb_ : nullptr,
-                             fuse_cpu_t1_kick ? d_cpu_sync_ : nullptr, l)) {
+            bool ok = false;
+            if (use_mega_hc_v2) {
+                ok = hc_mega_v2_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_opt, d_ss_opt, d_wn_opt, EPS,
+                                     d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
+                                     T, D, st, lw.fwht_gu,
+                                     &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                     (T >= 4) ? &moe_plan_ : nullptr,
+                                     N_EXP, active_k, cfg_.moe_drop_w,
+                                     fuse_cpu_t1_kick ? (d_exp_is_cold_ + (size_t)l * N_EXP) : nullptr,
+                                     fuse_cpu_t1_kick ? d_cpu_mb_ : nullptr,
+                                     fuse_cpu_t1_kick ? d_cpu_sync_ : nullptr, l);
+            } else if (T == 1) {
+                ok = hc_mega_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_opt, d_ss_opt, d_wn_opt, EPS,
+                                  d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
+                                  1, D, st, lw.fwht_gu,
+                                  &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                  N_EXP, active_k, cfg_.moe_drop_w,
+                                  fuse_cpu_t1_kick ? (d_exp_is_cold_ + (size_t)l * N_EXP) : nullptr,
+                                  fuse_cpu_t1_kick ? d_cpu_mb_ : nullptr,
+                                  fuse_cpu_t1_kick ? d_cpu_sync_ : nullptr, l);
+            }
+            if (ok) {
                 hc_norm_done = false;
                 hc_ss_ready  = false;
                 did_fused_router = true;
@@ -1609,6 +1637,7 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
                 st_e(_tr);
             }
         }
+        if (stop_layer == l && stop_stage == 3) return;
         if (imat_cal_active_) {
             op_imat_accum_gu(d_mixed_, d_cal_h_gu_ + (size_t)l * D, T, D, st);
         }
@@ -1714,6 +1743,7 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
                 st_e(_tcb);
             }
         }
+        if (stop_layer == l) return;
     }
 
     if (commit_state && T == 1 && d_ptr_qsa_kmin_ != nullptr && (!tiered_kv_.is_ready() || allow_sparse)) {
@@ -3429,6 +3459,426 @@ void Qwen4Sm75Engine::diag_gdn_moe_stats(const int32_t* tokens, int T) {
     for (int k = 0; k < 8; ++k) std::fprintf(stderr, " %.3f", rank_w[k] / (L * T));
     std::fprintf(stderr, "\n  avg unique experts/layer=%.1f / %d | singletons=%.1f | sing<0.04=%.1f <0.06=%.1f <0.08=%.1f <0.10=%.1f\n",
                  tot_uniq / L, T * TOP_K, tot_sing / L, sing_lt[0] / L, sing_lt[1] / L, sing_lt[2] / L, sing_lt[3] / L);
+}
+
+bool Qwen4Sm75Engine::run_kernel_selftest() {
+    flush_pending_commit();
+    std::fprintf(stderr, "\n=== [selftest] Odyssey Kernel Bit-Exactness & 100-Iter CUDA-Graph Micro-Bench (fp16_gdn=%d, mega_v2=%d) ===\n",
+                 (int)cfg_.gdn_fp16, (int)can_mega_hc_v2_);
+    bool all_ok = true;
+
+    // Helper: capture 50-iter CUDA Graph of `fn` and measure true zero-jitter GPU us/call!
+    auto bench_us = [&](auto fn, int iters = 50) -> double {
+        for (int w = 0; w < 3; ++w) fn();
+        cudaStreamSynchronize(s_);
+        cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal);
+        for (int i = 0; i < iters; ++i) fn();
+        cudaGraph_t g = nullptr;
+        cudaStreamEndCapture(s_, &g);
+        cudaGraphExec_t ge = nullptr;
+        cudaGraphInstantiate(&ge, g, 0);
+        cudaGraphDestroy(g);
+        cudaGraphUpload(ge, s_);
+        for (int w = 0; w < 2; ++w) cudaGraphLaunch(ge, s_);
+        cudaStreamSynchronize(s_);
+        cudaEvent_t ea, eb; cudaEventCreate(&ea); cudaEventCreate(&eb);
+        cudaEventRecord(ea, s_);
+        for (int r = 0; r < 3; ++r) cudaGraphLaunch(ge, s_);
+        cudaEventRecord(eb, s_);
+        cudaStreamSynchronize(s_);
+        float ms = 0.0f; cudaEventElapsedTime(&ms, ea, eb);
+        cudaEventDestroy(ea); cudaEventDestroy(eb);
+        cudaGraphExecDestroy(ge);
+        return (ms * 1000.0) / (double)(iters * 3);
+    };
+
+    // Prime realistic activations via a 16-tok prefill + 200ms GPU P0-boost clock warmup!
+    const int32_t seed_toks[16] = {151644, 872, 198, 25008, 504, 220, 16, 311, 220, 17, 15, 13, 151645, 198, 151644, 77091};
+    int32_t dummy_next = 0;
+    prefill(seed_toks, 16, dummy_next);
+    const int32_t test_toks[16] = {dummy_next, 1156, 6587, 220, 16, 310, 20, 15, 32, 33, 34, 35, 36, 37, 38, 39};
+    embed_ram_.gather(test_toks, 16, h_x0_pin_);
+    cudaMemcpyAsync(d_x0_, h_x0_pin_, (size_t)16 * D * 4, cudaMemcpyHostToDevice, s_);
+    op_embed_broadcast_norm_quant(d_x0_, d_R_, layers_[0].hc_attn.d_norm, d_xn_, act_hd_, 16, D, EPS, s_);
+    hc_down_silu_quant_v4_sm75(layers_[0].hc_attn.down_inj, act_hd_, d_inj_, act_lr_, d_split_, d_bar_state_, 16, s_);
+    hc_up_mix_quant_sm75(layers_[0].hc_attn.up, act_lr_, d_xn_, d_mixed_, &act_d_, 16, D, HC, s_);
+    // Burn ~150 ms of heavy GEMM to lock GPU boost clock at peak P0 before timing any kernel!
+    for (int w = 0; w < 200; ++w) {
+        sm75_matmul(layers_[0].gdn_qkvz, act_d_, nullptr, d_gdn_qkvz_sav_[0], 8, d_split_, s_);
+    }
+    cudaStreamSynchronize(s_);
+
+    // ---- TEST 1: GDN Step Recurrence + Norm + Quant (V13 4cb Ref vs V14 8cb & 4cb-s16!) ----
+    {
+        const LayerWeights& lw = layers_[0]; // Layer 0 is GDN (gi = 0)
+        const int gi = lw.gdn_idx;
+        const size_t st_bytes = (size_t)GDN_HV * GDN_S * GDN_S * (cfg_.gdn_fp16 ? 2 : 4);
+        std::vector<uint8_t> h_st_orig(st_bytes), h_st_ref(st_bytes), h_st_v2(st_bytes), h_st_t1_v2(st_bytes);
+        cudaMemcpyAsync(h_st_orig.data(), d_gdn_states_[gi], st_bytes, cudaMemcpyDeviceToHost, s_);
+        cudaStreamSynchronize(s_);
+
+        sm75_matmul(lw.gdn_qkvz, act_d_, nullptr, d_gdn_qkvz_sav_[gi], 8, d_split_, s_);
+        op_gdn_preprocess(d_gdn_qkvz_sav_[gi], (const half*)lw.gdn_ab.d_qs, d_mixed_, lw.d_conv_w, lw.d_dt_bias, lw.d_ssm_a,
+                          d_gdn_convs_[gi], d_gdn_qkv_sav_[gi], d_gdn_gate_sav_[gi], d_gdn_beta_sav_[gi],
+                          8, D, GDN_HK, GDN_HV, GDN_S, EPS, false, s_);
+        cudaStreamSynchronize(s_);
+
+        const int ts[3] = {1, 4, 8};
+        for (int ti = 0; ti < 3; ++ti) {
+            const int T = ts[ti];
+            const bool use_tp = (T == 8);
+            const int32_t h_tp[8] = {0, 0, 1, 0, 3, 1, 5, 0};
+            if (use_tp) cudaMemcpyAsync(d_tree_parent_, h_tp, 8 * 4, cudaMemcpyHostToDevice, s_);
+            const int32_t* tp = use_tp ? d_tree_parent_ : nullptr;
+            float* piv = use_tp ? d_gdn_pivot_ : nullptr;
+
+            // Run Ref (4cb)
+            cudaMemcpyAsync(d_gdn_states_[gi], h_st_orig.data(), st_bytes, cudaMemcpyHostToDevice, s_);
+            cudaMemsetAsync(d_bar_state_ + 16, 0, 32 * 4, s_);
+            op_gdn_step_norm_quant_ref(d_gdn_states_[gi], d_gdn_qkv_sav_[gi], d_gdn_qkvz_sav_[gi],
+                                       d_gdn_gate_sav_[gi], d_gdn_beta_sav_[gi], lw.d_ssm_norm,
+                                       d_gdn_y_, act_4096_, d_gdn_ss_, d_bar_state_ + 16,
+                                       T, GDN_HK, GDN_HV, GDN_S, EPS, (T == 1), s_, cfg_.gdn_fp16, use_tp, tp, piv);
+            std::vector<float> y_ref(T * 4096);
+            std::vector<int8_t> q_ref(T * 4096);
+            std::vector<float2> ds_ref(T * 128);
+            cudaMemcpyAsync(y_ref.data(), d_gdn_y_, T * 4096 * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(q_ref.data(), act_4096_.q_dp, T * 4096, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(ds_ref.data(), act_4096_.ds, T * 128 * 8, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(h_st_ref.data(), d_gdn_states_[gi], st_bytes, cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+
+            // Run V2 (8cb, s16 for FP16)
+            cudaMemcpyAsync(d_gdn_states_[gi], h_st_orig.data(), st_bytes, cudaMemcpyHostToDevice, s_);
+            cudaMemsetAsync(d_bar_state_ + 16, 0, 32 * 4, s_);
+            op_gdn_step_norm_quant_8cb_test(d_gdn_states_[gi], d_gdn_qkv_sav_[gi], d_gdn_qkvz_sav_[gi],
+                                            d_gdn_gate_sav_[gi], d_gdn_beta_sav_[gi], lw.d_ssm_norm,
+                                            d_gdn_y_, act_4096_, d_gdn_ss_, d_bar_state_ + 16,
+                                            T, GDN_HK, GDN_HV, GDN_S, EPS, (T == 1), s_, cfg_.gdn_fp16, use_tp, tp, piv);
+            std::vector<float> y_v2(T * 4096);
+            std::vector<int8_t> q_v2(T * 4096);
+            std::vector<float2> ds_v2(T * 128);
+            cudaMemcpyAsync(y_v2.data(), d_gdn_y_, T * 4096 * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(q_v2.data(), act_4096_.q_dp, T * 4096, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(ds_v2.data(), act_4096_.ds, T * 128 * 8, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(h_st_v2.data(), d_gdn_states_[gi], st_bytes, cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            if (T == 1) h_st_t1_v2 = h_st_v2;
+
+            float max_dy = 0.0f, max_st_err = 0.0f;
+            int q_diffs = 0, t1_t8_st_diffs = 0;
+            for (size_t i = 0; i < y_ref.size(); ++i) max_dy = std::max(max_dy, std::fabs(y_ref[i] - y_v2[i]));
+            for (size_t i = 0; i < q_ref.size(); ++i) if (q_ref[i] != q_v2[i]) ++q_diffs;
+            if (cfg_.gdn_fp16) {
+                const uint16_t* a = reinterpret_cast<const uint16_t*>(h_st_ref.data());
+                const uint16_t* b = reinterpret_cast<const uint16_t*>(h_st_v2.data());
+                const size_t n = st_bytes / 2;
+                for (size_t i = 0; i < n; ++i) {
+                    if (a[i] != b[i]) {
+                        float fa = __half2float(*reinterpret_cast<const half*>(&a[i]));
+                        float fb = __half2float(*reinterpret_cast<const half*>(&b[i]));
+                        max_st_err = std::max(max_st_err, std::fabs(fa - fb) * 0.0625f);
+                    }
+                }
+            } else {
+                const float* a = reinterpret_cast<const float*>(h_st_ref.data());
+                const float* b = reinterpret_cast<const float*>(h_st_v2.data());
+                for (size_t i = 0; i < st_bytes / 4; ++i) max_st_err = std::max(max_st_err, std::fabs(a[i] - b[i]));
+            }
+            if (T == 8) {
+                for (size_t i = 0; i < st_bytes; ++i) if (h_st_t1_v2[i] != h_st_v2[i]) ++t1_t8_st_diffs;
+            }
+
+            cudaMemcpyAsync(d_gdn_states_[gi], h_st_orig.data(), st_bytes, cudaMemcpyHostToDevice, s_);
+            double us_ref = bench_us([&]() {
+                op_gdn_step_norm_quant_ref(d_gdn_states_[gi], d_gdn_qkv_sav_[gi], d_gdn_qkvz_sav_[gi],
+                                           d_gdn_gate_sav_[gi], d_gdn_beta_sav_[gi], lw.d_ssm_norm,
+                                           d_gdn_y_, act_4096_, d_gdn_ss_, d_bar_state_ + 16,
+                                           T, GDN_HK, GDN_HV, GDN_S, EPS, (T == 1), s_, cfg_.gdn_fp16, false, nullptr, nullptr);
+            });
+            cudaMemcpyAsync(d_gdn_states_[gi], h_st_orig.data(), st_bytes, cudaMemcpyHostToDevice, s_);
+            double us_v2 = bench_us([&]() {
+                op_gdn_step_norm_quant_8cb_test(d_gdn_states_[gi], d_gdn_qkv_sav_[gi], d_gdn_qkvz_sav_[gi],
+                                                d_gdn_gate_sav_[gi], d_gdn_beta_sav_[gi], lw.d_ssm_norm,
+                                                d_gdn_y_, act_4096_, d_gdn_ss_, d_bar_state_ + 16,
+                                                T, GDN_HK, GDN_HV, GDN_S, EPS, (T == 1), s_, cfg_.gdn_fp16, false, nullptr, nullptr);
+            });
+            double us_4s16 = 0.0;
+            if (cfg_.gdn_fp16) {
+                cudaMemcpyAsync(d_gdn_states_[gi], h_st_orig.data(), st_bytes, cudaMemcpyHostToDevice, s_);
+                us_4s16 = bench_us([&]() {
+                    op_gdn_step_norm_quant_4cb_s16(d_gdn_states_[gi], d_gdn_qkv_sav_[gi], d_gdn_qkvz_sav_[gi],
+                                                   d_gdn_gate_sav_[gi], d_gdn_beta_sav_[gi], lw.d_ssm_norm,
+                                                   d_gdn_y_, act_4096_, d_gdn_ss_, d_bar_state_ + 16,
+                                                   T, GDN_HK, GDN_HV, GDN_S, EPS, (T == 1), s_, false, nullptr, nullptr);
+                });
+            }
+            const float dy_tol = cfg_.gdn_fp16 ? 5e-5f : 1e-5f;
+            const bool ok = (max_dy <= dy_tol) && (q_diffs == 0) && (max_st_err <= 1e-4f) && (t1_t8_st_diffs == 0);
+            if (!ok) all_ok = false;
+            std::fprintf(stderr, "  [GDN_step T=%d%s] %s | max_dy=%.2e max_st=%.2e q_diff=%d t1==t8_st=%d | 4cb=%.2f (30x=%.3f ms) -> 8cb=%.2f (30x=%.3f ms, %+.3f ms)",
+                         T, use_tp ? "+tree" : "     ", ok ? "PASS" : "FAIL",
+                         max_dy, max_st_err, q_diffs, t1_t8_st_diffs,
+                         us_ref, us_ref * 0.030, us_v2, us_v2 * 0.030, (us_v2 - us_ref) * 0.030);
+            if (cfg_.gdn_fp16) std::fprintf(stderr, " | 4cb_s16=%.2f (30x=%.3f ms)", us_4s16, us_4s16 * 0.030);
+            std::fprintf(stderr, "\n");
+        }
+        cudaMemcpyAsync(d_gdn_states_[gi], h_st_orig.data(), st_bytes, cudaMemcpyHostToDevice, s_);
+        cudaStreamSynchronize(s_);
+    }
+
+    // ---- TEST 2: HC (v1 vs v2-512t T=1) + Router (v1 vs v2-FP32 vs v2-HMMA T=4/8/16) ----
+    if (can_mega_hc_v2_) {
+        const LayerWeights& lw = layers_[1];
+        const int active_k = cfg_.layer_topk(1);
+        sm75_out_proj_hc_inject(layers_[0].gdn_out, act_4096_, d_inj_, d_R_, d_hc_ss_part_, 8, s_);
+        cudaStreamSynchronize(s_);
+        std::vector<float> mix_t1_v2(D), rl_t1_v2(N_EXP + 1);
+        std::vector<int8_t> qdp_t1_v2(D);
+        std::vector<int32_t> topk_t1_v2(active_k);
+
+        const int ts[4] = {1, 4, 8, 16};
+        for (int ti = 0; ti < 4; ++ti) {
+            const int T = ts[ti];
+            // Reference V13 path
+            cudaMemsetAsync(d_bar_state_, 0, 16 * 4, s_);
+            if (T == 1) {
+                hc_mega_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, EPS,
+                             d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
+                             1, D, s_, lw.fwht_gu, &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                             N_EXP, active_k, cfg_.moe_drop_w);
+            } else {
+                op_hc_norm_quant_hiocc(d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, d_xn_, act_hd_, T, D, EPS, s_);
+                hc_down_silu_quant_v4_sm75(lw.hc_ffn.down_inj, act_hd_, d_inj_, act_lr_, d_split_, d_bar_state_, T, s_);
+                hc_up_mix_quant_sm75(lw.hc_ffn.up, act_lr_, d_xn_, d_mixed_, &act_d_, T, D, HC, s_, lw.fwht_gu);
+                router_topk_v1_ref_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                        moe_plan_, d_bar_state_ + 9, T, N_EXP, active_k, s_, cfg_.moe_drop_w);
+            }
+            std::vector<float> mix_ref(T * D), inj_ref(T * 4), rl_ref(T * (N_EXP + 1));
+            std::vector<int8_t> q_ref(T * D);
+            std::vector<int32_t> tk_ref(T * active_k);
+            cudaMemcpyAsync(mix_ref.data(), d_mixed_, T * D * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(inj_ref.data(), d_inj_, T * 4 * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(rl_ref.data(), d_rlogits_, T * (N_EXP + 1) * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(q_ref.data(), act_d_.q_dp, T * D, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(tk_ref.data(), d_topk_ids_, T * active_k * 4, cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+
+            // Production Odyssey V14 path: T=1 mega_v2(512t, f16-X router); T>=4 L1-cached v4 HC + HMMA.1688.F32 Router!
+            cudaMemsetAsync(d_bar_state_, 0, 16 * 4, s_);
+            if (T == 1) {
+                hc_mega_v2_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, EPS,
+                                d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
+                                1, D, s_, lw.fwht_gu, &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                nullptr, N_EXP, active_k, cfg_.moe_drop_w);
+            } else {
+                op_hc_norm_quant_hiocc(d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, d_xn_, act_hd_, T, D, EPS, s_);
+                hc_down_silu_quant_v4_sm75(lw.hc_ffn.down_inj, act_hd_, d_inj_, act_lr_, d_split_, d_bar_state_, T, s_);
+                hc_up_mix_quant_sm75(lw.hc_ffn.up, act_lr_, d_xn_, d_mixed_, &act_d_, T, D, HC, s_, lw.fwht_gu);
+                router_topk_v2_hmma_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                         moe_plan_, d_split_, d_bar_state_ + 9, T, N_EXP, active_k, s_, cfg_.moe_drop_w);
+            }
+            std::vector<float> mix_v2(T * D), inj_v2(T * 4), rl_v2(T * (N_EXP + 1));
+            std::vector<int8_t> q_v2(T * D);
+            std::vector<int32_t> tk_v2(T * active_k);
+            cudaMemcpyAsync(mix_v2.data(), d_mixed_, T * D * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(inj_v2.data(), d_inj_, T * 4 * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(rl_v2.data(), d_rlogits_, T * (N_EXP + 1) * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(q_v2.data(), act_d_.q_dp, T * D, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(tk_v2.data(), d_topk_ids_, T * active_k * 4, cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+
+            if (T == 1) { mix_t1_v2 = mix_v2; rl_t1_v2 = rl_v2; qdp_t1_v2 = q_v2; topk_t1_v2 = tk_v2; }
+
+            float max_dm = 0.0f, max_di = 0.0f, max_dr = 0.0f;
+            int tk_diffs = 0;
+            for (size_t i = 0; i < mix_ref.size(); ++i) max_dm = std::max(max_dm, std::fabs(mix_ref[i] - mix_v2[i]));
+            for (size_t i = 0; i < inj_ref.size(); ++i) max_di = std::max(max_di, std::fabs(inj_ref[i] - inj_v2[i]));
+            for (size_t i = 0; i < rl_ref.size(); ++i) max_dr = std::max(max_dr, std::fabs(rl_ref[i] - rl_v2[i]));
+            for (size_t i = 0; i < tk_ref.size(); ++i) if (tk_ref[i] != tk_v2[i]) ++tk_diffs;
+
+            float t1_parity_m = 0.0f, t1_parity_r = 0.0f;
+            int t1_parity_q = 0, t1_parity_tk = 0;
+            if (T > 1) {
+                for (int i = 0; i < D; ++i) {
+                    t1_parity_m = std::max(t1_parity_m, std::fabs(mix_t1_v2[i] - mix_v2[i]));
+                    if (qdp_t1_v2[i] != q_v2[i]) ++t1_parity_q;
+                }
+                for (int i = 0; i < N_EXP + 1; ++i) t1_parity_r = std::max(t1_parity_r, std::fabs(rl_t1_v2[i] - rl_v2[i]));
+                for (int i = 0; i < active_k; ++i) if (topk_t1_v2[i] != tk_v2[i]) ++t1_parity_tk;
+            }
+
+            const bool ok = (max_dm <= 1e-4f) && (max_di <= 1e-4f) && (max_dr <= 2e-3f) && (tk_diffs == 0) &&
+                            (T == 1 || (t1_parity_m == 0.0f && t1_parity_q == 0 && t1_parity_r == 0.0f && t1_parity_tk == 0));
+            if (!ok) all_ok = false;
+
+            if (T == 1) {
+                double us_ref_r = bench_us([&]() {
+                    hc_mega_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, EPS,
+                                 d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
+                                 1, D, s_, lw.fwht_gu, &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                 N_EXP, active_k, cfg_.moe_drop_w);
+                });
+                double us_v2_r = bench_us([&]() {
+                    hc_mega_v2_sm75(lw.hc_ffn.down_inj, lw.hc_ffn.up, d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, EPS,
+                                    d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10,
+                                    1, D, s_, lw.fwht_gu, &lw.router_sh, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                    nullptr, N_EXP, active_k, cfg_.moe_drop_w);
+                });
+                double us_ref_a = bench_us([&]() {
+                    hc_mega_sm75(lw.hc_attn.down_inj, lw.hc_attn.up, d_R_, d_hc_ss_part_, lw.hc_attn.d_norm, EPS,
+                                 d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10, 1, D, s_, false);
+                });
+                double us_v2_a = bench_us([&]() {
+                    hc_mega_v2_sm75(lw.hc_attn.down_inj, lw.hc_attn.up, d_R_, d_hc_ss_part_, lw.hc_attn.d_norm, EPS,
+                                    d_xn_, act_hd_, d_inj_, d_mixed_, &act_d_, d_split_, d_bar_state_ + 10, 1, D, s_, false);
+                });
+                double tot_ref = (40.0 * us_ref_r + 41.0 * us_ref_a) * 0.001;
+                double tot_v2  = (40.0 * us_v2_r  + 41.0 * us_v2_a)  * 0.001;
+                std::fprintf(stderr, "  [HC+Rtr  T=1 ] %s | vsRef: dm=%.2e dr=%.2e tkDiff=%d | 81HC+40Rtr: %.3f -> %.3f ms (%+.3f ms)\n",
+                             ok ? "PASS" : "FAIL", max_dm, max_dr, tk_diffs, tot_ref, tot_v2, tot_v2 - tot_ref);
+            } else {
+                double u_rt1  = bench_us([&]() { router_topk_v1_ref_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_, moe_plan_, d_bar_state_ + 9, T, N_EXP, active_k, s_, cfg_.moe_drop_w); });
+                double u_rt2f = bench_us([&]() { router_topk_v2_fp32_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_, moe_plan_, d_bar_state_ + 9, T, N_EXP, active_k, s_, cfg_.moe_drop_w); });
+                double u_rt2h = bench_us([&]() { router_topk_v2_hmma_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_, moe_plan_, d_split_, d_bar_state_ + 9, T, N_EXP, active_k, s_, cfg_.moe_drop_w); });
+                std::fprintf(stderr, "  [Router  T=%-2d] %s | T1==T%d: dm=%.1e dq=%d dr=%.2e dtk=%d | v1=%.2f v2fp32=%.2f hmma=%.2f us (40x: %.3f -> %.3f ms, %+.3f ms)\n",
+                             T, ok ? "PASS" : "FAIL", T, t1_parity_m, t1_parity_q, t1_parity_r, t1_parity_tk,
+                             u_rt1, u_rt2f, u_rt2h, u_rt1 * 0.040, u_rt2h * 0.040, (u_rt2h - u_rt1) * 0.040);
+            }
+        }
+
+        // ---- TEST 3: MoE Grouped GU + DN (2x-occupancy __launch_bounds__) Micro-Bench ----
+        for (int T : {4, 8}) {
+            op_hc_norm_quant_hiocc(d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, d_xn_, act_hd_, T, D, EPS, s_);
+            hc_down_silu_quant_v4_sm75(lw.hc_ffn.down_inj, act_hd_, d_inj_, act_lr_, d_split_, d_bar_state_, T, s_);
+            hc_up_mix_quant_sm75(lw.hc_ffn.up, act_lr_, d_xn_, d_mixed_, &act_d_, T, D, HC, s_, lw.fwht_gu);
+            router_topk_v2_hmma_sm75(lw.router_sh, d_mixed_, d_rlogits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                                     moe_plan_, d_split_, d_bar_state_ + 9, T, N_EXP, active_k, s_, cfg_.moe_drop_w);
+            cudaStreamSynchronize(s_);
+            const int mg = std::min(N_EXP, T * active_k);
+            double u_gu = bench_us([&]() {
+                moe_grouped_gu_swiglu_quant_iq4xs(lw.d_exp_gu_slab, lw.exp_gu_stride, act_d_, moe_plan_,
+                                                  T, mg, I_MOE, D, s_, &lw.shexp_gu, act_512_.q_dp, act_512_.ds,
+                                                  lw.exp_gu_fmt, lw.d_exp_gu_off, lw.d_exp_gu_fmt, lw.fwht_dn);
+            });
+            double u_dn = bench_us([&]() {
+                moe_grouped_dn_q4k(lw.d_exp_dn_slab, lw.exp_dn_stride, moe_plan_, T, mg, I_MOE, D, s_, active_k,
+                                   &lw.shexp_dn, act_512_.q_dp, act_512_.ds, d_sh_y_,
+                                   lw.exp_dn_fmt, lw.d_exp_dn_off, lw.d_exp_dn_fmt);
+            });
+            std::fprintf(stderr, "  [MoE_Grp T=%-2d] GU=%.2f us (40x=%.3f ms) | DN=%.2f us (40x=%.3f ms) | Sum=%.3f ms\n",
+                         T, u_gu, u_gu * 0.040, u_dn, u_dn * 0.040, (u_gu + u_dn) * 0.040);
+        }
+    }
+
+    // ---- TEST 4: Full-Model 40-Layer End-to-End Parity: T=1 (sequential) vs T=2, T=4, T=8 ----
+    {
+        const int32_t seq_toks[8] = {dummy_next, 1156, 6587, 220, 16, 310, 20, 15};
+        std::vector<float> R_t1(8 * HD);
+        std::vector<int32_t> arg_t1(8);
+        reset();
+        int32_t pnext = 0;
+        prefill(seed_toks, 16, pnext);
+        for (int i = 0; i < 8; ++i) {
+            int32_t nx = 0;
+            step_t1(seq_toks[i], nx);
+            arg_t1[i] = nx;
+            cudaMemcpy(R_t1.data() + (size_t)i * HD, d_R_, HD * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        for (int T : {2, 4, 8}) {
+            reset();
+            prefill(seed_toks, 16, pnext);
+            embed_ram_.gather(seq_toks, T, h_x0_pin_);
+            if (!cfg_.ple_gguf.empty()) ple_ram_.gather(seq_toks, T, ple_ctx_, h_ple_pin_);
+            h_meta_pin_[0] = pos_;
+            for (int i = 0; i < T; ++i) {
+                h_meta_pin_[1 + i]  = seq_toks[i];
+                h_meta_pin_[64 + i] = i - 1;
+                h_meta_pin_[80 + i] = i;
+                reinterpret_cast<uint32_t*>(h_meta_pin_)[96 + i] = (1u << (i + 1)) - 1u;
+            }
+            cudaMemcpyAsync(d_pos0_,        h_meta_pin_,      4,     cudaMemcpyHostToDevice, s_);
+            cudaMemcpyAsync(d_draft_ids_,   h_meta_pin_ + 1,  T * 4, cudaMemcpyHostToDevice, s_);
+            cudaMemcpyAsync(d_tree_parent_, h_meta_pin_ + 64, T * 4, cudaMemcpyHostToDevice, s_);
+            cudaMemcpyAsync(d_tree_depth_,  h_meta_pin_ + 80, T * 4, cudaMemcpyHostToDevice, s_);
+            cudaMemcpyAsync(d_tree_mask_,   h_meta_pin_ + 96, T * 4, cudaMemcpyHostToDevice, s_);
+            cudaMemcpyAsync(d_x0_,          h_x0_pin_, (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
+            if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
+            record_forward(T, false, true, false, s_);
+            std::vector<float> R_tn((size_t)T * HD);
+            std::vector<int32_t> arg_tn(T);
+            cudaMemcpyAsync(R_tn.data(), d_R_, (size_t)T * HD * sizeof(float), cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(arg_tn.data(), d_argmax_, T * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            int arg_diffs = 0;
+            float max_dr_all = 0.0f;
+            std::fprintf(stderr, "  [Full40L T=%d] ", T);
+            for (int i = 0; i < T; ++i) {
+                float md = 0.0f;
+                for (int k = 0; k < HD; ++k) md = std::max(md, std::fabs(R_t1[(size_t)i * HD + k] - R_tn[(size_t)i * HD + k]));
+                max_dr_all = std::max(max_dr_all, md);
+                if (arg_t1[i] != arg_tn[i]) ++arg_diffs;
+                std::fprintf(stderr, "t%d=%.2e%s ", i, md, (arg_t1[i] != arg_tn[i]) ? "!" : "");
+            }
+            const bool ok40 = (arg_diffs == 0) && (max_dr_all < 5e-3f);
+            if (!ok40) all_ok = false;
+            std::fprintf(stderr, "| arg_diff=%d -> %s\n", arg_diffs, ok40 ? "PASS" : "FAIL");
+            if (!ok40 && T == 4) {
+                std::fprintf(stderr, "  [Bisect T=1 vs T=4 on t0]:\n");
+                for (int sl = 0; sl < L; ++sl) {
+                    auto run_stop = [&](int Tb, int stg, std::vector<float>& out_r, std::vector<float>& out_m, std::vector<float>& out_rl) {
+                        reset(); prefill(seed_toks, 16, pnext);
+                        embed_ram_.gather(seq_toks, Tb, h_x0_pin_);
+                        if (!cfg_.ple_gguf.empty()) ple_ram_.gather(seq_toks, Tb, ple_ctx_, h_ple_pin_);
+                        h_meta_pin_[0] = pos_;
+                        for (int i = 0; i < Tb; ++i) {
+                            h_meta_pin_[1 + i] = seq_toks[i]; h_meta_pin_[64 + i] = i - 1; h_meta_pin_[80 + i] = i;
+                            reinterpret_cast<uint32_t*>(h_meta_pin_)[96 + i] = (1u << (i + 1)) - 1u;
+                        }
+                        cudaMemcpyAsync(d_pos0_, h_meta_pin_, 4, cudaMemcpyHostToDevice, s_);
+                        cudaMemcpyAsync(d_draft_ids_, h_meta_pin_ + 1, Tb * 4, cudaMemcpyHostToDevice, s_);
+                        cudaMemcpyAsync(d_tree_parent_, h_meta_pin_ + 64, Tb * 4, cudaMemcpyHostToDevice, s_);
+                        cudaMemcpyAsync(d_tree_depth_, h_meta_pin_ + 80, Tb * 4, cudaMemcpyHostToDevice, s_);
+                        cudaMemcpyAsync(d_tree_mask_, h_meta_pin_ + 96, Tb * 4, cudaMemcpyHostToDevice, s_);
+                        cudaMemcpyAsync(d_x0_, h_x0_pin_, (size_t)Tb * D * 4, cudaMemcpyHostToDevice, s_);
+                        if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)Tb * D * 4, cudaMemcpyHostToDevice, s_);
+                        record_forward(Tb, false, false, false, s_, 0, true, false, false, -1, nullptr, sl, stg);
+                        out_r.resize(HD); out_m.resize(D); out_rl.resize(N_EXP + 1);
+                        cudaMemcpyAsync(out_r.data(), d_R_, HD * 4, cudaMemcpyDeviceToHost, s_);
+                        cudaMemcpyAsync(out_m.data(), d_mixed_, D * 4, cudaMemcpyDeviceToHost, s_);
+                        cudaMemcpyAsync(out_rl.data(), d_rlogits_, (N_EXP + 1) * 4, cudaMemcpyDeviceToHost, s_);
+                        cudaStreamSynchronize(s_);
+                    };
+                    std::vector<float> r1, m1, rl1, r4, m4, rl4;
+                    run_stop(1, 0, r1, m1, rl1);
+                    run_stop(4, 0, r4, m4, rl4);
+                    float dr = 0.0f;
+                    for (int k = 0; k < HD; ++k) dr = std::max(dr, std::fabs(r1[k] - r4[k]));
+                    if (dr > 1e-4f || sl < 2) {
+                        std::fprintf(stderr, "    L%02d (%s): end_dR=%.3e", sl, layers_[sl].is_qsa ? "QSA" : "GDN", dr);
+                        if (dr > 1e-4f) {
+                            for (int stg = 1; stg <= 3; ++stg) {
+                                run_stop(1, stg, r1, m1, rl1);
+                                run_stop(4, stg, r4, m4, rl4);
+                                float sdr = 0.0f, sdm = 0.0f, sdrl = 0.0f;
+                                for (int k = 0; k < HD; ++k) sdr = std::max(sdr, std::fabs(r1[k] - r4[k]));
+                                for (int k = 0; k < D; ++k) sdm = std::max(sdm, std::fabs(m1[k] - m4[k]));
+                                for (int k = 0; k <= N_EXP; ++k) sdrl = std::max(sdrl, std::fabs(rl1[k] - rl4[k]));
+                                std::fprintf(stderr, " | stg%d(dR=%.2e,dM=%.2e,dRL=%.2e)", stg, sdr, sdm, sdrl);
+                            }
+                            std::fprintf(stderr, "\n");
+                            break;
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+            }
+        }
+    }
+
+    reset();
+    std::fprintf(stderr, "=== [selftest] OVERALL: %s ===\n", all_ok ? "ALL PASS" : "FAILED");
+    return all_ok;
 }
 
 bool Qwen4Sm75Engine::imat_cal_begin(std::string& err) {

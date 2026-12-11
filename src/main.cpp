@@ -1101,6 +1101,27 @@ static bool run_generation(
                     }
                 }
 
+                // Odyssey Canto I: 100% 0-ULP QSA IMMA.8816 parity across 64-tok block boundaries!
+                // Primary chain (b=0) crosses 64-tok boundaries bit-exact via is_prim_cross();
+                // secondary/pivot branches diverging BEFORE a 64-tok boundary must not cross it
+                // (otherwise they use FP32 tail on the prior 64-tok block vs T=1's IMMA.8816!).
+                const int b64_room = 64 - (anchor_pos & 63);
+                if (b64_room <= 15) {
+                    int nc2 = 0;
+                    for (int k = 0; k < nc; ++k) {
+                        const TreeNode& nd = cands[k];
+                        if (nd.b == 0) {
+                            cands[nc2++] = nd;
+                        } else if (nd.b < 8) {
+                            if (nd.d + 1 < b64_room) cands[nc2++] = nd;
+                        } else {
+                            const int piv_d = round_piv_parent[nd.b - 8];
+                            if (piv_d >= b64_room || (piv_d + 1 + nd.d) < b64_room) cands[nc2++] = nd;
+                        }
+                    }
+                    nc = nc2;
+                }
+
                 // 3. Greedy-optimal Zero-VRAM Multi-Fork Dynamic Probability Tree across ALL widths {2..8, 10, 12, 14, 16}!
                 std::stable_sort(cands, cands + nc, [](const TreeNode& x, const TreeNode& y) {
                     if (x.g != y.g) return x.g > y.g;
@@ -1530,6 +1551,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> eos_ids;
     int max_tokens = 128;
     bool do_profile = false;
+    bool do_selftest = false;
     int  profile_pf_pos = -1;
     bool do_parity = false;
     bool debug_draft = false;
@@ -1706,6 +1728,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-ram") { cfg.ple_in_ram = true; user_set_ple_ram = true; }
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--profile") do_profile = true;
+        else if (a == "--kernel-selftest") do_selftest = true;
         else if (a == "--profile-prefill" && i + 1 < argc) profile_pf_pos = std::atoi(argv[++i]);
         else if (a == "--parity-check") do_parity = true;
         else if (a == "--debug-draft") debug_draft = true;
@@ -1991,6 +2014,10 @@ int main(int argc, char** argv) {
         prompt_ids = {151644, 872, 198, 25008, 504, 220, 16, 311, 220, 17, 15, 13, 151645, 198, 151644, 77091, 198};
     }
     std::unordered_set<int32_t> eos_set(eos_ids.begin(), eos_ids.end());
+
+    if (do_selftest) {
+        return eng.run_kernel_selftest() ? 0 : 1;
+    }
 
     if (profile_pf_pos >= 0) {
         eng.profile_prefill(cfg.prefill_chunk, profile_pf_pos);
