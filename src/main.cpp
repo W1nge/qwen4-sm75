@@ -470,16 +470,16 @@ static bool run_generation(
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
 
-    // Online MoE-cost-aware expected-throughput adaptive T* state (initialized to measured SM75 v11 curve!)
+    // Online MoE-cost-aware expected-throughput adaptive T* state (calibrated to measured SM75 V12 hardware curve!)
     double ema_draft = 1.05;
     double ema_ver[17] = {
-        0.0, 7.35, 8.20, 9.00, 9.75, 10.45, 11.15, 11.80, 12.45,
-        13.10, 13.70, 14.30, 14.85, 15.40, 15.95, 16.45, 16.95
+        0.0, 7.15, 8.20, 9.15, 10.07, 10.85, 11.60, 12.30, 12.97,
+        13.60, 14.20, 14.80, 15.35, 15.90, 16.45, 16.95, 17.45
     };
     if (speed_tier >= 2) {
         const double cv[17] = {
-            0.0, 5.65, 6.25, 6.80, 7.35, 7.90, 8.45, 9.00, 9.55,
-            10.10, 10.65, 11.15, 11.65, 12.10, 12.55, 13.00, 13.45
+            0.0, 5.40, 6.00, 6.60, 7.16, 7.68, 8.20, 8.70, 9.20,
+            9.70, 10.18, 10.65, 11.12, 11.58, 12.04, 12.50, 12.95
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = cv[i];
     } else if (speed_tier == 1) {
@@ -883,7 +883,8 @@ static bool run_generation(
             if (draft_conf > 0.0f && use_tree && lin_lim >= 2) {
                 const double cal_main = std::clamp(cal_hits / std::max(cal_pred, 0.5), 0.45, 1.05);
                 const double cal_alt  = std::clamp(cal_alt_hits / std::max(cal_alt_pred, 0.5), 0.30, std::min(0.95, cal_main));
-                const double branch_cost_ms = (speed_tier > 0) ? 0.03 : 0.06;
+                // v12 Phase 4: MoE-fanout-aware branch cost (empirically calibrated across 4 domains on SM75 V12!)
+                const double branch_cost_ms = 0.15;
                 struct TreeNode { int b; int d; int32_t tok; double g; };
                 TreeNode cands[64];
                 int nc = 0;
@@ -891,7 +892,7 @@ static bool run_generation(
                 const bool lean_graphs = eng.is_tiered_kv();
                 auto allowed_T = [lean_graphs, pb_tiered](int t) -> bool {
                     if (pb_tiered) return (t == 4 || t == 8);
-                    if (lean_graphs) return (t == 2 || t == 4 || t == 8 || t == 16);
+                    if (lean_graphs) return (t == 2 || t == 4 || t == 6 || t == 8 || t == 16);
                     return (t >= 2 && t <= 8) || (t == 10 || t == 12 || t == 14 || t == 16);
                 };
 
@@ -1250,7 +1251,7 @@ static bool run_generation(
                     surv *= pk;
                     e_acc += surv;
                     int cand_T = k + 1;
-                    if (eng.is_tiered_kv() && (pb_tiered ? !(cand_T == 4 || cand_T == 8) : !(cand_T == 2 || cand_T == 4 || cand_T == 8 || cand_T == 16))) continue;
+                    if (eng.is_tiered_kv() && (pb_tiered ? !(cand_T == 4 || cand_T == 8) : !(cand_T == 2 || cand_T == 4 || cand_T == 6 || cand_T == 8 || cand_T == 16))) continue;
                     double rate = e_acc / (ema_draft + ema_ver[cand_T]);
                     if (rate > best_rate) {
                         best_rate = rate;
@@ -1882,7 +1883,7 @@ int main(int argc, char** argv) {
             size_t vf_w = 0, vt_w = 0;
             cudaMemGetInfo(&vf_w, &vt_w);
             const bool tight_vram = (vf_w < 2048ULL * 1024ULL * 1024ULL);
-            std::vector<int> warm_ts = tight_vram ? std::vector<int>{2, 4, 8, 16}
+            std::vector<int> warm_ts = tight_vram ? std::vector<int>{2, 4, 6, 8, 16}
                                                   : std::vector<int>{2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
             for (int wt : warm_ts) {
                 eng.verify_window(dummy, wt, kp, nt);
