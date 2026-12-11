@@ -176,6 +176,17 @@ void op_qsa_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                             const int32_t* d_blk_list = nullptr, const int32_t* d_n_blks = nullptr,
                             int tiered_ring = 0);
 
+// Odyssey Canto II-A: Benchmark QSA IMMA Q8 verify split modes (0=136 V13, 1=68_tw)
+void op_qsa_attn_gate_quant_v2_test(const float* d_q_rot, const float* d_qkv_all,
+                                    const void* d_k_cache, const void* d_v_cache,
+                                    const int32_t* d_pos0, int T, int max_ctx,
+                                    int n_head, int n_head_kv, int head_dim,
+                                    float* d_attn_scratch, float* d_attn_out, QuantAct& act_4096,
+                                    cudaStream_t s, int nsplits_mode,
+                                    const int32_t* d_tree_depth = nullptr, const uint32_t* d_tree_mask = nullptr,
+                                    const int32_t* d_blk_list = nullptr, const int32_t* d_n_blks = nullptr,
+                                    int tiered_ring = 0, int blk_list_stride = 512);
+
 //    v7 Pillar 1+4: Large-Chunk Prefill QSA (NSPLITS=4, T<=256, HMMA.1688.F16 + FP16/Q8_0/Q4_0 KV!)
 void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                                     const void* d_k_cache, const void* d_v_cache,

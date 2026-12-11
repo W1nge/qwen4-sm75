@@ -266,10 +266,27 @@ void moe_grouped_gu_swiglu_quant_prefill(const uint8_t* d_layer_gu_slab, size_t 
                                          const uint64_t* d_exp_off = nullptr, const uint8_t* d_exp_fmt = nullptr,
                                          bool fwht_dn = false);
 
+// Odyssey Canto II-B: Head-to-head Zero-smW IMMA.8816.S32 Prefill benchmarks
+void sm75_prefill_matmul_v2_test(const Sm75Matrix& W, const QuantAct& act, const float* d_x_f32,
+                                 float* d_y, int T, cudaStream_t stream, int mode);
+
+void moe_grouped_gu_prefill_v2_test(const uint8_t* d_layer_gu_slab, size_t exp_gu_stride,
+                                    const QuantAct& act_x, const MoeGroupPlan& plan,
+                                    int T, int max_groups, int I, int D, cudaStream_t stream,
+                                    int mode, Sm75Format exp_fmt = Sm75Format::IQ4XS,
+                                    const uint64_t* d_exp_off = nullptr, const uint8_t* d_exp_fmt = nullptr,
+                                    bool fwht_dn = false);
+
 void moe_grouped_dn_prefill(const uint8_t* d_layer_dn_slab, size_t exp_dn_stride,
                             const MoeGroupPlan& plan,
                             int T, int max_groups, int I, int D, cudaStream_t stream,
                             int top_k = 8, Sm75Format exp_fmt = Sm75Format::Q4K,
                             const uint64_t* d_exp_off = nullptr, const uint8_t* d_exp_fmt = nullptr);
+
+void moe_grouped_dn_prefill_v2_test(const uint8_t* d_layer_dn_slab, size_t exp_dn_stride,
+                                    const MoeGroupPlan& plan,
+                                    int T, int max_groups, int I, int D, cudaStream_t stream,
+                                    int mode, int top_k = 8, Sm75Format exp_fmt = Sm75Format::Q4K,
+                                    const uint64_t* d_exp_off = nullptr, const uint8_t* d_exp_fmt = nullptr);
 
 } // namespace q4sm75

@@ -3876,6 +3876,236 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
         }
     }
 
+    // ---- TEST 5: Canto II-A QSA Verify Split-K & grid.z Ablation (136 V13 vs 136z vs 68z vs 34z) ----
+    if (cfg_.kv_qmode == 1 && !tiered_kv_.is_ready()) {
+        const LayerWeights& qlw = layers_[3]; // Layer 3 is QSA (qi = 0)
+        const int qi = qlw.qsa_idx;
+        const int kv_cap = kv_cap_toks();
+        const int sim_pos = std::min(3840, kv_cap - 64); // 60 blocks in 4K ctx
+        const int n_avail_blks = std::max(1, (sim_pos >> 6));
+        const int sp_stride = 3200;
+        int32_t* d_bl_tmp = nullptr;
+        int32_t* d_nb_tmp = nullptr;
+        cudaMalloc(&d_bl_tmp, (size_t)QSA_NKV * sp_stride * sizeof(int32_t));
+        cudaMalloc(&d_nb_tmp, (size_t)QSA_NKV * sizeof(int32_t));
+        std::vector<int32_t> h_bl((size_t)QSA_NKV * sp_stride, 0);
+        for (int kh = 0; kh < QSA_NKV; ++kh) {
+            for (int i = 0; i < sp_stride; ++i) h_bl[(size_t)kh * sp_stride + i] = (i * 7 + kh * 3) % n_avail_blks;
+        }
+        cudaMemcpyAsync(d_bl_tmp, h_bl.data(), h_bl.size() * 4, cudaMemcpyHostToDevice, s_);
+        // Populate realistic Q/K/V at sim_pos
+        h_meta_pin_[0] = sim_pos;
+        cudaMemcpyAsync(d_pos0_, h_meta_pin_, 4, cudaMemcpyHostToDevice, s_);
+        embed_ram_.gather(test_toks, 16, h_x0_pin_);
+        cudaMemcpyAsync(d_x0_, h_x0_pin_, (size_t)16 * D * 4, cudaMemcpyHostToDevice, s_);
+        op_embed_broadcast_norm_quant(d_x0_, d_R_, qlw.hc_attn.d_norm, d_xn_, act_hd_, 16, D, EPS, s_);
+        hc_down_silu_quant_v4_sm75(qlw.hc_attn.down_inj, act_hd_, d_inj_, act_lr_, d_split_, d_bar_state_, 16, s_);
+        hc_up_mix_quant_sm75(qlw.hc_attn.up, act_lr_, d_xn_, d_mixed_, &act_d_, 16, D, HC, s_);
+        sm75_matmul(qlw.qsa_qkv, act_d_, nullptr, d_qsa_qkv_, 16, d_split_, s_);
+        op_qsa_norm_rope_kv_append(d_qsa_qkv_, qlw.d_q_norm, qlw.d_k_norm, d_qsa_qrot_,
+                                   d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, 16, kv_cap,
+                                   QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, 1, 0);
+        cudaStreamSynchronize(s_);
+        struct QsaCase { const char* name; int n_blks; };
+        const QsaCase qcases[3] = {{"DENSE4K", -1}, {"SP135  ", 135}, {"D200K  ", 3125}};
+        for (int ci = 0; ci < 3; ++ci) {
+            const bool is_sp = (qcases[ci].n_blks > 0);
+            if (is_sp) {
+                int32_t h_nb[2] = {qcases[ci].n_blks, qcases[ci].n_blks};
+                cudaMemcpyAsync(d_nb_tmp, h_nb, sizeof(h_nb), cudaMemcpyHostToDevice, s_);
+            }
+            const int32_t* blp = is_sp ? d_bl_tmp : nullptr;
+            const int32_t* nbp = is_sp ? d_nb_tmp : nullptr;
+            const int bstr     = is_sp ? sp_stride : 512;
+            const int niters   = (qcases[ci].n_blks > 1000) ? 10 : 30;
+            for (int T : {1, 4, 8, 16}) {
+                std::vector<float> y_m[2];
+                double ms10[2] = {};
+                for (int md = 0; md < 2; ++md) {
+                    op_qsa_attn_gate_quant_v2_test(d_qsa_qrot_, d_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi],
+                                                   d_pos0_, T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
+                                                   d_qsa_scr_, d_qsa_out_, act_4096_, s_, md, nullptr, nullptr, blp, nbp, 0, bstr);
+                    y_m[md].resize((size_t)T * 4096);
+                    cudaMemcpyAsync(y_m[md].data(), d_qsa_out_, (size_t)T * 4096 * 4, cudaMemcpyDeviceToHost, s_);
+                    cudaStreamSynchronize(s_);
+                    double us = bench_us([&]() {
+                        op_qsa_attn_gate_quant_v2_test(d_qsa_qrot_, d_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi],
+                                                       d_pos0_, T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
+                                                       d_qsa_scr_, d_qsa_out_, act_4096_, s_, md, nullptr, nullptr, blp, nbp, 0, bstr);
+                    }, niters);
+                    ms10[md] = us * 0.010;
+                }
+                float err1 = 0.0f;
+                for (size_t i = 0; i < y_m[0].size(); ++i) err1 = std::max(err1, std::fabs(y_m[0][i] - y_m[1][i]));
+                const bool qok = (err1 < 1e-4f);
+                if (!qok) all_ok = false;
+                std::fprintf(stderr, "  [QSA_%s T=%-2d] %s | err(68tw)=%.1e | 10x: 136=%.3f | 68tw=%.3f (%+.3f ms)\n",
+                             qcases[ci].name, T, qok ? "PASS" : "FAIL", err1, ms10[0], ms10[1], ms10[1] - ms10[0]);
+            }
+        }
+        cudaFree(d_bl_tmp);
+        cudaFree(d_nb_tmp);
+    }
+
+    // ---- TEST 6/7/8: Canto II-B Zero-smW IMMA.8816.S32 Prefill Roofline Ablation (MoE_GU, MoE_DN, Dense!) ----
+    if (ensure_prefill_slab() && pf_cap_T_ >= 512) {
+        const int Tpf = pf_cap_T_;
+        const LayerWeights& lw = layers_[1];
+        const int active_k = cfg_.layer_topk(1);
+        std::vector<int32_t> pf_toks(Tpf);
+        for (int i = 0; i < Tpf; ++i) pf_toks[i] = 100 + ((i * 137 + 19) % 40000);
+        embed_ram_.gather(pf_toks.data(), Tpf, h_pf_x0_pin_[0]);
+        cudaMemcpyAsync(pf_x0_, h_pf_x0_pin_[0], (size_t)Tpf * D * 4, cudaMemcpyHostToDevice, s_);
+        op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, Tpf, D, EPS, s_);
+        sm75_prefill_matmul(lw.hc_ffn.down_inj, pf_act_hd_, nullptr, pf_down_inj_, Tpf, s_);
+        op_hc_down_silu_quant(pf_down_inj_, pf_inj_, true, pf_act_lr_, Tpf, LR, HC, 1, s_);
+        hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, Tpf, D, HC, s_, lw.fwht_gu);
+        router_topk_prefill_sm75(lw.router_sh, pf_mixed_, pf_rlogits_, pf_topk_ids_, pf_topk_w_, pf_sh_gate_,
+                                 pf_moe_plan_, Tpf, N_EXP, active_k, s_, cfg_.moe_drop_w);
+        cudaStreamSynchronize(s_);
+        const int mg = std::min(Tpf * active_k, N_EXP);
+        const size_t n_pairs = (size_t)Tpf * active_k;
+
+        // TEST 6: MoE_GU Prefill (64r HMMA vs 128r Zero-smW IMMA vs exact DP4A FP32 ref!)
+        std::vector<int8_t>  q_m[3];
+        std::vector<float2>  ds_m[3];
+        double ms40[2] = {};
+        for (int md = 0; md < 3; ++md) {
+            cudaMemsetAsync(pf_moe_plan_.dn_x_dp, 0, n_pairs * I_MOE, s_);
+            cudaMemsetAsync(pf_moe_plan_.dn_x_ds, 0, n_pairs * (I_MOE >> 5) * sizeof(float2), s_);
+            moe_grouped_gu_prefill_v2_test(lw.d_exp_gu_slab, lw.exp_gu_stride, pf_act_d_, pf_moe_plan_,
+                                           Tpf, mg, I_MOE, D, s_, md, lw.exp_gu_fmt,
+                                           lw.d_exp_gu_off, lw.d_exp_gu_fmt, lw.fwht_dn);
+            q_m[md].resize(n_pairs * I_MOE);
+            ds_m[md].resize(n_pairs * (I_MOE >> 5));
+            cudaMemcpyAsync(q_m[md].data(), pf_moe_plan_.dn_x_dp, q_m[md].size(), cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(ds_m[md].data(), pf_moe_plan_.dn_x_ds, ds_m[md].size() * sizeof(float2), cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            if (md < 2) {
+                double us = bench_us([&]() {
+                    moe_grouped_gu_prefill_v2_test(lw.d_exp_gu_slab, lw.exp_gu_stride, pf_act_d_, pf_moe_plan_,
+                                                   Tpf, mg, I_MOE, D, s_, md, lw.exp_gu_fmt,
+                                                   lw.d_exp_gu_off, lw.d_exp_gu_fmt, lw.fwht_dn);
+                }, 15);
+                ms40[md] = us * 0.040;
+            }
+        }
+        auto cmp_deq_pair = [&](int a, int b) -> double {
+            double s2 = 0.0, ref2 = 0.0;
+            const size_t nb = n_pairs * (I_MOE >> 5);
+            for (size_t i = 0; i < nb; ++i) {
+                const float d0 = ds_m[a][i].x, d1 = ds_m[b][i].x;
+                const int8_t* p0 = &q_m[a][i * 32];
+                const int8_t* p1 = &q_m[b][i * 32];
+                for (int k = 0; k < 32; ++k) {
+                    const float v0 = (float)p0[k] * d0;
+                    const float v1 = (float)p1[k] * d1;
+                    const float df = v0 - v1;
+                    s2 += (double)df * df;
+                    ref2 += (double)v0 * v0;
+                }
+            }
+            return std::sqrt(s2 / std::max(ref2, 1e-12));
+        };
+        const double r_hmma_vs_dp = cmp_deq_pair(2, 0);
+        const double r_imma_vs_dp = cmp_deq_pair(2, 1);
+        const bool gok = (r_imma_vs_dp < 1e-4);
+        if (!gok) all_ok = false;
+        std::fprintf(stderr, "  [MoE_GU_PF T=%d] %s | vsDP4A(64h/128i)=%.2e/%.2e | 40x: hmma=%.2f | 128imma=%.2f (%+.2f ms)\n",
+                     Tpf, gok ? "PASS" : "FAIL", r_hmma_vs_dp, r_imma_vs_dp,
+                     ms40[0], ms40[1], ms40[1] - ms40[0]);
+
+        // TEST 7: MoE_DN Prefill (128r HMMA vs 128r Zero-smW IMMA vs exact DP4A FP32!)
+        {
+            const size_t dn_elems = n_pairs * D;
+            float* d_dn_ref = nullptr;
+            cudaMalloc(&d_dn_ref, dn_elems * sizeof(float));
+            MoeGroupPlan dp_plan = pf_moe_plan_;
+            dp_plan.dn_out = d_dn_ref;
+            dp_plan.dn_out_h = nullptr;
+            cudaMemsetAsync(d_dn_ref, 0, dn_elems * sizeof(float), s_);
+            moe_grouped_dn_prefill_v2_test(lw.d_exp_dn_slab, lw.exp_dn_stride, dp_plan,
+                                           Tpf, mg, I_MOE, D, s_, 2, active_k, lw.exp_dn_fmt,
+                                           lw.d_exp_dn_off, lw.d_exp_dn_fmt);
+            std::vector<float> h_ref(dn_elems);
+            cudaMemcpyAsync(h_ref.data(), d_dn_ref, dn_elems * sizeof(float), cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            cudaFree(d_dn_ref);
+
+            double dn_ms40[2] = {};
+            double dn_rmse[2] = {};
+            std::vector<uint16_t> h_h16(dn_elems);
+            for (int md = 0; md < 2; ++md) {
+                cudaMemsetAsync(pf_moe_plan_.dn_out_h, 0, dn_elems * sizeof(half), s_);
+                moe_grouped_dn_prefill_v2_test(lw.d_exp_dn_slab, lw.exp_dn_stride, pf_moe_plan_,
+                                               Tpf, mg, I_MOE, D, s_, md, active_k, lw.exp_dn_fmt,
+                                               lw.d_exp_dn_off, lw.d_exp_dn_fmt);
+                cudaMemcpyAsync(h_h16.data(), pf_moe_plan_.dn_out_h, dn_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, s_);
+                cudaStreamSynchronize(s_);
+                double s2 = 0.0, ref2 = 0.0;
+                for (size_t i = 0; i < dn_elems; ++i) {
+                    const float vr = h_ref[i];
+                    const float vh = __half2float(*reinterpret_cast<const half*>(&h_h16[i]));
+                    const float df = vr - vh;
+                    s2 += (double)df * df;
+                    ref2 += (double)vr * vr;
+                }
+                dn_rmse[md] = std::sqrt(s2 / std::max(ref2, 1e-12));
+                double us = bench_us([&]() {
+                    moe_grouped_dn_prefill_v2_test(lw.d_exp_dn_slab, lw.exp_dn_stride, pf_moe_plan_,
+                                                   Tpf, mg, I_MOE, D, s_, md, active_k, lw.exp_dn_fmt,
+                                                   lw.d_exp_dn_off, lw.d_exp_dn_fmt);
+                }, 15);
+                dn_ms40[md] = us * 0.040;
+            }
+            const bool dok = (dn_rmse[1] < 1e-3);
+            if (!dok) all_ok = false;
+            std::fprintf(stderr, "  [MoE_DN_PF T=%d] %s | vsDP4A(hmma/imma)=%.2e/%.2e | 40x: hmma=%.2f | 128imma=%.2f (%+.2f ms)\n",
+                         Tpf, dok ? "PASS" : "FAIL", dn_rmse[0], dn_rmse[1],
+                         dn_ms40[0], dn_ms40[1], dn_ms40[1] - dn_ms40[0]);
+        }
+
+        // TEST 8: Dense Prefill (V13 64x128 HMMA vs Production 128x64 Zero-smW IMMA t-fast!)
+        {
+            struct DenseCase { const char* name; const Sm75Matrix* W; float* dst; int T; int mult; };
+            const LayerWeights& qlw = layers_[3];
+            const DenseCase dcases[4] = {
+                {"GDN_qkvz", &lw.gdn_qkvz,         pf_gdn_qkvz_, PREFILL_SUB_T, 60},
+                {"QSA_qkv ", &qlw.qsa_qkv,         pf_qsa_qkv_,  Tpf,           10},
+                {"ShExp_gu", &lw.shexp_gu,         pf_sh_gu_,    Tpf,           40},
+                {"GDN_qkvL", &layers_[0].gdn_qkvz, pf_gdn_qkvz_, PREFILL_SUB_T, 60},
+            };
+            for (int ci = 0; ci < 4; ++ci) {
+                const auto& dc = dcases[ci];
+                const size_t n_el = (size_t)dc.T * dc.W->M;
+                std::vector<float> y_m[2];
+                double ms_tot[2] = {};
+                for (int md = 0; md < 2; ++md) {
+                    sm75_prefill_matmul_v2_test(*dc.W, pf_act_d_, nullptr, dc.dst, dc.T, s_, md);
+                    y_m[md].resize(n_el);
+                    cudaMemcpyAsync(y_m[md].data(), dc.dst, n_el * sizeof(float), cudaMemcpyDeviceToHost, s_);
+                    cudaStreamSynchronize(s_);
+                    double us = bench_us([&]() {
+                        sm75_prefill_matmul_v2_test(*dc.W, pf_act_d_, nullptr, dc.dst, dc.T, s_, md);
+                    }, 15);
+                    ms_tot[md] = us * 0.001 * dc.mult;
+                }
+                double s2_01 = 0.0, ref2 = 0.0;
+                for (size_t i = 0; i < n_el; ++i) {
+                    const float df01 = y_m[0][i] - y_m[1][i];
+                    s2_01 += (double)df01 * df01;
+                    ref2  += (double)y_m[1][i] * y_m[1][i];
+                }
+                const double r01 = std::sqrt(s2_01 / std::max(ref2, 1e-12));
+                const bool ok = (r01 < 1e-2);
+                if (!ok) all_ok = false;
+                std::fprintf(stderr, "  [Dense_%s fmt=%d T=%-4d] %s | vsHMMA=%.2e | %dx: hmma=%.2f | imma_tf=%.2f (%+.2f ms)\n",
+                             dc.name, (int)dc.W->fmt, dc.T, ok ? "PASS" : "FAIL", r01, dc.mult,
+                             ms_tot[0], ms_tot[1], ms_tot[1] - ms_tot[0]);
+            }
+        }
+    }
+
     reset();
     std::fprintf(stderr, "=== [selftest] OVERALL: %s ===\n", all_ok ? "ALL PASS" : "FAILED");
     return all_ok;

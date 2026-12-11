@@ -4445,9 +4445,10 @@ __global__ void __launch_bounds__(T_W * 64, (T_W <= 2) ? 2 : 1) k_qsa_flash2_hmm
         return dyn_q[(((w * NQ_SM + idx) * 2 + tok_slot) * 32) + ln];
     };
 
-    const int qh     = kvh * 8 + grp;
-    const int tok_r0 = wy * 2;
-    const int tok_r1 = tok_r0 + 1;
+    const int qh       = kvh * 8 + grp;
+    const int tok_base = SINGLE_T ? 0 : ((int)blockIdx.z * (T_W * 2));
+    const int tok_r0   = tok_base + wy * 2;
+    const int tok_r1   = tok_r0 + 1;
 
     float o0[16], o1[16];
     float o2[SINGLE_T ? 1 : 16], o3[SINGLE_T ? 1 : 16];
@@ -4958,7 +4959,8 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
 
     const int pos0 = *d_pos0;
     const int seq_len_max = pos0 + T;
-    if (sp * 64 >= seq_len_max) {
+    const int nb_chk = (blk_list && n_blks) ? max(n_blks[0], n_blks[1]) : -1;
+    if (nb_chk < 0 && sp * 64 >= seq_len_max) {
         return; // matches k_qsa_merge_gate_quant active_splits!
     }
 
@@ -4998,9 +5000,10 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
         return base[((w * 4 + b) * 2 + ts) * 8 + g];
     };
 
-    const int qh     = kvh * 8 + grp;
-    const int tok_r0 = wy * 2;
-    const int tok_r1 = tok_r0 + 1;
+    const int qh       = kvh * 8 + grp;
+    const int tok_base = SINGLE_T ? 0 : ((int)blockIdx.z * (T_W * 2));
+    const int tok_r0   = tok_base + wy * 2;
+    const int tok_r1   = tok_r0 + 1;
 
     float o0[16], o1[16];
     float o2[SINGLE_T ? 1 : 16], o3[SINGLE_T ? 1 : 16];
@@ -5514,8 +5517,9 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
 
     // 3. Coalesced SMEM-transposed scratch epilogue (16x fewer global memory transactions!)
     const int col_base = wx * 128;
-    const int n_toks_blk = SINGLE_T ? 1 : min(T, T_W * 2);
+    const int n_toks_blk = SINGLE_T ? 1 : max(0, min(T - tok_base, T_W * 2));
     for (int tk = 0; tk < n_toks_blk; ++tk) {
+        const int g_tok     = tok_base + tk;
         const int target_wy = tk >> 1;
         const int is_r1     = tk & 1;
         __syncthreads();
@@ -5527,7 +5531,7 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
                     smBuf.out_stage[grp][col_base + j * 8 + pair * 2 + 1] = o1[j];
                 }
                 if (wx == 0 && pair == 0) {
-                    float* out_ml = scratch + (((size_t)tk * n_head + qh) * NSPLITS + sp) * (head_dim + 2) + head_dim;
+                    float* out_ml = scratch + (((size_t)g_tok * n_head + qh) * NSPLITS + sp) * (head_dim + 2) + head_dim;
                     out_ml[0] = m0;
                     out_ml[1] = l0;
                 }
@@ -5538,7 +5542,7 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
                     smBuf.out_stage[grp][col_base + j * 8 + pair * 2 + 1] = o3[j];
                 }
                 if (wx == 0 && pair == 0) {
-                    float* out_ml = scratch + (((size_t)tk * n_head + qh) * NSPLITS + sp) * (head_dim + 2) + head_dim;
+                    float* out_ml = scratch + (((size_t)g_tok * n_head + qh) * NSPLITS + sp) * (head_dim + 2) + head_dim;
                     out_ml[0] = m1;
                     out_ml[1] = l1;
                 }
@@ -5547,7 +5551,7 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
         __syncthreads();
         // ALL warps cooperatively flush 8 GQA heads x 256 contiguous floats (100% coalesced!)
         for (int g = warp; g < 8; g += NW) {
-            float* out_sp = scratch + (((size_t)tk * n_head + (kvh * 8 + g)) * NSPLITS + sp) * (head_dim + 2);
+            float* out_sp = scratch + (((size_t)g_tok * n_head + (kvh * 8 + g)) * NSPLITS + sp) * (head_dim + 2);
 #pragma unroll
             for (int c = lane; c < 256; c += 32) {
                 out_sp[c] = smBuf.out_stage[g][c];
@@ -6451,6 +6455,48 @@ static void dispatch_qsa_imma_q8(const float* d_q_rot, const void* d_k_cache, co
     }
 }
 
+static void dispatch_qsa_imma_q8_68(const float* d_q_rot, const void* d_k_cache, const void* d_v_cache,
+                                    size_t meta_off, const int32_t* d_pos0,
+                                    const int32_t* d_tree_depth, const uint32_t* d_tree_mask,
+                                    const int32_t* d_blk_list, const int32_t* d_n_blks, int blk_list_stride,
+                                    float* d_attn_scratch, int T, int n_head, int n_head_kv, int head_dim,
+                                    cudaStream_t s, int tiered_ring) {
+    static bool s_carve68 = false;
+    constexpr size_t kTw4Dyn = 8 * 4 * 2 * 2 * 32 * sizeof(uint32_t) + 8 * 4 * 2 * 8 * sizeof(half);
+    constexpr size_t kTw8Dyn = 16 * 4 * 2 * 2 * 32 * sizeof(uint32_t) + 16 * 4 * 2 * 8 * sizeof(half);
+    if (!s_carve68) {
+        cudaFuncSetAttribute(k_qsa_imma_verify<1, 68, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qsa_imma_verify<1, 68, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qsa_imma_verify<2, 68, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qsa_imma_verify<4, 68, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kTw4Dyn);
+        cudaFuncSetAttribute(k_qsa_imma_verify<4, 68, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qsa_imma_verify<8, 68, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kTw8Dyn);
+        cudaFuncSetAttribute(k_qsa_imma_verify<8, 68, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        s_carve68 = true;
+    }
+    if (T == 1) {
+        k_qsa_imma_verify<1, 68, true><<<dim3(68, n_head_kv, 1), 64, 0, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, 1, n_head, n_head_kv, head_dim, tiered_ring);
+    } else if (T == 2) {
+        k_qsa_imma_verify<1, 68, false><<<dim3(68, n_head_kv, 1), 64, 0, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, 2, n_head, n_head_kv, head_dim, tiered_ring);
+    } else if (T <= 4) {
+        k_qsa_imma_verify<2, 68, false><<<dim3(68, n_head_kv, 1), 128, 0, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, tiered_ring);
+    } else if (T <= 8) {
+        k_qsa_imma_verify<4, 68, false><<<dim3(68, n_head_kv, 1), 256, kTw4Dyn, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, tiered_ring);
+    } else {
+        k_qsa_imma_verify<8, 68, false><<<dim3(68, n_head_kv, 1), 512, kTw8Dyn, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, tiered_ring);
+    }
+}
+
 void op_qsa_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                             const void* d_k_cache, const void* d_v_cache,
                             const int32_t* d_pos0, int T, int max_ctx,
@@ -6460,13 +6506,53 @@ void op_qsa_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                             const int32_t* d_tree_depth, const uint32_t* d_tree_mask, int kv_qmode,
                             const int32_t* d_blk_list, const int32_t* d_n_blks, int tiered_ring) {
     size_t meta_off = qsa_kv_meta_off(max_ctx, n_head_kv, head_dim, kv_qmode);
-    if (kv_qmode == 1)      dispatch_qsa_imma_q8(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask, d_blk_list, d_n_blks, 512, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
-    else if (kv_qmode == 2) dispatch_qsa_attn_split<2>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask, d_attn_scratch, T, n_head, n_head_kv, head_dim, s);
-    else                    dispatch_qsa_attn_split<0>(d_q_rot, d_k_cache, d_v_cache, 0,        d_pos0, d_tree_depth, d_tree_mask, d_attn_scratch, T, n_head, n_head_kv, head_dim, s);
     bool write_tc = (T >= 4);
+    if (kv_qmode == 1) {
+        if (d_blk_list != nullptr) {
+            // Odyssey Canto II-A: 68-split exact 2-CTA/SM verify for Sparse & Tiered KV (-0.36..-0.65 ms @ SP135, 0-ULP T=1==T=16!)
+            dispatch_qsa_imma_q8_68(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+                                    d_blk_list, d_n_blks, 512, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
+            k_qsa_merge_gate_quant<68><<<dim3(n_head, T), head_dim, 0, s>>>(
+                d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+                T, n_head, n_head_kv, head_dim, write_tc, d_pos0);
+            return;
+        }
+        dispatch_qsa_imma_q8(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask, d_blk_list, d_n_blks, 512, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
+    } else if (kv_qmode == 2) {
+        dispatch_qsa_attn_split<2>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask, d_attn_scratch, T, n_head, n_head_kv, head_dim, s);
+    } else {
+        dispatch_qsa_attn_split<0>(d_q_rot, d_k_cache, d_v_cache, 0,        d_pos0, d_tree_depth, d_tree_mask, d_attn_scratch, T, n_head, n_head_kv, head_dim, s);
+    }
     k_qsa_merge_gate_quant<QSA_NSPLITS><<<dim3(n_head, T), head_dim, 0, s>>>(
         d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
         T, n_head, n_head_kv, head_dim, write_tc, d_pos0);
+}
+
+void op_qsa_attn_gate_quant_v2_test(const float* d_q_rot, const float* d_qkv_all,
+                                    const void* d_k_cache, const void* d_v_cache,
+                                    const int32_t* d_pos0, int T, int max_ctx,
+                                    int n_head, int n_head_kv, int head_dim,
+                                    float* d_attn_scratch, float* d_attn_out, QuantAct& act_4096,
+                                    cudaStream_t s, int nsplits_mode,
+                                    const int32_t* d_tree_depth, const uint32_t* d_tree_mask,
+                                    const int32_t* d_blk_list, const int32_t* d_n_blks,
+                                    int tiered_ring, int blk_list_stride) {
+    const size_t meta_off = qsa_kv_meta_off(max_ctx, n_head_kv, head_dim, 1);
+    const bool write_tc = (T >= 4);
+    const int32_t* merge_pos0 = d_blk_list ? nullptr : d_pos0;
+    if (nsplits_mode == 0) {
+        dispatch_qsa_imma_q8(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+                             d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
+        k_qsa_merge_gate_quant<QSA_NSPLITS><<<dim3(n_head, T), head_dim, 0, s>>>(
+            d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+            T, n_head, n_head_kv, head_dim, write_tc, merge_pos0);
+    } else {
+        dispatch_qsa_imma_q8_68(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+                                d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
+        k_qsa_merge_gate_quant<68><<<dim3(n_head, T), head_dim, 0, s>>>(
+            d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+            T, n_head, n_head_kv, head_dim, write_tc, merge_pos0);
+    }
 }
 
 static inline int qsa_pf_nsplits_for_T(int T) {
