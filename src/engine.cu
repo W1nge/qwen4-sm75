@@ -2020,7 +2020,7 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
     bool chosen_alias = false;
     AllocCursor c1;
     // Prefer full-width pf_taps_packed_ (zero chunk-splitting, 0-diff parity & max 4K PP!), alias only if VRAM tight!
-    for (int cand : {req_T, 1024, 512, 256, 128}) {
+    for (int cand : {req_T, 816, 512, 256, 128}) {
         if (cand > req_T || cand <= MAX_T) continue;
         // If 11-seg Tiered graphs are already pre-captured during serve warmup, 288 MiB post-slab headroom is ample!
         const bool segs_pre = graph_ver_seg_ready_[8] && graph_t1_seg_ready_;

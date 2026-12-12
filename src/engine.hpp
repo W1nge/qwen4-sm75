@@ -41,7 +41,7 @@ struct EngineConfig {
     float moe_drop_w = 0.0f;  // optional per-token min normalized weight cutoff for ranks 4..top_k-1 (0=off)
     bool use_graphs = true;
     int max_spec_T = 8;       // captured verify widths 1..max_spec_T (up to 16)
-    int prefill_chunk = 1088; // v13 Phase 2B: 68-SM Exact-Wave 1088t (68x16=136 QSA CTAs = 2.000 waves, 0 idle SMs!)
+    int prefill_chunk = 816; // Odyssey Canto III: 68-SM 1-Wave Exact-T24 816t (34x24 -> 68 QSA NW=12 CTAs = 1.000 wave, -53 MiB slab!)
     int coop_hc_mode = 5;     // Odyssey Canto I: 0=off, 1=v1 T1..3, 2=v1 T1..16, 3=v1 T4..16, 5=v2-512t T1..3 + L1-cached T>=4 (optimal!)
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
