@@ -21,20 +21,30 @@ namespace q4sm75 {
 // ============================================================================
 class SuffixCursorDrafter {
 public:
+    static constexpr uint32_t kBuckets6 = 1u << 20; // 1,048,576 buckets (4 MiB) — Odyssey Canto IV 262K 6-gram fast index!
+    static constexpr uint32_t kMask6    = kBuckets6 - 1u;
     static constexpr uint32_t kBuckets3 = 1u << 20; // 1,048,576 buckets (4 MiB)
     static constexpr uint32_t kMask3    = kBuckets3 - 1u;
     static constexpr uint32_t kBuckets2 = 1u << 18; //   262,144 buckets (1 MiB)
     static constexpr uint32_t kMask2    = kBuckets2 - 1u;
-    static constexpr int      kMaxProbe = 32;
+    static constexpr int      kMaxProbe6 = 32;
+    static constexpr int      kMaxProbe  = 48;
 
     SuffixCursorDrafter() {
+        head6_.assign(kBuckets6, -1);
         head3_.assign(kBuckets3, -1);
         head2_.assign(kBuckets2, -1);
+        dirty6_.reserve(65536);
         dirty3_.reserve(65536);
         dirty2_.reserve(65536);
     }
 
     void reset() {
+        if (dirty6_.size() > (kBuckets6 >> 2)) {
+            std::fill(head6_.begin(), head6_.end(), -1);
+        } else {
+            for (uint32_t b : dirty6_) head6_[b] = -1;
+        }
         if (dirty3_.size() > (kBuckets3 >> 2)) {
             std::fill(head3_.begin(), head3_.end(), -1);
         } else {
@@ -45,9 +55,11 @@ public:
         } else {
             for (uint32_t b : dirty2_) head2_[b] = -1;
         }
+        dirty6_.clear();
         dirty3_.clear();
         dirty2_.clear();
         hist_.clear();
+        prev6_.clear();
         prev3_.clear();
         prev2_.clear();
         cursor_pos_ = -1;
@@ -60,6 +72,7 @@ public:
         if (need > hist_.capacity()) {
             size_t cap = std::max(need, hist_.capacity() * 2);
             hist_.reserve(cap);
+            prev6_.reserve(cap);
             prev3_.reserve(cap);
             prev2_.reserve(cap);
         }
@@ -69,6 +82,16 @@ public:
     inline void push_one(int32_t tok) {
         const int32_t pos = (int32_t)hist_.size();
         hist_.push_back(tok);
+
+        int32_t p6 = -1;
+        if (pos >= 5) {
+            const uint32_t b6 = hash6(hist_[pos - 5], hist_[pos - 4], hist_[pos - 3],
+                                      hist_[pos - 2], hist_[pos - 1], tok) & kMask6;
+            p6 = head6_[b6];
+            if (p6 < 0) dirty6_.push_back(b6);
+            head6_[b6] = pos;
+        }
+        prev6_.push_back(p6);
 
         int32_t p3 = -1;
         if (pos >= 2) {
@@ -125,33 +148,60 @@ public:
             cursor_pos_ = -1;
         }
 
-        // 2. Exact longest suffix match via flat O(1) linked-hash 3-gram index
-        const int32_t t0 = hist_[n - 3];
-        const int32_t t1 = hist_[n - 2];
-        const int32_t t2 = hist_[n - 1];
-        const uint32_t b3 = hash3(t0, t1, t2) & kMask3;
-
+        // 2. Multi-scale O(1) suffix match: probe 6-gram index FIRST (zero 3-gram collision flood across 262K!),
+        //    then fall back to 3-gram index for shorter 3..5-gram matches!
         int best_end = -1;
         int best_len = 0;
-        int probed = 0;
-        for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
-            if (p >= n - 1) continue;
-            if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
-            ++probed;
-            int len = 3;
-            while (len < 64 && p - len >= 0 && n - 1 - len >= 0 &&
-                   hist_[p - len] == hist_[n - 1 - len]) {
-                ++len;
+        if (n >= 7) {
+            const int32_t q5 = hist_[n - 6], q4 = hist_[n - 5], q3 = hist_[n - 4];
+            const int32_t q2 = hist_[n - 3], q1 = hist_[n - 2], q0 = hist_[n - 1];
+            const uint32_t b6 = hash6(q5, q4, q3, q2, q1, q0) & kMask6;
+            int probed6 = 0;
+            for (int32_t p = head6_[b6]; p >= 5 && probed6 < kMaxProbe6; p = prev6_[p]) {
+                if (p >= n - 1) continue;
+                if (hist_[p] != q0 || hist_[p - 1] != q1 || hist_[p - 2] != q2 ||
+                    hist_[p - 3] != q3 || hist_[p - 4] != q4 || hist_[p - 5] != q5) continue;
+                ++probed6;
+                int len = 6;
+                while (len < 64 && p - len >= 0 && n - 1 - len >= 0 &&
+                       hist_[p - len] == hist_[n - 1 - len]) {
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                    if (best_len >= 16) break;
+                }
             }
-            if (len > best_len) {
-                best_len = len;
-                best_end = p;
-                if (best_len >= 16) break;
+        }
+        if (best_len < 6) {
+            const int32_t t0 = hist_[n - 3];
+            const int32_t t1 = hist_[n - 2];
+            const int32_t t2 = hist_[n - 1];
+            const uint32_t b3 = hash3(t0, t1, t2) & kMask3;
+
+            int probed = 0;
+            for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
+                if (p >= n - 1) continue;
+                if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
+                ++probed;
+                int len = 3;
+                while (len < 64 && p - len >= 0 && n - 1 - len >= 0 &&
+                       hist_[p - len] == hist_[n - 1 - len]) {
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                    if (best_len >= 16) break;
+                }
             }
         }
 
         // Optional 2-gram fallback ONLY when min_match_ctx <= 2
         if (best_end < 0 && min_match_ctx <= 2) {
+            const int32_t t1 = hist_[n - 2];
+            const int32_t t2 = hist_[n - 1];
             const uint32_t b2 = hash2(t1, t2) & kMask2;
             int p2_cnt = 0;
             for (int32_t p = head2_[b2]; p >= 1 && p2_cnt < 16; p = prev2_[p]) {
@@ -268,20 +318,44 @@ public:
 
         int best_end = -1;
         int best_len = 0;
-        int probed = 0;
-        for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
-            if (p >= n - 1) continue;
-            if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
-            ++probed;
-            int len = 3;
-            while (len < 64 && p - len >= 0 && len < n + tail_len) {
-                if (hist_[p - len] != query_at(len)) break;
-                ++len;
+        if (n + tail_len >= 7) {
+            const int32_t q5 = query_at(5), q4 = query_at(4), q3 = query_at(3);
+            const int32_t q2 = t0, q1 = t1, q0 = t2;
+            const uint32_t b6 = hash6(q5, q4, q3, q2, q1, q0) & kMask6;
+            int probed6 = 0;
+            for (int32_t p = head6_[b6]; p >= 5 && probed6 < kMaxProbe6; p = prev6_[p]) {
+                if (p >= n - 1) continue;
+                if (hist_[p] != q0 || hist_[p - 1] != q1 || hist_[p - 2] != q2 ||
+                    hist_[p - 3] != q3 || hist_[p - 4] != q4 || hist_[p - 5] != q5) continue;
+                ++probed6;
+                int len = 6;
+                while (len < 64 && p - len >= 0 && len < n + tail_len) {
+                    if (hist_[p - len] != query_at(len)) break;
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                    if (best_len >= 16) break;
+                }
             }
-            if (len > best_len) {
-                best_len = len;
-                best_end = p;
-                if (best_len >= 16) break;
+        }
+        if (best_len < 6) {
+            int probed = 0;
+            for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
+                if (p >= n - 1) continue;
+                if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
+                ++probed;
+                int len = 3;
+                while (len < 64 && p - len >= 0 && len < n + tail_len) {
+                    if (hist_[p - len] != query_at(len)) break;
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                    if (best_len >= 16) break;
+                }
             }
         }
         if (best_end < 0 || best_len < min_match_ctx) return 0;
@@ -321,22 +395,47 @@ public:
 
         int best_end = -1;
         int best_len = 0;
-        int probed = 0;
-        for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
-            if (p >= n - 1) continue;
-            if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
-            ++probed;
-            const int32_t nxt = hist_[p + 1];
-            if (nxt == exclude0 || nxt == exclude1) continue;
-            int len = 3;
-            while (len < 64 && p - len >= 0 && len < n + depth) {
-                if (hist_[p - len] != query_at(len)) break;
-                ++len;
+        if (n + depth >= 7) {
+            const int32_t q5 = query_at(5), q4 = query_at(4), q3 = query_at(3);
+            const uint32_t b6 = hash6(q5, q4, q3, t0, t1, t2) & kMask6;
+            int probed6 = 0;
+            for (int32_t p = head6_[b6]; p >= 5 && probed6 < kMaxProbe6; p = prev6_[p]) {
+                if (p >= n - 1) continue;
+                if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0 ||
+                    hist_[p - 3] != q3 || hist_[p - 4] != q4 || hist_[p - 5] != q5) continue;
+                ++probed6;
+                const int32_t nxt = hist_[p + 1];
+                if (nxt == exclude0 || nxt == exclude1) continue;
+                int len = 6;
+                while (len < 64 && p - len >= 0 && len < n + depth) {
+                    if (hist_[p - len] != query_at(len)) break;
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                    if (best_len >= 16) break;
+                }
             }
-            if (len > best_len) {
-                best_len = len;
-                best_end = p;
-                if (best_len >= 16) break;
+        }
+        if (best_len < 6) {
+            int probed = 0;
+            for (int32_t p = head3_[b3]; p >= 2 && probed < kMaxProbe; p = prev3_[p]) {
+                if (p >= n - 1) continue;
+                if (hist_[p] != t2 || hist_[p - 1] != t1 || hist_[p - 2] != t0) continue;
+                ++probed;
+                const int32_t nxt = hist_[p + 1];
+                if (nxt == exclude0 || nxt == exclude1) continue;
+                int len = 3;
+                while (len < 64 && p - len >= 0 && len < n + depth) {
+                    if (hist_[p - len] != query_at(len)) break;
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                    if (best_len >= 16) break;
+                }
             }
         }
         if (best_end < 0 || best_len < min_match_ctx) return 0;
@@ -364,11 +463,24 @@ private:
         return (uint32_t)(h ^ (h >> 32));
     }
 
+    static inline uint32_t hash6(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e, int32_t f) {
+        uint64_t h = (uint64_t)(uint32_t)a * 0x9E3779B97F4A7C15ULL;
+        h ^= (uint64_t)(uint32_t)b * 0xBF58476D1CE4E5B9ULL;
+        h ^= (uint64_t)(uint32_t)c * 0x94D049BB133111EBULL;
+        h ^= (uint64_t)(uint32_t)d * 0xD6E8FEB86659FD93ULL;
+        h ^= (uint64_t)(uint32_t)e * 0xA0761D6478BD642FULL;
+        h ^= (uint64_t)(uint32_t)f * 0xE7037ED1A0B428DBULL;
+        return (uint32_t)(h ^ (h >> 32));
+    }
+
     std::vector<int32_t>  hist_;
+    std::vector<int32_t>  prev6_;
     std::vector<int32_t>  prev3_;
     std::vector<int32_t>  prev2_;
+    std::vector<int32_t>  head6_;
     std::vector<int32_t>  head3_;
     std::vector<int32_t>  head2_;
+    std::vector<uint32_t> dirty6_;
     std::vector<uint32_t> dirty3_;
     std::vector<uint32_t> dirty2_;
     int cursor_pos_ = -1;

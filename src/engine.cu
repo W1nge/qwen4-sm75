@@ -1837,7 +1837,8 @@ bool Qwen4Sm75Engine::ensure_graph_ver_seg(int T, std::string& err) {
     graph_ver_seg_tried_[T] = true;
     size_t vf0 = 0, vt0 = 0;
     cudaMemGetInfo(&vf0, &vt0);
-    if (vf0 < (180ULL << 20)) {
+    const size_t min_free = d_pf_slab_ ? (96ULL << 20) : (180ULL << 20);
+    if (vf0 < min_free) {
         std::fprintf(stderr, "[qwen4-sm75] Skipping 11-seg T=%d Tiered Verify Graphs (only %.0f MiB free)\n", T, vf0 / 1048576.0);
         return false;
     }
@@ -1866,15 +1867,25 @@ bool Qwen4Sm75Engine::ensure_graph_ver_seg(int T, std::string& err) {
 void Qwen4Sm75Engine::warmup_tiered_seg_graphs() {
     if (!tiered_kv_.is_ready() || !cfg_.use_graphs) return;
     std::string gerr;
-    // Capture & warm-launch 11-seg T=1, T=4, T=8 Tiered graphs ONCE during serve warmup (before reset())
-    // so first real long-context page boundary has 0 WDDM JIT/residency stutter (gt50 = 0)!
+    // Capture & warm-launch 11-seg T=1, T=4, T=8, T=16 (and T=12 if ample VRAM) Tiered graphs ONCE during serve warmup
+    // so first real long-context page boundary has 0 WDDM JIT/residency stutter (gt50 = 0) AND wide trees fire on 262K Lossless!
     if (ensure_graph_t1_seg(gerr)) {
         for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_t1_seg_[seg], s_);
         cudaStreamSynchronize(s_);
     }
-    for (int wt : {4, 8}) {
+    for (int wt : {4, 8, 16}) {
         if (ensure_graph_ver_seg(wt, gerr)) {
             for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_ver_seg_[wt][seg], s_);
+            cudaStreamSynchronize(s_);
+        }
+    }
+    size_t vf_c4 = 0, vt_c4 = 0;
+    cudaMemGetInfo(&vf_c4, &vt_c4);
+    const size_t min_for_12 = d_pf_slab_ ? (160ULL << 20) : (360ULL << 20);
+    if (vf_c4 >= min_for_12) {
+        if (!graph_ver_[12]) ensure_graph_spec(12, gerr);
+        if (ensure_graph_ver_seg(12, gerr)) {
+            for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_ver_seg_[12][seg], s_);
             cudaStreamSynchronize(s_);
         }
     }
@@ -2788,6 +2799,7 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                 if (!graph_ver_[4]) ensure_graph_spec(4, gerr);
                 if (need_seg && !graph_ver_seg_tried_[8]) ensure_graph_ver_seg(8, gerr);
                 if (need_seg && !graph_ver_seg_tried_[4]) ensure_graph_ver_seg(4, gerr);
+                if (need_seg && !graph_ver_seg_tried_[16]) ensure_graph_ver_seg(16, gerr);
             }
         }
     }

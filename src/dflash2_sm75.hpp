@@ -171,8 +171,8 @@ private:
 
     // Precomputed constant mask embedding [2048] (uploaded once at init!)
     float* d_mask_emb_ = nullptr;
-    float* d_anchor_emb_ = nullptr; // [2048]
-    double* d_rope_inv_ = nullptr;  // [64] precomputed RoPE inv freqs
+    float* d_anchor_emb_ = nullptr;  // [2048]
+    double* d_rope_inv_ = nullptr;   // [64] precomputed RoPE inv freqs
 
     // Scratch buffers
     float* d_fcy_ = nullptr;      // [16, 2048]
@@ -182,9 +182,9 @@ private:
     float* d_xn_ = nullptr;       // [8, 2048]
     float* d_dyn_ = nullptr;      // [8, 512]
     float* d_qkv_ = nullptr;      // [8, 2560]
-    float* d_qn_ = nullptr;       // [8, 2048]
-    float* d_kblk_ = nullptr;     // [8, 256]
-    float* d_vblk_ = nullptr;     // [8, 256]
+    half*  d_qn_ = nullptr;       // [8, 2048] direct FP16 (pre-scaled)!
+    half*  d_kblk_ = nullptr;     // [8, 256] direct FP16
+    half*  d_vblk_ = nullptr;     // [8, 256] direct FP16
     float* d_ao_ = nullptr;       // [8, 2048]
     float* d_o_ = nullptr;        // [8, 2048]
     float* d_ss_part_ = nullptr;  // [8, 128] partial sum-of-squares for 64-block RMSNorm+Quant
@@ -211,10 +211,10 @@ private:
     QuantAct qa_tap_, qa_ctx_, qa_blk_, qa_i_;
 
     // Pinned host staging
-    float*   h_anchor_emb_ = nullptr; // [2048]
-    int32_t* h_meta_       = nullptr; // [16]
-    int32_t* h_out_tok_    = nullptr; // [8]
-    float*   h_out_prob_   = nullptr; // [8]
+    float*   h_anchor_emb_  = nullptr; // [2048]
+    int32_t* h_meta_        = nullptr; // [16]
+    int32_t* h_out_tok_     = nullptr; // [kOutMax]
+    float*   h_out_prob_    = nullptr; // [kOutMax]
 
     int32_t epoch_ = 1;
     const float* captured_taps_ptr_ = nullptr;

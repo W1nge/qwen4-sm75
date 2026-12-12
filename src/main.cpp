@@ -470,16 +470,16 @@ static bool run_generation(
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
 
-    // Online MoE-cost-aware expected-throughput adaptive T* state (calibrated to measured SM75 V13 hardware curve!)
-    double ema_draft = 0.95;
+    // Online MoE-cost-aware expected-throughput adaptive T* state (calibrated to measured SM75 V14 Odyssey curve!)
+    double ema_draft = 0.90;
     double ema_ver[17] = {
-        0.0, 7.05, 8.05, 8.98, 9.87, 10.56, 11.22, 11.86, 12.50,
-        13.10, 13.68, 14.25, 14.80, 15.35, 15.88, 16.40, 16.90
+        0.0, 6.82, 7.82, 8.80, 9.79, 10.45, 11.10, 11.74, 12.38,
+        12.95, 13.52, 14.08, 14.62, 15.16, 15.70, 16.22, 16.72
     };
     if (speed_tier >= 2) {
         const double cv[17] = {
-            0.0, 5.30, 5.88, 6.45, 7.00, 7.46, 7.92, 8.37, 8.82,
-            9.27, 9.72, 10.16, 10.60, 11.04, 11.48, 11.92, 12.35
+            0.0, 5.18, 5.74, 6.30, 6.86, 7.29, 7.71, 8.13, 8.55,
+            9.00, 9.45, 9.90, 10.34, 10.78, 11.22, 11.65, 12.08
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = cv[i];
     } else if (speed_tier == 1) {
@@ -794,7 +794,8 @@ static bool run_generation(
             if (!use_df2) {
                 int c_n = cursor.draft(max_c, cand, 2, &c_mlen, &c_sticky);
                 const bool pb_tiered = eng.needs_tiered_resolve();
-                if (c_n >= 15 && max_room >= 16 && !pb_tiered) T = 16;
+                const bool cur_allow16 = !pb_tiered || eng.has_tiered_seg_graph(16);
+                if (c_n >= 15 && max_room >= 16 && cur_allow16) T = 16;
                 else if (c_n >= 7 && max_room >= 8) T = 8;
                 else if (c_n >= 3 && max_room >= 4) T = 4;
                 if (T >= 4) {
@@ -809,7 +810,8 @@ static bool run_generation(
                 int min_m = (anchor_pos >= 1536 ? 6 : 5);
                 int c_n = cursor.draft(max_c, cand, min_m, &c_mlen, &c_sticky);
                 const bool pb_tiered = eng.needs_tiered_resolve();
-                if (c_n >= 15 && max_room >= 16 && !pb_tiered) T = 16;
+                const bool cur_allow16 = !pb_tiered || eng.has_tiered_seg_graph(16);
+                if (c_n >= 15 && max_room >= 16 && cur_allow16) T = 16;
                 else if (c_n >= 7 && max_room >= 8) T = 8;
                 else if (c_n >= 3 && max_room >= 4) T = 4;
                 if (T >= 4) {
@@ -836,7 +838,8 @@ static bool run_generation(
                     (c_mlen >= strong_m + 2 && c_n >= 4 && cal_cur >= 0.40);
                 if (take_cursor_first) {
                     const bool pb_tiered = eng.needs_tiered_resolve();
-                    if (c_n >= 15 && (c_sticky || c_mlen >= 8) && max_room >= 16 && cal_cur >= 0.55 && !pb_tiered) T = 16;
+                    const bool cur_allow16 = !pb_tiered || eng.has_tiered_seg_graph(16);
+                    if (c_n >= 15 && (c_sticky || c_mlen >= 8) && max_room >= 16 && cal_cur >= 0.55 && cur_allow16) T = 16;
                     else if (c_n >= 7 && max_room >= 8) T = 8;
                     else if (c_n >= 3 && max_room >= 4) T = 4;
                     if (T >= 4) {
@@ -878,21 +881,25 @@ static bool run_generation(
             const bool cap_cold_uva   = (eng.config().cold_exp_ram_pct > 0 && !eng.config().cpu_cold_moe);
             const bool cap_cold_cpu   = (eng.config().cold_exp_ram_pct > 0 && eng.config().cpu_cold_moe);
             const bool pb_tiered      = eng.needs_tiered_resolve();
+            const bool pb_has_16      = pb_tiered && eng.has_tiered_seg_graph(16);
+            const bool pb_has_12      = pb_tiered && eng.has_tiered_seg_graph(12);
+            const bool has_ver_12     = eng.has_ver_graph(12);
             const int lin_lim  = std::min({draft_cap, cap_cold_uva ? 6 : 8, max_room});
-            const int tree_lim = (use_v6_p1 && !cap_dense_long && !cap_cold_uva && !cap_cold_cpu && !pb_tiered) ? std::min(16, max_room) : lin_lim;
+            const bool allow_wide = use_v6_p1 && !cap_dense_long && !cap_cold_uva && !cap_cold_cpu && (!pb_tiered || pb_has_16 || pb_has_12);
+            const int tree_lim = allow_wide ? std::min(pb_tiered ? (pb_has_16 ? 16 : 12) : 16, max_room) : lin_lim;
             if (draft_conf > 0.0f && use_tree && lin_lim >= 2) {
                 const double cal_main = std::clamp(cal_hits / std::max(cal_pred, 0.5), 0.45, 1.05);
                 const double cal_alt  = std::clamp(cal_alt_hits / std::max(cal_alt_pred, 0.5), 0.30, std::min(0.95, cal_main));
-                // v12 Phase 4: MoE-fanout-aware branch cost (empirically calibrated across 4 domains on SM75 V12!)
+                // v12 Phase 4: MoE-fanout-aware branch cost (empirically calibrated across 4 domains on SM75!)
                 const double branch_cost_ms = 0.15;
                 struct TreeNode { int b; int d; int32_t tok; double g; };
                 TreeNode cands[64];
                 int nc = 0;
 
                 const bool lean_graphs = eng.is_tiered_kv();
-                auto allowed_T = [lean_graphs, pb_tiered](int t) -> bool {
-                    if (pb_tiered) return (t == 4 || t == 8);
-                    if (lean_graphs) return (t == 2 || t == 4 || t == 6 || t == 8 || t == 16);
+                auto allowed_T = [lean_graphs, pb_tiered, pb_has_12, pb_has_16, has_ver_12](int t) -> bool {
+                    if (pb_tiered) return (t == 4 || t == 8 || (t == 12 && pb_has_12) || (t == 16 && pb_has_16));
+                    if (lean_graphs) return (t == 2 || t == 4 || t == 6 || t == 8 || (t == 12 && has_ver_12) || t == 16);
                     return (t >= 2 && t <= 8) || (t == 10 || t == 12 || t == 14 || t == 16);
                 };
 
@@ -958,11 +965,18 @@ static bool run_generation(
                         push_cont(1, df2_tree.alt0_next[0], df2_tree.alt0_prob[0], 0.04);
                         if (use_v6_p1) {
                             push_cont(2, df2_tree.alt0_next[1], df2_tree.alt0_prob[1], 0.04);
+                            push_cont(3, df2_tree.alt0_next[2], df2_tree.alt0_prob[2], 0.045);
                         }
                     } else if (a == 1 && ap >= 0.12) {
                         push_cont(1, df2_tree.alt1_next[0], df2_tree.alt1_prob[0], 0.04);
+                        if (use_v6_p1) {
+                            push_cont(2, df2_tree.alt1_next[1], df2_tree.alt1_prob[1], 0.045);
+                        }
                     } else if (use_v6_p1 && a == 2 && ap >= 0.14) {
                         push_cont(1, df2_tree.alt2_next[0], df2_tree.alt2_prob[0], 0.05);
+                        push_cont(2, df2_tree.alt2_next[1], df2_tree.alt2_prob[1], 0.05);
+                    } else if (use_v6_p1 && a == 3 && ap >= 0.15) {
+                        push_cont(1, df2_tree.alt3_next, df2_tree.alt3_prob, 0.05);
                     }
                 }
 
@@ -1226,7 +1240,7 @@ static bool run_generation(
                     }
                 }
 
-                // 5. v7 Pillar 3d: Empirical 2-Hop DFlash2 Rollout Probe (extends confident linear T=8 -> T=10..15!)
+                // 5. v7 Pillar 3d: Empirical 2-Hop DFlash2 Rollout Probe (opt-in via --two-hop)
                 if (use_two_hop && !used_graft && !is_forked_tree && T == 8 && max_m == 7 &&
                     surv_end >= 0.55 && max_room >= 15 && remaining >= 14) {
                     int32_t hop2_toks[Dflash2Sm75::kDrafts];

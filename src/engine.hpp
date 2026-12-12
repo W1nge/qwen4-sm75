@@ -207,6 +207,8 @@ public:
     int max_ctx() const { return cfg_.max_ctx; }
     bool is_tiered_kv() const { return tiered_kv_.is_ready(); }
     void warmup_tiered_seg_graphs();
+    bool has_tiered_seg_graph(int T) const { return (T >= 2 && T <= MAX_T) && graph_ver_seg_ready_[T]; }
+    bool has_ver_graph(int T) const { return (T >= 2 && T <= MAX_T) && (graph_ver_[T] != nullptr); }
     bool needs_tiered_resolve() const {
         static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
         return tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
