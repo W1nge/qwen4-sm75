@@ -1536,7 +1536,7 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
                         int32_t* pg_qi = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
                         op_qsa_sparse_select(d_qsa_qrot_, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
                                              pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi, cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
-                                             cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
+                                             cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt, cfg_.max_ctx);
                         // v11 Pillar 2C: GPU L2 80KB Hit Fast-Path (CUDA-Graph safe via d_pos0_!)
                         op_tiered_try_resolve(d_pos0_, tiered_kv_.max_blks(), tiered_kv_.d_slot_of_blk(qi),
                                               bl_qi, nb_qi, sl_qi, sn_qi, tiered_kv_.d_miss_cnt(), st);
@@ -1552,7 +1552,7 @@ void Qwen4Sm75Engine::record_forward(int T, bool commit_state, bool compute_logi
                     int32_t* pg_qi = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
                     op_qsa_sparse_select(d_qsa_qrot_, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
                                          pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi, cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
-                                         cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
+                                         cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt, cfg_.max_ctx);
                     bl_ptr = bl_qi;
                     nb_ptr = nb_qi;
                 }
@@ -2242,7 +2242,7 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
             const float* q_mid = q_rot + (size_t)(tc >> 1) * QSA_NH * QSA_HD;
             op_qsa_sparse_select(q_mid, d_qsa_kmin_[qi], d_qsa_kmax_[qi], pos_ptr,
                                  pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi,
-                                 k_req, QSA_NH, QSA_NKV, QSA_HD, st, k_req, false);
+                                 k_req, QSA_NH, QSA_NKV, QSA_HD, st, k_req, false, cfg_.max_ctx);
             cudaMemcpyAsync(h_pf_sp_n_,    nb_qi, (size_t)QSA_NKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_pf_sp_blks_, bl_qi, (size_t)QSA_NKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
@@ -2360,7 +2360,7 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
         op_qsa_sparse_select(q_last, d_qsa_kmin_[qi], d_qsa_kmax_[qi], pos_ptr,
                              pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi,
                              cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
-                             cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
+                             cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt, cfg_.max_ctx);
     }
     op_qsa_prefill_tiered_merge(qsa_scr, qkv_all, qsa_out, out_act4096, pos_ptr, tc,
                                 QSA_NH, QSA_NKV, QSA_HD, st);
@@ -3351,7 +3351,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                                      d_qsa_blk_list_ + qi * QSA_NKV * 512,
                                      d_qsa_n_blks_ + qi * QSA_NKV,
                                      cfg_.qsa_sparse_k, QSA_NH, QSA_NKV, QSA_HD, s_,
-                                     cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt);
+                                     cfg_.qsa_sparse_max, cfg_.qsa_sparse_adapt, cfg_.max_ctx);
             }
             cudaEventRecord(sb, s_);
             cudaEventSynchronize(sb);
@@ -3955,9 +3955,11 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
                                    d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, 16, kv_cap,
                                    QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, 1, 0);
         cudaStreamSynchronize(s_);
-        struct QsaCase { const char* name; int n_blks; };
-        const QsaCase qcases[3] = {{"DENSE4K", -1}, {"SP135  ", 135}, {"D200K  ", 3125}};
-        for (int ci = 0; ci < 3; ++ci) {
+        struct QsaCase { const char* name; int n_blks; int pos_override; };
+        const QsaCase qcases[4] = {{"DENSE81", -1, 81}, {"DENSE4K", -1, sim_pos}, {"SP135  ", 135, sim_pos}, {"D200K  ", 3125, sim_pos}};
+        for (int ci = 0; ci < 4; ++ci) {
+            h_meta_pin_[0] = qcases[ci].pos_override;
+            cudaMemcpyAsync(d_pos0_, h_meta_pin_, 4, cudaMemcpyHostToDevice, s_);
             const bool is_sp = (qcases[ci].n_blks > 0);
             if (is_sp) {
                 int32_t h_nb[2] = {qcases[ci].n_blks, qcases[ci].n_blks};
@@ -3968,9 +3970,9 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
             const int bstr     = is_sp ? sp_stride : 512;
             const int niters   = (qcases[ci].n_blks > 1000) ? 10 : 30;
             for (int T : {1, 4, 8, 16}) {
-                std::vector<float> y_m[2];
-                double ms10[2] = {};
-                for (int md = 0; md < 2; ++md) {
+                std::vector<float> y_m[4];
+                double ms10[4] = {};
+                for (int md = 0; md < 4; ++md) {
                     op_qsa_attn_gate_quant_v2_test(d_qsa_qrot_, d_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi],
                                                    d_pos0_, T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
                                                    d_qsa_scr_, d_qsa_out_, act_4096_, s_, md, nullptr, nullptr, blp, nbp, 0, bstr);
@@ -3984,16 +3986,116 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
                     }, niters);
                     ms10[md] = us * 0.010;
                 }
-                float err1 = 0.0f;
-                for (size_t i = 0; i < y_m[0].size(); ++i) err1 = std::max(err1, std::fabs(y_m[0][i] - y_m[1][i]));
-                const bool qok = (err1 < 1e-4f);
+                float err1 = 0.0f, err2 = 0.0f, err3 = 0.0f;
+                for (size_t i = 0; i < y_m[0].size(); ++i) {
+                    err1 = std::max(err1, std::fabs(y_m[0][i] - y_m[1][i]));
+                    err2 = std::max(err2, std::fabs(y_m[1][i] - y_m[2][i]));
+                    err3 = std::max(err3, std::fabs(y_m[0][i] - y_m[3][i]));
+                }
+                const bool qok = (err1 < 1e-4f) && (err2 < 1e-4f) && (err3 < 1e-4f);
                 if (!qok) all_ok = false;
-                std::fprintf(stderr, "  [QSA_%s T=%-2d] %s | err(68tw)=%.1e | 10x: 136=%.3f | 68tw=%.3f (%+.3f ms)\n",
-                             qcases[ci].name, T, qok ? "PASS" : "FAIL", err1, ms10[0], ms10[1], ms10[1] - ms10[0]);
+                std::fprintf(stderr, "  [QSA_%s T=%-2d] %s | e68=%.1e eSw=%.1e e34=%.1e | 10x: 136=%.3f 68=%.3f 68sw=%.3f 34sw=%.3f\n",
+                             qcases[ci].name, T, qok ? "PASS" : "FAIL", err1, err2, err3, ms10[0], ms10[1], ms10[2], ms10[3]);
             }
         }
         cudaFree(d_bl_tmp);
         cudaFree(d_nb_tmp);
+
+        // ---- TEST 5B: v16 Pillar I Pure INT8 DP4A Quest Selector Top-K Parity & 200K Cold-L2 Speedup ----
+        {
+            constexpr int kSelBlks = 3125; // 200,000 tokens
+            constexpr int kSelK    = 100;
+            const size_t env_bytes = (size_t)kSelBlks * QSA_NKV * QSA_ENV_BLK_BYTES;
+            half* d_kmin_t = nullptr; half* d_kmax_t = nullptr;
+            float* d_sc_t = nullptr; int32_t* d_bl_s = nullptr; int32_t* d_nb_s = nullptr;
+            int32_t* d_pg_s = nullptr; int32_t* d_pos_s = nullptr;
+            cudaMalloc(&d_kmin_t, env_bytes);
+            cudaMalloc(&d_kmax_t, env_bytes);
+            cudaMalloc(&d_sc_t, (size_t)QSA_NKV * 16384 * sizeof(float));
+            cudaMalloc(&d_bl_s, (size_t)QSA_NKV * 512 * sizeof(int32_t));
+            cudaMalloc(&d_nb_s, (size_t)QSA_NKV * sizeof(int32_t));
+            cudaMalloc(&d_pg_s, (size_t)QSA_NKV * sizeof(int32_t));
+            cudaMalloc(&d_pos_s, sizeof(int32_t));
+            std::vector<uint8_t> h_mn(env_bytes), h_mx(env_bytes);
+            uint32_t rng = 0x12345678u;
+            auto nxt = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+            for (int b = 0; b < kSelBlks; ++b) {
+                const float blk_amp = 0.02f + 0.08f * ((b % 37 == 11) ? 3.5f : (float)(nxt() & 255u) / 255.0f);
+                for (int kh = 0; kh < QSA_NKV; ++kh) {
+                    const size_t off = ((size_t)b * QSA_NKV + kh) * QSA_ENV_BLK_BYTES;
+                    for (int sb = 0; sb < 2; ++sb) {
+                        for (int d = 0; d < 256; ++d) {
+                            int a = (int)(nxt() % 201u) - 100;
+                            int c = (int)(nxt() % 201u) - 100;
+                            int lo = std::min(a, c), hi = std::max(a, c);
+                            reinterpret_cast<int8_t*>(h_mn.data() + off + sb * 256)[d] = (int8_t)lo;
+                            reinterpret_cast<int8_t*>(h_mx.data() + off + sb * 256)[d] = (int8_t)hi;
+                        }
+                        for (int sg = 0; sg < 8; ++sg) {
+                            float sc = blk_amp * (0.5f + (float)(nxt() & 127u) / 127.0f);
+                            uint16_t h16 = __half_as_ushort(__float2half(sc));
+                            uint8_t* dst = (sb == 0 ? h_mn.data() : h_mx.data()) + off + 512 + sg * 2;
+                            dst[0] = (uint8_t)(h16 & 0xFFu); dst[1] = (uint8_t)(h16 >> 8);
+                        }
+                    }
+                }
+            }
+            cudaMemcpyAsync(d_kmin_t, h_mn.data(), env_bytes, cudaMemcpyHostToDevice, s_);
+            cudaMemcpyAsync(d_kmax_t, h_mx.data(), env_bytes, cudaMemcpyHostToDevice, s_);
+            int32_t h_pos200k = kSelBlks * 64;
+            cudaMemcpyAsync(d_pos_s, &h_pos200k, 4, cudaMemcpyHostToDevice, s_);
+
+            std::vector<int32_t> bl_res[3];
+            int32_t nb_res[3][2] = {};
+            double ms_sel10[3] = {};
+            cudaEvent_t sa, sb; cudaEventCreate(&sa); cudaEventCreate(&sb);
+            for (int md = 0; md < 3; ++md) {
+                cudaMemsetAsync(d_pg_s, 0xFF, QSA_NKV * 4, s_);
+                op_qsa_sparse_select_test(d_qsa_qrot_, d_kmin_t, d_kmax_t, d_pos_s, d_pg_s, d_sc_t,
+                                          d_bl_s, d_nb_s, kSelK, QSA_NKV, md, s_, kSelK, false);
+                bl_res[md].resize((size_t)QSA_NKV * 512);
+                cudaMemcpyAsync(bl_res[md].data(), d_bl_s, bl_res[md].size() * 4, cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(nb_res[md], d_nb_s, sizeof(nb_res[md]), cudaMemcpyDeviceToHost, s_);
+                cudaStreamSynchronize(s_);
+                // Warmup + time 10 layers (6.6 MB envelope > 5.5 MB L2 -> cold-L2 every pass!)
+                for (int w = 0; w < 2; ++w) {
+                    cudaMemsetAsync(d_pg_s, 0xFF, QSA_NKV * 4, s_);
+                    op_qsa_sparse_select_test(d_qsa_qrot_, d_kmin_t, d_kmax_t, d_pos_s, d_pg_s, d_sc_t,
+                                              d_bl_s, d_nb_s, kSelK, QSA_NKV, md, s_, kSelK, false);
+                }
+                cudaStreamSynchronize(s_);
+                cudaEventRecord(sa, s_);
+                for (int r = 0; r < 10; ++r) {
+                    cudaMemsetAsync(d_pg_s, 0xFF, QSA_NKV * 4, s_);
+                    op_qsa_sparse_select_test(d_qsa_qrot_, d_kmin_t, d_kmax_t, d_pos_s, d_pg_s, d_sc_t,
+                                              d_bl_s, d_nb_s, kSelK, QSA_NKV, md, s_, kSelK, false);
+                }
+                cudaEventRecord(sb, s_);
+                cudaEventSynchronize(sb);
+                float ms = 0.0f; cudaEventElapsedTime(&ms, sa, sb);
+                ms_sel10[md] = ms;
+            }
+            cudaEventDestroy(sa); cudaEventDestroy(sb);
+            int hit68 = 0, hit136 = 0, tot_mid = 0;
+            for (int kh = 0; kh < QSA_NKV; ++kh) {
+                const int nb0 = nb_res[0][kh];
+                for (int i = 2; i < nb0 - 32; ++i) {
+                    int b0 = bl_res[0][kh * 512 + i];
+                    tot_mid++;
+                    for (int j = 2; j < nb_res[1][kh] - 32; ++j) if (bl_res[1][kh * 512 + j] == b0) { hit68++; break; }
+                    for (int j = 2; j < nb_res[2][kh] - 32; ++j) if (bl_res[2][kh * 512 + j] == b0) { hit136++; break; }
+                }
+            }
+            const double ov68  = 100.0 * hit68  / std::max(1, tot_mid);
+            const double ov136 = 100.0 * hit136 / std::max(1, tot_mid);
+            const bool sok = (ov68 >= 98.0) && (ov136 >= 98.0);
+            if (!sok) all_ok = false;
+            std::fprintf(stderr, "  [QSA_SEL_200K] %s | TopK overlap: dp4a68=%.2f%% dp4a136=%.2f%% | 10x: fp32=%.3fms dp4a68=%.3fms (%.2fx) dp4a136=%.3fms (%.2fx)\n",
+                         sok ? "PASS" : "FAIL", ov68, ov136, ms_sel10[0], ms_sel10[1], ms_sel10[0] / std::max(ms_sel10[1], 1e-4),
+                         ms_sel10[2], ms_sel10[0] / std::max(ms_sel10[2], 1e-4));
+            cudaFree(d_kmin_t); cudaFree(d_kmax_t); cudaFree(d_sc_t);
+            cudaFree(d_bl_s); cudaFree(d_nb_s); cudaFree(d_pg_s); cudaFree(d_pos_s);
+        }
     }
 
     // ---- TEST 6/7/8: Canto II-B Zero-smW IMMA.8816.S32 Prefill Roofline Ablation (MoE_GU, MoE_DN, Dense!) ----

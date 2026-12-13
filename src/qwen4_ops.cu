@@ -5517,7 +5517,7 @@ __global__ void __launch_bounds__(T_W * 64, (T_W <= 2) ? 2 : 1) k_qsa_flash2_hmm
 // - Built-in optional Quest Block-Sparse blk_list hook (0 overhead in dense exact mode!)
 // - 100% bit-exact T=1 == T=2..16 parity (identical IMMA + HMMA.F16 instructions on all 64-blocks & FP32 tail!)
 // ============================================================================
-template <int T_W, int NSPLITS, bool SINGLE_T = false>
+template <int T_W, int NSPLITS, bool SINGLE_T = false, bool SWAP_XZ = false>
 __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1)) k_qsa_imma_verify(
     const float* __restrict__ q_rot,   // [T, 16, 256] FP32
     const void* __restrict__ k_cache,  // Q8_0 split-aligned
@@ -5533,7 +5533,7 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
     int T, int n_head, int n_head_kv, int head_dim, int tiered_ring)
 {
     constexpr int NW = T_W * 2;
-    const int sp   = blockIdx.x;
+    const int sp   = SWAP_XZ ? blockIdx.z : blockIdx.x;
     const int kvh  = blockIdx.y;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;   // 0..NW-1
@@ -5587,7 +5587,7 @@ __global__ void __launch_bounds__(T_W * 64, (T_W == 1) ? 4 : ((T_W <= 4) ? 2 : 1
     };
 
     const int qh       = kvh * 8 + grp;
-    const int tok_base = SINGLE_T ? 0 : ((int)blockIdx.z * (T_W * 2));
+    const int tok_base = SINGLE_T ? 0 : ((int)(SWAP_XZ ? blockIdx.x : blockIdx.z) * (T_W * 2));
     const int tok_r0   = tok_base + wy * 2;
     const int tok_r1   = tok_r0 + 1;
 
@@ -7051,8 +7051,7 @@ static void dispatch_qsa_imma_q8_68(const float* d_q_rot, const void* d_k_cache,
     constexpr size_t kTw4Dyn = 8 * 4 * 2 * 2 * 32 * sizeof(uint32_t) + 8 * 4 * 2 * 8 * sizeof(half);
     constexpr size_t kTw8Dyn = 16 * 4 * 2 * 2 * 32 * sizeof(uint32_t) + 16 * 4 * 2 * 8 * sizeof(half);
     if (!s_carve68) {
-        cudaFuncSetAttribute(k_qsa_imma_verify<1, 68, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_qsa_imma_verify<1, 68, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        // v16 Pillar I: <1, 68> uses 15,136 B x 2 CTAs/SM = 30,272 B <= 32 KB default SMEM -> ZERO carveout L1 flush!
         cudaFuncSetAttribute(k_qsa_imma_verify<2, 68, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(k_qsa_imma_verify<4, 68, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kTw4Dyn);
         cudaFuncSetAttribute(k_qsa_imma_verify<4, 68, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -7083,6 +7082,39 @@ static void dispatch_qsa_imma_q8_68(const float* d_q_rot, const void* d_k_cache,
     }
 }
 
+static void dispatch_qsa_imma_q8_34(const float* d_q_rot, const void* d_k_cache, const void* d_v_cache,
+                                    size_t meta_off, const int32_t* d_pos0,
+                                    const int32_t* d_tree_depth, const uint32_t* d_tree_mask,
+                                    const int32_t* d_blk_list, const int32_t* d_n_blks, int blk_list_stride,
+                                    float* d_attn_scratch, int T, int n_head, int n_head_kv, int head_dim,
+                                    cudaStream_t s, int tiered_ring) {
+    static bool s_carve34 = false;
+    if (!s_carve34) {
+        // v16 Pillar I: T<=4 uses 1 CTA/SM (<=17,184 B <= 32 KB) -> ZERO carveout flush!
+        // T>4 uses T_W=2 SWAP_XZ (Q_IN_REG=true, 0 dyn_q8 SMEM, 2x less scratch BW, 100% L2 hit across token tiles!)
+        cudaFuncSetAttribute(k_qsa_imma_verify<2, 34, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        s_carve34 = true;
+    }
+    if (T == 1) {
+        k_qsa_imma_verify<1, 34, true, false><<<dim3(34, n_head_kv, 1), 64, 0, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, 1, n_head, n_head_kv, head_dim, tiered_ring);
+    } else if (T == 2) {
+        k_qsa_imma_verify<1, 34, false, false><<<dim3(34, n_head_kv, 1), 64, 0, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, 2, n_head, n_head_kv, head_dim, tiered_ring);
+    } else if (T <= 4) {
+        k_qsa_imma_verify<2, 34, false, false><<<dim3(34, n_head_kv, 1), 128, 0, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, tiered_ring);
+    } else {
+        const int tz = (T + 3) >> 2;
+        k_qsa_imma_verify<2, 34, false, true><<<dim3(tz, n_head_kv, 34), 128, 0, s>>>(
+            d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, tiered_ring);
+    }
+}
+
 void op_qsa_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                             const void* d_k_cache, const void* d_v_cache,
                             const int32_t* d_pos0, int T, int max_ctx,
@@ -7095,10 +7127,10 @@ void op_qsa_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
     bool write_tc = (T >= 4);
     if (kv_qmode == 1) {
         if (d_blk_list != nullptr) {
-            // Odyssey Canto II-A: 68-split exact 2-CTA/SM verify for Sparse & Tiered KV (-0.36..-0.65 ms @ SP135, 0-ULP T=1==T=16!)
-            dispatch_qsa_imma_q8_68(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+            // v16 Pillar I: 34-split Q_IN_REG SWAP_XZ verify for Sparse & Tiered KV (-0.17..-0.41 ms @ T=8..16, 0-ULP T=1==T=16!)
+            dispatch_qsa_imma_q8_34(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
                                     d_blk_list, d_n_blks, 512, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
-            k_qsa_merge_gate_quant<68><<<dim3(n_head, T), head_dim, 0, s>>>(
+            k_qsa_merge_gate_quant<34><<<dim3(n_head, T), head_dim, 0, s>>>(
                 d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
                 T, n_head, n_head_kv, head_dim, write_tc, d_pos0);
             return;
@@ -7132,10 +7164,41 @@ void op_qsa_attn_gate_quant_v2_test(const float* d_q_rot, const float* d_qkv_all
         k_qsa_merge_gate_quant<QSA_NSPLITS><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
             T, n_head, n_head_kv, head_dim, write_tc, merge_pos0);
-    } else {
+    } else if (nsplits_mode == 1) {
         dispatch_qsa_imma_q8_68(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
                                 d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
         k_qsa_merge_gate_quant<68><<<dim3(n_head, T), head_dim, 0, s>>>(
+            d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+            T, n_head, n_head_kv, head_dim, write_tc, merge_pos0);
+    } else if (nsplits_mode == 2) {
+        // v16 Pillar I probe: NSPLITS=68 with Q_IN_REG T_W=2 + SWAP_XZ L2-coalesced token-tiles for T>4 (0-ULP == T=1!)
+        static bool s_c68_sw = false;
+        if (!s_c68_sw) {
+            cudaFuncSetAttribute(k_qsa_imma_verify<2, 68, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            s_c68_sw = true;
+        }
+        if (T == 1) {
+            k_qsa_imma_verify<1, 68, true, false><<<dim3(68, n_head_kv, 1), 64, 0, s>>>(
+                d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+                d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, 1, n_head, n_head_kv, head_dim, tiered_ring);
+        } else if (T == 2) {
+            k_qsa_imma_verify<1, 68, false, false><<<dim3(68, n_head_kv, 1), 64, 0, s>>>(
+                d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+                d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, 2, n_head, n_head_kv, head_dim, tiered_ring);
+        } else {
+            const int tz = (T + 3) >> 2;
+            k_qsa_imma_verify<2, 68, false, true><<<dim3(tz, n_head_kv, 68), 128, 0, s>>>(
+                d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+                d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, tiered_ring);
+        }
+        k_qsa_merge_gate_quant<68><<<dim3(n_head, T), head_dim, 0, s>>>(
+            d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+            T, n_head, n_head_kv, head_dim, write_tc, merge_pos0);
+    } else {
+        // v16 Pillar I: NSPLITS=34 with T_W=1 (T<=4, 0 carveout flush!) + T_W=2 SWAP_XZ (T>4, Q_IN_REG, 2x less scratch BW!)
+        dispatch_qsa_imma_q8_34(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_tree_depth, d_tree_mask,
+                                d_blk_list, d_n_blks, blk_list_stride, d_attn_scratch, T, n_head, n_head_kv, head_dim, s, tiered_ring);
+        k_qsa_merge_gate_quant<34><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
             T, n_head, n_head_kv, head_dim, write_tc, merge_pos0);
     }
@@ -7360,8 +7423,8 @@ __global__ void __launch_bounds__(256) k_qsa_update_k_envelope_decode(
     }
 }
 
-// v11 Pillar 2A: 68-SM Parallel Dual-32t Sound-Bound INT8 Quest Scorer (2x spatial resolution, 0 extra GDDR6 BW!)
-__global__ void __launch_bounds__(256, 2) k_qsa_sparse_score(
+// v11 Reference FP32 Quest Scorer (retained strictly for v16 Pillar I selftest Top-K overlap & speedup comparison!)
+__global__ void __launch_bounds__(256, 2) k_qsa_sparse_score_fp32_ref(
     const float* __restrict__ q_rot,   // [T, 16, 256] — root token t=0 ONLY (16-tok page-synced!)
     const half* __restrict__ d_kmin,   // [max_blks, 2, 528 B] Dual-32t INT8 min + sb0 scales
     const half* __restrict__ d_kmax,   // [max_blks, 2, 528 B] Dual-32t INT8 max + sb1 scales
@@ -7452,13 +7515,145 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_score(
     }
 }
 
-// v10 Pillar 3B: 1M-Ready uint16_t 2-Pass Deterministic Radix Selector + Zero-Extra-DRAM Entropy-Adaptive K_top!
-// - uint16_t smU[16384] = 32,768 B SMEM (fits 1,048,576 tokens inside Turing's 48 KB SMEM limit!)
-// - 2-pass 8-bit Radix Select (2x faster than v9's 4-pass!)
-// - Zero-extra-DRAM Peak-Sharpness metric from Pass-1 histogram: sharp needle/code stays fast K_top,
-//   diffuse global aggregation (e.g. 20-event Task C) smoothly expands K_top up to k_top_max!
+// v16 Pillar I: Tensor-Core IMMA.8816.S32 Algebraic Quest Scorer (215.2 TOPS, 100% Occupancy, 0 inner SHFLs!)
+// Exact identity (since qmn <= qmx): max(q*qmn, q*qmx) === max(q,0)*qmx + min(q,0)*qmn!
+// M=8 GQA heads x N=8 sub-blocks (4 consecutive 64-tok blocks x sb0/sb1) x K=16 -> 32 IMMA ops for 64 head-subblock scores!
+// Output (d0, d1) of thread (grp, pair) = (head=grp, block=b_base+pair, sb=0/1) -> sb max in regs + ONLY 3 SHFLs per 4 blocks!
+template <int MAX_BLKS>
+__global__ void __launch_bounds__(256, 4) k_qsa_sparse_score_imma(
+    const float* __restrict__ q_rot,   // [T, 16, 256] — root token t=0 ONLY (16-tok page-synced!)
+    const half* __restrict__ d_kmin,   // [max_blks, 2, 528 B] Dual-32t INT8 min + sb0 scales
+    const half* __restrict__ d_kmax,   // [max_blks, 2, 528 B] Dual-32t INT8 max + sb1 scales
+    const int32_t* __restrict__ d_pos0,
+    const int32_t* __restrict__ d_sparse_page, // [2]
+    float* __restrict__ d_scores,      // [2, MAX_BLKS] L2-resident
+    int k_top, int n_head_kv)
+{
+    constexpr int K_SINK      = 2;
+    constexpr int K_LOCAL     = 32;
+    constexpr int LIST_STRIDE = 512;
+
+    const int kvh  = blockIdx.y;
+    const int bx   = blockIdx.x;
+    const int nbx  = gridDim.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int pos0 = *d_pos0;
+    const int cur_page = pos0 >> 4;
+    if (cur_page == d_sparse_page[kvh]) return; // < 1 us CUDA-Graph fast exit!
+
+    const int full_blks = min(pos0 >> 6, MAX_BLKS);
+    const int k_top_eff = max(1, min(k_top, LIST_STRIDE - K_SINK - K_LOCAL));
+    if (full_blks <= K_SINK + K_LOCAL + k_top_eff) return;
+
+    const int mid_end = full_blks - K_LOCAL;
+    const int n_mid   = mid_end - K_SINK;
+    const int b_lo    = K_SINK + (int)(((int64_t)n_mid * bx) / nbx);
+    const int b_hi    = K_SINK + (int)(((int64_t)n_mid * (bx + 1)) / nbx);
+    if (b_lo >= b_hi) return;
+
+    // 4,864 B SMEM total (stride 272 B = 68 words = 4 mod 32 -> 100% ZERO bank conflicts across grp=0..7, pair=0..3!)
+    // 4 CTAs/SM x 4,864 B = 19.5 KB <= 32 KB default SMEM -> 100% TU102 Occupancy, 0 carveout flush!
+    alignas(16) __shared__ int8_t smQp[8][272];
+    alignas(16) __shared__ int8_t smQn[8][272];
+    __shared__ float smQs[8][8];
+    __shared__ float sm_wv[8][8];
+
+    // 1. Load, L2-normalize & per-32-dim INT8 quantize all 8 GQA query heads (ONLY 2 barriers!)
+    float q_loc[8], wam_loc[8];
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        const float qv = __ldg(q_rot + (size_t)(kvh * 8 + h) * 256 + tid);
+        q_loc[h] = qv;
+        const float wsq = warp_sum(qv * qv);
+        if (lane == 0) sm_wv[h][warp] = wsq;
+        wam_loc[h] = warp_max(fabsf(qv)); // warp == sg (0..7) -> exact 32-dim group max!
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        const float hsq = ((sm_wv[h][0] + sm_wv[h][1]) + (sm_wv[h][2] + sm_wv[h][3])) +
+                          ((sm_wv[h][4] + sm_wv[h][5]) + (sm_wv[h][6] + sm_wv[h][7]));
+        const float inv_norm = rsqrtf(hsq + 1e-6f);
+        const float wam = wam_loc[h];
+        const float inv_q = (wam > 0.0f) ? (127.0f / wam) : 0.0f;
+        const int qi = max(-127, min(127, __float2int_rn(q_loc[h] * inv_q)));
+        smQp[h][tid] = (int8_t)(qi > 0 ? qi : 0);
+        smQn[h][tid] = (int8_t)(qi < 0 ? qi : 0);
+        if (lane == 0) smQs[h][warp] = (wam * inv_norm) * (1.0f / 127.0f);
+    }
+    __syncthreads();
+
+    // 2. IMMA.8816.S32 inner loop: each warp scores 4 consecutive 64-tok blocks (8 sub-blocks x 8 GQA heads) per step!
+    const int grp  = lane >> 2; // 0..7 (head for A, sub-block b_base+(grp>>1) sb=(grp&1) for B!)
+    const int pair = lane & 3;  // 0..3 (4-byte chunk within K=16, and output block b_base+pair!)
+    float qsc_r[8];
+#pragma unroll
+    for (int sg = 0; sg < 8; ++sg) qsc_r[sg] = smQs[grp][sg];
+
+    float* sc_out = d_scores + (size_t)kvh * MAX_BLKS;
+    const uint8_t* kmin_b = reinterpret_cast<const uint8_t*>(d_kmin);
+    const uint8_t* kmax_b = reinterpret_cast<const uint8_t*>(d_kmax);
+    for (int b_base = b_lo + warp * 4; b_base < b_hi; b_base += 32) {
+        const int b_in  = min(b_base + (grp >> 1), b_hi - 1);
+        const int sb_in = grp & 1;
+        const int b_out = min(b_base + pair, b_hi - 1);
+        const size_t in_off  = ((size_t)b_in  * n_head_kv + kvh) * QSA_ENV_BLK_BYTES + sb_in * 256;
+        const size_t out_off = ((size_t)b_out * n_head_kv + kvh) * QSA_ENV_BLK_BYTES;
+        const uint8_t* mn_in = kmin_b + in_off;
+        const uint8_t* mx_in = kmax_b + in_off;
+
+        // Vectorized 16-byte load of all 8 FP16 scales for sb=0 (kmin+512) and sb=1 (kmax+512) of block b_out!
+        const uint4 ksc0_u = __ldg(reinterpret_cast<const uint4*>(kmin_b + out_off + 512));
+        const uint4 ksc1_u = __ldg(reinterpret_cast<const uint4*>(kmax_b + out_off + 512));
+        const half* ksc0_h = reinterpret_cast<const half*>(&ksc0_u);
+        const half* ksc1_h = reinterpret_cast<const half*>(&ksc1_u);
+
+        float sc0 = 0.0f, sc1 = 0.0f;
+#pragma unroll
+        for (int sg = 0; sg < 8; ++sg) {
+            const int d_lo = sg * 32 + pair * 4;
+            const int d_hi = d_lo + 16;
+            const int32_t mx_l = __ldg(reinterpret_cast<const int32_t*>(mx_in + d_lo));
+            const int32_t mx_h = __ldg(reinterpret_cast<const int32_t*>(mx_in + d_hi));
+            const int32_t mn_l = __ldg(reinterpret_cast<const int32_t*>(mn_in + d_lo));
+            const int32_t mn_h = __ldg(reinterpret_cast<const int32_t*>(mn_in + d_hi));
+            const int32_t qp_l = *reinterpret_cast<const int32_t*>(&smQp[grp][d_lo]);
+            const int32_t qp_h = *reinterpret_cast<const int32_t*>(&smQp[grp][d_hi]);
+            const int32_t qn_l = *reinterpret_cast<const int32_t*>(&smQn[grp][d_lo]);
+            const int32_t qn_h = *reinterpret_cast<const int32_t*>(&smQn[grp][d_hi]);
+            int d0 = 0, d1 = 0;
+            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                         : "=r"(d0), "=r"(d1) : "r"(qp_l), "r"(mx_l), "r"(d0), "r"(d1));
+            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                         : "=r"(d0), "=r"(d1) : "r"(qp_h), "r"(mx_h), "r"(d0), "r"(d1));
+            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                         : "=r"(d0), "=r"(d1) : "r"(qn_l), "r"(mn_l), "r"(d0), "r"(d1));
+            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                         : "=r"(d0), "=r"(d1) : "r"(qn_h), "r"(mn_h), "r"(d0), "r"(d1));
+            const float qs = qsc_r[sg];
+            sc0 = fmaf((float)d0, qs * __half2float(ksc0_h[sg]), sc0);
+            sc1 = fmaf((float)d1, qs * __half2float(ksc1_h[sg]), sc1);
+        }
+        // Reduce sb=0/1 in registers, then max across 8 GQA heads (ONLY 3 SHFLs total for 4 full blocks!)
+        float best = fmaxf(sc0, sc1);
+        best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, 4));
+        best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, 8));
+        best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, 16));
+        if (grp == 0 && (b_base + pair) < b_hi) {
+            sc_out[b_base + pair] = best;
+        }
+    }
+}
+
+// v10/v16 Pillar I: Templated uint16_t 2-Pass Deterministic Radix Selector + Zero-Extra-DRAM Entropy-Adaptive K_top!
+// - MAX_BLKS=4096 (<=262K): smU=8 KB -> total 9.4 KB SMEM -> ZERO carveout flush, keeps 64 KB L1 intact!
+// - MAX_BLKS=16384 (1M):    smU=32 KB -> total 34.0 KB SMEM -> carveout=66 only when max_ctx > 262144!
+template <int MAX_BLKS>
 __global__ void __launch_bounds__(256) k_qsa_sparse_topk(
-    const float* __restrict__ d_scores, // [2, 16384]
+    const float* __restrict__ d_scores, // [2, MAX_BLKS]
     const int32_t* __restrict__ d_pos0,
     int32_t* __restrict__ d_sparse_page, // [2]
     int32_t* __restrict__ d_blk_list,    // [2, 512]
@@ -7467,7 +7662,6 @@ __global__ void __launch_bounds__(256) k_qsa_sparse_topk(
 {
     constexpr int K_SINK      = 2;
     constexpr int K_LOCAL     = 32;
-    constexpr int MAX_BLKS    = 16384; // 1,048,576 tokens (1M!)
     constexpr int LIST_STRIDE = 512;
 
     const int kvh  = blockIdx.x;
@@ -7720,18 +7914,54 @@ void op_qsa_sparse_select(const float* d_q_rot, const half* d_kmin, const half* 
                           float* d_sparse_scores,
                           int32_t* d_blk_list, int32_t* d_n_blks,
                           int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s,
-                          int k_top_max, bool adaptive) {
+                          int k_top_max, bool adaptive, int max_ctx) {
     (void)n_head; (void)head_dim;
-    static bool sp_carve = false;
-    if (!sp_carve) {
-        cudaFuncSetAttribute(k_qsa_sparse_topk, cudaFuncAttributePreferredSharedMemoryCarveout, 66);
-        sp_carve = true;
+    const int km = (k_top_max > 0 ? k_top_max : k_top);
+    const int ad = adaptive ? 1 : 0;
+    if (max_ctx <= 262144) {
+        // v16 Pillar I: Carveout-free 262K specialization (IMMA.8816.S32 @ 100% occ + 9.4 KB SMEM topk, 0 L1 flush!)
+        k_qsa_sparse_score_imma<4096><<<dim3(68, n_head_kv), 256, 0, s>>>(
+            d_q_rot, d_kmin, d_kmax, d_pos0, d_sparse_page, d_sparse_scores, k_top, n_head_kv);
+        k_qsa_sparse_topk<4096><<<dim3(n_head_kv), 256, 0, s>>>(
+            d_sparse_scores, d_pos0, d_sparse_page, d_blk_list, d_n_blks, k_top, km, ad);
+    } else {
+        static bool sp_carve16 = false;
+        if (!sp_carve16) {
+            cudaFuncSetAttribute(k_qsa_sparse_topk<16384>, cudaFuncAttributePreferredSharedMemoryCarveout, 66);
+            sp_carve16 = true;
+        }
+        k_qsa_sparse_score_imma<16384><<<dim3(68, n_head_kv), 256, 0, s>>>(
+            d_q_rot, d_kmin, d_kmax, d_pos0, d_sparse_page, d_sparse_scores, k_top, n_head_kv);
+        k_qsa_sparse_topk<16384><<<dim3(n_head_kv), 256, 0, s>>>(
+            d_sparse_scores, d_pos0, d_sparse_page, d_blk_list, d_n_blks, k_top, km, ad);
     }
-    k_qsa_sparse_score<<<dim3(64, n_head_kv), 256, 0, s>>>(
-        d_q_rot, d_kmin, d_kmax, d_pos0, d_sparse_page, d_sparse_scores, k_top, n_head_kv);
-    k_qsa_sparse_topk<<<dim3(n_head_kv), 256, 0, s>>>(
-        d_sparse_scores, d_pos0, d_sparse_page, d_blk_list, d_n_blks,
-        k_top, (k_top_max > 0 ? k_top_max : k_top), adaptive ? 1 : 0);
+}
+
+void op_qsa_sparse_select_test(const float* d_q_rot, const half* d_kmin, const half* d_kmax,
+                               const int32_t* d_pos0, int32_t* d_sparse_page,
+                               float* d_sparse_scores,
+                               int32_t* d_blk_list, int32_t* d_n_blks,
+                               int k_top, int n_head_kv, int mode, cudaStream_t s,
+                               int k_top_max, bool adaptive) {
+    const int km = (k_top_max > 0 ? k_top_max : k_top);
+    const int ad = adaptive ? 1 : 0;
+    if (mode == 0) {
+        static bool sp_carve16_t = false;
+        if (!sp_carve16_t) {
+            cudaFuncSetAttribute(k_qsa_sparse_topk<16384>, cudaFuncAttributePreferredSharedMemoryCarveout, 66);
+            sp_carve16_t = true;
+        }
+        k_qsa_sparse_score_fp32_ref<<<dim3(64, n_head_kv), 256, 0, s>>>(
+            d_q_rot, d_kmin, d_kmax, d_pos0, d_sparse_page, d_sparse_scores, k_top, n_head_kv);
+        k_qsa_sparse_topk<16384><<<dim3(n_head_kv), 256, 0, s>>>(
+            d_sparse_scores, d_pos0, d_sparse_page, d_blk_list, d_n_blks, k_top, km, ad);
+    } else {
+        const int nbx = (mode == 2) ? 136 : 68;
+        k_qsa_sparse_score_imma<4096><<<dim3(nbx, n_head_kv), 256, 0, s>>>(
+            d_q_rot, d_kmin, d_kmax, d_pos0, d_sparse_page, d_sparse_scores, k_top, n_head_kv);
+        k_qsa_sparse_topk<4096><<<dim3(n_head_kv), 256, 0, s>>>(
+            d_sparse_scores, d_pos0, d_sparse_page, d_blk_list, d_n_blks, k_top, km, ad);
+    }
 }
 
 // v11 Pillar 2C: GPU L2 80KB Hit Fast-Path Resolver (CUDA-Graph safe, 0 CPU LRU/DMA on 100% cache hit!)

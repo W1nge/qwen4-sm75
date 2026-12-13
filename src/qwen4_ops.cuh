@@ -240,7 +240,15 @@ void op_qsa_sparse_select(const float* d_q_rot, const half* d_kmin, const half* 
                           float* d_sparse_scores,
                           int32_t* d_blk_list, int32_t* d_n_blks,
                           int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s,
-                          int k_top_max = 0, bool adaptive = false);
+                          int k_top_max = 0, bool adaptive = false, int max_ctx = 262144);
+
+//    v16 Pillar I selftest helper: mode 0 = legacy FP32 (64SM, 1M topk), 1 = DP4A (68SM, 262K topk), 2 = DP4A (136SM, 262K topk)
+void op_qsa_sparse_select_test(const float* d_q_rot, const half* d_kmin, const half* d_kmax,
+                               const int32_t* d_pos0, int32_t* d_sparse_page,
+                               float* d_sparse_scores,
+                               int32_t* d_blk_list, int32_t* d_n_blks,
+                               int k_top, int n_head_kv, int mode, cudaStream_t s,
+                               int k_top_max = 0, bool adaptive = false);
 
 //    v11 Pillar 2C: GPU L2 80KB Hit Fast-Path Resolver (CUDA-Graph safe via d_pos0!)
 void op_tiered_try_resolve(const int32_t* d_pos0, int max_blks,
