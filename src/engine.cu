@@ -3241,6 +3241,8 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
 
     double t_ple = 0, t_hc = 0, t_gdn_proj = 0, t_gdn_pre = 0, t_gdn_rec = 0, t_qsa_proj = 0, t_qsa_attn = 0;
     double t_router = 0, t_shexp = 0, t_moe_gu = 0, t_moe_dn = 0, t_comb = 0;
+    double t_hc_inj = 0, t_hc_down = 0, t_hc_up = 0, t_gdn_qkvz = 0, t_gdn_out = 0;
+    double t_wy_sub[3] = {0.0, 0.0, 0.0};
 
     auto slice_qa = [](const QuantAct& qa, int t0, int tc) -> QuantAct {
         QuantAct s = qa;
@@ -3261,7 +3263,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
     const int pf_prestage  = pf_track1_stream ? std::min(2, pf_n_batches) : 0;
 
     bool hc_norm_done = true;
-    timed(t_hc, [&]() { op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, layers_[0].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, s_); });
+    timed(t_hc_inj, [&]() { op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, layers_[0].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, s_); });
     for (int l = 0; l < L; ++l) {
         const LayerWeights& lw = layers_[l];
         if (pf_prestage > 0 && (l & 3) == 0) {
@@ -3288,9 +3290,9 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
             });
             hc_norm_done = false;
         }
-        timed(t_hc, [&]() {
-            if (!hc_norm_done) op_hc_norm_quant_f16xn(pf_R_, lw.hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, s_);
-            hc_down_silu_quant_prefill_imma_sm75(lw.hc_attn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
+        if (!hc_norm_done) timed(t_hc_inj, [&]() { op_hc_norm_quant_f16xn(pf_R_, lw.hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, s_); });
+        timed(t_hc_down, [&]() { hc_down_silu_quant_prefill_imma_sm75(lw.hc_attn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_); });
+        timed(t_hc_up, [&]() {
             const Sm75Format attn_fmt = lw.is_qsa ? lw.qsa_qkv.fmt : lw.gdn_qkvz.fmt;
             if (T >= 17 && attn_fmt != Sm75Format::Q8 && attn_fmt != Sm75Format::Q4_0) {
                 hc_up_mix_sb256_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, !lw.is_qsa ? pf_mixed_ : nullptr, pf_act_d_, T, D, HC, s_, false);
@@ -3311,17 +3313,17 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 const int tc = std::min(pf_sub_T_, T - t0);
                 QuantAct sub_d  = slice_qa(pf_act_d_,  t0, tc);
                 QuantAct sub_hd = slice_qa(pf_act_hd_, t0, tc);
-                timed(t_gdn_proj, [&]() { sm75_prefill_matmul(lw.gdn_qkvz, sub_d, nullptr, pf_gdn_qkvz_, tc, s_); });
+                timed(t_gdn_qkvz, [&]() { sm75_prefill_matmul(lw.gdn_qkvz, sub_d, nullptr, pf_gdn_qkvz_, tc, s_); });
                 timed(t_gdn_pre,  [&]() { op_gdn_preprocess(pf_gdn_qkvz_, (const half*)lw.gdn_ab.d_qs, pf_mixed_ + (size_t)t0 * D, lw.d_conv_w, lw.d_dt_bias, lw.d_ssm_a, d_gdn_convs_[gi], pf_gdn_qkv_, pf_gdn_gate_, pf_gdn_beta_, tc, D, GDN_HK, GDN_HV, GDN_S, EPS, true, s_, nullptr, ab_pre ? (ab_pre + (size_t)t0 * (2 * GDN_HV)) : nullptr); });
-                timed(t_gdn_rec,  [&]() {
-                    if (cfg_.wy_gdn && tc >= 32) {
-                        op_gdn_wy_prefill_norm_quant(d_gdn_states_[gi], pf_gdn_qkv_, pf_gdn_qkvz_, pf_gdn_gate_, pf_gdn_beta_, lw.d_ssm_norm, pf_gdn_y_, pf_act_4096_, pf_wy_, pf_gdn_ss_, d_bar_state_ + 16, tc, GDN_HK, GDN_HV, GDN_S, EPS, s_, cfg_.gdn_fp16);
-                    } else {
+                if (cfg_.wy_gdn && tc >= 32) {
+                    op_gdn_wy_prefill_norm_quant(d_gdn_states_[gi], pf_gdn_qkv_, pf_gdn_qkvz_, pf_gdn_gate_, pf_gdn_beta_, lw.d_ssm_norm, pf_gdn_y_, pf_act_4096_, pf_wy_, pf_gdn_ss_, d_bar_state_ + 16, tc, GDN_HK, GDN_HV, GDN_S, EPS, s_, cfg_.gdn_fp16, t_wy_sub);
+                } else {
+                    timed(t_gdn_rec, [&]() {
                         op_gdn_step_norm_quant(d_gdn_states_[gi], pf_gdn_qkv_, pf_gdn_qkvz_, pf_gdn_gate_, pf_gdn_beta_, lw.d_ssm_norm, pf_gdn_y_, pf_act_4096_, pf_gdn_ss_, d_bar_state_ + 16, tc, GDN_HK, GDN_HV, GDN_S, EPS, true, s_, cfg_.gdn_fp16);
-                    }
-                });
-                timed(t_gdn_proj, [&]() { sm75_prefill_matmul(lw.gdn_out, pf_act_4096_, nullptr, pf_block_out_, tc, s_); });
-                timed(t_hc,       [&]() { op_hc_inject_norm_quant_f16xn(pf_R_ + (size_t)t0 * HD, pf_block_out_, pf_inj_ + (size_t)t0 * HC, lw.hc_ffn.d_norm, pf_xn_h_ + (size_t)t0 * HD, sub_hd, tc, D, HC, 1, EPS, s_); });
+                    });
+                }
+                timed(t_gdn_out, [&]() { sm75_prefill_matmul(lw.gdn_out, pf_act_4096_, nullptr, pf_block_out_, tc, s_); });
+                timed(t_hc_inj,  [&]() { op_hc_inject_norm_quant_f16xn(pf_R_ + (size_t)t0 * HD, pf_block_out_, pf_inj_ + (size_t)t0 * HC, lw.hc_ffn.d_norm, pf_xn_h_ + (size_t)t0 * HD, sub_hd, tc, D, HC, 1, EPS, s_); });
             }
             hc_norm_done = true;
         } else {
@@ -3347,11 +3349,11 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 }
             });
             timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_out, pf_qsa_act_4096_, nullptr, pf_qsa_block_out_, T, s_); });
-            timed(t_hc,       [&]() { op_hc_inject_norm_quant_f16xn(pf_R_, pf_qsa_block_out_, pf_inj_, lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, T, D, HC, 1, EPS, s_); });
+            timed(t_hc_inj,   [&]() { op_hc_inject_norm_quant_f16xn(pf_R_, pf_qsa_block_out_, pf_inj_, lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, T, D, HC, 1, EPS, s_); });
             hc_norm_done = true;
         }
-        timed(t_hc, [&]() {
-            hc_down_silu_quant_prefill_imma_sm75(lw.hc_ffn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
+        timed(t_hc_down, [&]() { hc_down_silu_quant_prefill_imma_sm75(lw.hc_ffn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_); });
+        timed(t_hc_up,   [&]() {
             if (T >= 128) {
                 hc_up_mix_sb256_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, pf_act_d_, T, D, HC, s_, lw.fwht_gu);
             } else {
@@ -3402,11 +3404,14 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         }
     }
     cudaEventDestroy(ea); cudaEventDestroy(eb);
+    t_hc       += t_hc_inj + t_hc_down + t_hc_up;
+    t_gdn_proj += t_gdn_qkvz + t_gdn_out;
+    t_gdn_rec  += t_wy_sub[0] + t_wy_sub[1] + t_wy_sub[2];
     double tot = t_ple + t_hc + t_gdn_proj + t_gdn_pre + t_gdn_rec + t_qsa_proj + t_qsa_attn + t_router + t_shexp + t_moe_gu + t_moe_dn + t_comb;
     std::fprintf(stderr, "\n=== [qwen4-sm75] Prefill Stage Breakdown (T=%d, pos=%d, total=%.2f ms = %.1f tok/s) ===\n",
                  T, h_meta_pin_[0], tot, T * 1000.0 / std::max(tot, 1e-3));
-    std::fprintf(stderr, "  PLE      (1x) : %6.2f ms\n  HC      (80x) : %6.2f ms\n  GDN_proj(30x) : %6.2f ms\n  GDN_pre (30x) : %6.2f ms\n  GDN_rec (30x) : %6.2f ms\n  QSA_proj(10x) : %6.2f ms\n  QSA_attn(10x) : %6.2f ms\n  Router  (40x) : %6.2f ms\n  SharedEx(40x) : %6.2f ms\n  MoE_GU  (40x) : %6.2f ms\n  MoE_DN  (40x) : %6.2f ms\n  Combine (40x) : %6.2f ms\n",
-                 t_ple, t_hc, t_gdn_proj, t_gdn_pre, t_gdn_rec, t_qsa_proj, t_qsa_attn, t_router, t_shexp, t_moe_gu, t_moe_dn, t_comb);
+    std::fprintf(stderr, "  PLE      (1x) : %6.2f ms\n  HC      (80x) : %6.2f ms  (inj=%.2f down=%.2f up=%.2f)\n  GDN_proj(30x) : %6.2f ms  (qkvz=%.2f out=%.2f)\n  GDN_pre (30x) : %6.2f ms\n  GDN_rec (30x) : %6.2f ms  (prep=%.2f state=%.2f normq=%.2f)\n  QSA_proj(10x) : %6.2f ms\n  QSA_attn(10x) : %6.2f ms\n  Router  (40x) : %6.2f ms\n  SharedEx(40x) : %6.2f ms\n  MoE_GU  (40x) : %6.2f ms\n  MoE_DN  (40x) : %6.2f ms\n  Combine (40x) : %6.2f ms\n",
+                 t_ple, t_hc, t_hc_inj, t_hc_down, t_hc_up, t_gdn_proj, t_gdn_qkvz, t_gdn_out, t_gdn_pre, t_gdn_rec, t_wy_sub[0], t_wy_sub[1], t_wy_sub[2], t_qsa_proj, t_qsa_attn, t_router, t_shexp, t_moe_gu, t_moe_dn, t_comb);
 
     // Also micro-profile 10-layer QSA verify latency across T = 1, 2, 4, 8, 16 at this sim_pos!
     if (h_meta_pin_[0] >= 1024 && !tiered_kv_.is_ready()) {

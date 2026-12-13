@@ -83,6 +83,7 @@ public:
     // Ingest n_ctx target taps d_taps_packed [n_ctx, 5 * 2048] at positions pos0..pos0+n_ctx-1 into KV ring
     // (used during prefill chunks and when suffix/cursor skips DFlash2 block drafting!)
     bool ingest_context(const float* d_taps_packed, int n_ctx, int pos0);
+    bool warmup_ctx_graphs(const float* d_taps_packed);
 
     // Combined context-update (n_ctx newly committed taps at ctx_pos0..ctx_pos0+n_ctx-1)
     // + 5-layer DFlash2 block forward at anchor_pos..anchor_pos+7 + shared LM Head + Top16 + Selector!
@@ -130,6 +131,7 @@ private:
     bool record_context_ops(const float* d_taps_packed, int n_ctx, cudaStream_t st);
     bool record_block_ops(cudaStream_t st);
     bool ensure_graph(int n_ctx, const float* d_taps_packed);
+    bool ensure_ctx_graph(int n_ctx, const float* d_taps_packed);
 
     bool ready_ = false;
     int N_ = 2048, L_ = 5, NH_ = 16, NKV_ = 2, HD_ = 128, I_ = 6144;
@@ -217,8 +219,12 @@ private:
     float*   h_out_prob_    = nullptr; // [kOutMax]
 
     int32_t epoch_ = 1;
+    int32_t h_meta_slot_ = 0;
+    int32_t h_meta_inflight_ = 0;
     const float* captured_taps_ptr_ = nullptr;
-    cudaGraphExec_t graphs_[17] = {}; // n_ctx in 0..16!
+    const float* captured_ctx_taps_ptr_ = nullptr;
+    cudaGraphExec_t graphs_[17] = {};     // n_ctx in 0..16 (ctx + block)
+    cudaGraphExec_t ctx_graphs_[17] = {}; // n_ctx in 1..16 (ctx-only async graph!)
 };
 
 } // namespace q4sm75

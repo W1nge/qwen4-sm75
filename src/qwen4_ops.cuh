@@ -129,7 +129,7 @@ void op_gdn_wy_prefill_norm_quant(void* d_state, const float* d_qkv, const float
                                   float* d_y_out, QuantAct& act_4096,
                                   const GdnWyScratch& wy, float* d_gdn_ss, int32_t* d_bar_head,
                                   int T, int h_k, int h_v, int S, float eps, cudaStream_t s,
-                                  bool fp16_state = false);
+                                  bool fp16_state = false, double* sub_ms_out = nullptr);
 
 //    Commit ALL 30 GDN layers' conv_hist + state for `keep` accepted tokens in ONE kernel pair!
 void op_gdn_commit_all(float* const* d_conv_hists, float* const* d_qkvz_saved,

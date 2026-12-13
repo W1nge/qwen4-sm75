@@ -1947,6 +1947,7 @@ int main(int argc, char** argv) {
                 for (int nc = 0; nc <= 16; ++nc) {
                     df2.draft_round(eng.d_taps_packed(), nc, 0, nt, 0, wtoks, wprobs);
                 }
+                if (!tight_vram) df2.warmup_ctx_graphs(eng.d_taps_packed());
             }
             eng.reset();
             if (df2.is_ready()) df2.reset();

@@ -1221,7 +1221,12 @@ Dflash2Sm75::~Dflash2Sm75() { destroy(); }
 void Dflash2Sm75::destroy() {
     for (int i = 0; i <= 16; ++i) {
         if (graphs_[i]) { cudaGraphExecDestroy(graphs_[i]); graphs_[i] = nullptr; }
+        if (ctx_graphs_[i]) { cudaGraphExecDestroy(ctx_graphs_[i]); ctx_graphs_[i] = nullptr; }
     }
+    captured_taps_ptr_ = nullptr;
+    captured_ctx_taps_ptr_ = nullptr;
+    h_meta_slot_ = 0;
+    h_meta_inflight_ = 0;
     auto cfree = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     cfree(d_weight_slab_);
     cfree(d_draft_lm_slab_);
@@ -1570,7 +1575,7 @@ bool Dflash2Sm75::init(const std::string& pack_path,
 
     // Pinned host staging
     DF2_CK(cudaHostAlloc(&h_anchor_emb_,  (size_t)N_ * 4, cudaHostAllocDefault), "h_anchor_emb");
-    DF2_CK(cudaHostAlloc(&h_meta_,        16 * 4,         cudaHostAllocDefault), "h_meta");
+    DF2_CK(cudaHostAlloc(&h_meta_,        256 * 4 * 4,    cudaHostAllocDefault), "h_meta");
     DF2_CK(cudaHostAlloc(&h_out_tok_,    kOutMax * 4,    cudaHostAllocDefault), "h_out_tok");
     DF2_CK(cudaHostAlloc(&h_out_prob_,   kOutMax * 4,    cudaHostAllocDefault), "h_out_prob");
 
@@ -1770,16 +1775,65 @@ bool Dflash2Sm75::ensure_graph(int n_ctx, const float* d_taps_packed) {
     return true;
 }
 
+bool Dflash2Sm75::ensure_ctx_graph(int n_ctx, const float* d_taps_packed) {
+    if (n_ctx <= 0 || n_ctx > 16) return false;
+    if (captured_ctx_taps_ptr_ != nullptr && captured_ctx_taps_ptr_ != d_taps_packed) {
+        for (int i = 0; i <= 16; ++i) {
+            if (ctx_graphs_[i]) { cudaGraphExecDestroy(ctx_graphs_[i]); ctx_graphs_[i] = nullptr; }
+        }
+    }
+    if (ctx_graphs_[n_ctx]) return true;
+    captured_ctx_taps_ptr_ = d_taps_packed;
+
+    cudaError_t ce = cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal);
+    if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] CtxBeginCapture err: %s\n", cudaGetErrorString(ce)); return false; }
+    record_context_ops(d_taps_packed, n_ctx, s_);
+    cudaGraph_t g = nullptr;
+    ce = cudaStreamEndCapture(s_, &g);
+    if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] CtxEndCapture(n_ctx=%d) err: %s\n", n_ctx, cudaGetErrorString(ce)); return false; }
+    ce = cudaGraphInstantiate(&ctx_graphs_[n_ctx], g, 0);
+    cudaGraphDestroy(g);
+    if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] CtxInstantiate(n_ctx=%d) err: %s\n", n_ctx, cudaGetErrorString(ce)); return false; }
+    ce = cudaGraphUpload(ctx_graphs_[n_ctx], s_);
+    if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] CtxUpload(n_ctx=%d) err: %s\n", n_ctx, cudaGetErrorString(ce)); return false; }
+    ce = cudaStreamSynchronize(s_);
+    if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] CtxSyncCapture(n_ctx=%d) err: %s\n", n_ctx, cudaGetErrorString(ce)); return false; }
+    h_meta_inflight_ = 0;
+    return true;
+}
+
+bool Dflash2Sm75::warmup_ctx_graphs(const float* d_taps_packed) {
+    if (!ready_ || d_taps_packed == nullptr) return false;
+    for (int nc = 1; nc <= 16; ++nc) {
+        if (!ensure_ctx_graph(nc, d_taps_packed)) return false;
+    }
+    return true;
+}
+
 bool Dflash2Sm75::ingest_context(const float* d_taps_packed, int n_ctx, int pos0) {
     if (!ready_ || n_ctx <= 0 || n_ctx > 16) return true;
-    h_meta_[0] = pos0;
-    h_meta_[1] = pos0;
-    h_meta_[2] = 0;
-    h_meta_[3] = epoch_;
-    cudaMemcpyAsync(d_meta_, h_meta_, 16, cudaMemcpyHostToDevice, s_);
-    record_context_ops(d_taps_packed, n_ctx, s_);
-    cudaError_t ce = cudaStreamSynchronize(s_);
-    if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] ingest_context(n=%d,pos=%d) err: %s\n", n_ctx, pos0, cudaGetErrorString(ce)); return false; }
+    // v17 Pillar IV-A: Zero-sync async context ingestion using 256-slot pinned meta ring!
+    // Uses pre-captured ctx_graphs_[n_ctx] when warmed up (NEVER captures mid-generation -> 0 gt50 spikes!),
+    // otherwise runs async eager record_context_ops (~0.15 ms, 0 stream sync)!
+    if (h_meta_inflight_ >= 240) {
+        cudaError_t ce = cudaStreamSynchronize(s_);
+        if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] ingest_context ring sync err: %s\n", cudaGetErrorString(ce)); return false; }
+        h_meta_inflight_ = 0;
+    }
+    int32_t* slot = h_meta_ + (h_meta_slot_ * 4);
+    h_meta_slot_ = (h_meta_slot_ + 1) & 255;
+    ++h_meta_inflight_;
+    slot[0] = pos0;
+    slot[1] = pos0;
+    slot[2] = 0;
+    slot[3] = epoch_;
+    cudaMemcpyAsync(d_meta_, slot, 16, cudaMemcpyHostToDevice, s_);
+    if (ctx_graphs_[n_ctx] != nullptr && captured_ctx_taps_ptr_ == d_taps_packed) {
+        cudaError_t ce = cudaGraphLaunch(ctx_graphs_[n_ctx], s_);
+        if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] CtxGraphLaunch(n=%d,pos=%d) err: %s\n", n_ctx, pos0, cudaGetErrorString(ce)); return false; }
+    } else {
+        record_context_ops(d_taps_packed, n_ctx, s_);
+    }
     return true;
 }
 
@@ -1796,14 +1850,16 @@ bool Dflash2Sm75::draft_round(const float* d_taps_packed, int n_ctx, int ctx_pos
 
     // 1. Gather anchor token embedding from RAM (< 0.5 us!)
     embed_ram_->gather(&anchor_tok, 1, h_anchor_emb_);
-    h_meta_[0] = ctx_pos0;
-    h_meta_[1] = anchor_pos;
-    h_meta_[2] = anchor_tok;
-    h_meta_[3] = epoch_;
+    int32_t* slot = h_meta_ + (h_meta_slot_ * 4);
+    h_meta_slot_ = (h_meta_slot_ + 1) & 255;
+    slot[0] = ctx_pos0;
+    slot[1] = anchor_pos;
+    slot[2] = anchor_tok;
+    slot[3] = epoch_;
 
     // 2. Tiny async H2D (8 KB + 16 B) + single captured CUDA Graph launch + 160 B D2H!
     cudaMemcpyAsync(d_anchor_emb_, h_anchor_emb_, (size_t)N_ * 4, cudaMemcpyHostToDevice, s_);
-    cudaMemcpyAsync(d_meta_,       h_meta_,       16,             cudaMemcpyHostToDevice, s_);
+    cudaMemcpyAsync(d_meta_,       slot,          16,             cudaMemcpyHostToDevice, s_);
     cudaError_t ce = cudaGraphLaunch(graphs_[n_ctx], s_);
     if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] GraphLaunch(n_ctx=%d) err: %s\n", n_ctx, cudaGetErrorString(ce)); return false; }
     cudaMemcpyAsync(h_out_tok_,  d_out_tok_,  36 * 4, cudaMemcpyDeviceToHost, s_);
@@ -1815,6 +1871,7 @@ bool Dflash2Sm75::draft_round(const float* d_taps_packed, int n_ctx, int ctx_pos
     }
     ce = cudaStreamSynchronize(s_);
     if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] draft_round sync(n_ctx=%d,pos=%d,tok=%d) err: %s\n", n_ctx, anchor_pos, anchor_tok, cudaGetErrorString(ce)); return false; }
+    h_meta_inflight_ = 0;
 
     for (int i = 0; i < kDrafts; ++i) {
         out_toks[i] = h_out_tok_[i];
