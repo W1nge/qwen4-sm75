@@ -187,13 +187,15 @@ void op_qsa_attn_gate_quant_v2_test(const float* d_q_rot, const float* d_qkv_all
                                     const int32_t* d_blk_list = nullptr, const int32_t* d_n_blks = nullptr,
                                     int tiered_ring = 0, int blk_list_stride = 512);
 
-//    v7 Pillar 1+4: Large-Chunk Prefill QSA (NSPLITS=4, T<=256, HMMA.1688.F16 + FP16/Q8_0/Q4_0 KV!)
+//    v7 Pillar 1+4 + v16 Pillar IV: Large-Chunk Prefill QSA (optional GPU-native Zero-Sync Sparse d_blk_list/d_n_blks!)
 void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all,
                                     const void* d_k_cache, const void* d_v_cache,
                                     const int32_t* d_pos0, int T, int max_ctx,
                                     int n_head, int n_head_kv, int head_dim,
                                     float* d_attn_scratch, float* d_attn_out, QuantAct& act_4096,
-                                    cudaStream_t s, int kv_qmode = 0);
+                                    cudaStream_t s, int kv_qmode = 0,
+                                    const int32_t* d_blk_list = nullptr,
+                                    const int32_t* d_n_blks = nullptr);
 
 //    v10 Pillar 3A/3D: Tiered Host-RAM Q8_0 Streaming Exact & Block-Sparse Prefill FlashAttention!
 //    pass_mode: 0 = contiguous non-causal pool slots [slot_start .. slot_start+n_blks),
@@ -230,6 +232,12 @@ void op_qsa_update_k_envelope_single_layer(const void* d_k_cache, half* d_kmin, 
                                            int n_head_kv, int head_dim, int kv_qmode, cudaStream_t s,
                                            int tiered_ring = 0);
 
+//    v16 Pillar IV: CUDA-Graph-safe GPU-native chunk K-envelope updater (reads *d_pos0 on GPU!)
+void op_qsa_update_k_envelope_chunk(const void* d_k_cache, half* d_kmin, half* d_kmax,
+                                    const int32_t* d_pos0, int T, int kv_cap_toks,
+                                    int n_head_kv, int head_dim, int kv_qmode, cudaStream_t s,
+                                    int tiered_ring = 0);
+
 void op_qsa_update_k_envelope_decode(void* const* d_qsa_k, half* const* d_kmin, half* const* d_kmax,
                                      const int32_t* d_pos0, const int32_t* d_keep,
                                      int n_qsa_layers, int max_ctx, int n_head_kv, int head_dim,
@@ -241,6 +249,13 @@ void op_qsa_sparse_select(const float* d_q_rot, const half* d_kmin, const half* 
                           int32_t* d_blk_list, int32_t* d_n_blks,
                           int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s,
                           int k_top_max = 0, bool adaptive = false, int max_ctx = 262144);
+
+//    v16 Pillar IV: 3-Query Union (t=0, T/2, T-1) Tensor-Core IMMA.8816.S32 Quest Prefill Selector (1x envelope DRAM!)
+void op_qsa_sparse_select_multi_q(const float* d_q_rot, int T, const half* d_kmin, const half* d_kmax,
+                                  const int32_t* d_pos0, float* d_sparse_scores,
+                                  int32_t* d_blk_list, int32_t* d_n_blks,
+                                  int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s,
+                                  int k_top_max = 0, bool adaptive = false, int max_ctx = 262144);
 
 //    v16 Pillar I selftest helper: mode 0 = legacy FP32 (64SM, 1M topk), 1 = DP4A (68SM, 262K topk), 2 = DP4A (136SM, 262K topk)
 void op_qsa_sparse_select_test(const float* d_q_rot, const half* d_kmin, const half* d_kmax,

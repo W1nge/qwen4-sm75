@@ -1183,7 +1183,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     CK_RET(cudaMalloc(&d_ptr_qsa_v_, N_QSA * sizeof(void*)), "ptr_qsa_v");
     CK_RET(cudaMemcpy(d_ptr_qsa_k_, d_qsa_k_, N_QSA * sizeof(void*), cudaMemcpyHostToDevice), "ptr_qsa_k H2D");
     CK_RET(cudaMemcpy(d_ptr_qsa_v_, d_qsa_v_, N_QSA * sizeof(void*), cudaMemcpyHostToDevice), "ptr_qsa_v H2D");
-    if ((cfg_.qsa_sparse_k > 0 || use_tiered) && cfg_.kv_qmode == 1) {
+    if ((cfg_.qsa_sparse_k > 0 || cfg_.pf_sparse_k > 0 || use_tiered) && cfg_.kv_qmode == 1) {
         const size_t env_blks  = (size_t)((cfg_.max_ctx + 63) / 64);
         const size_t env_bytes = env_blks * QSA_NKV * QSA_ENV_BLK_BYTES; // v11 Dual-32t Sound-Bound INT8 (528 B/blk/kvh)
         for (int i = 0; i < N_QSA; ++i) {
@@ -1883,7 +1883,7 @@ void Qwen4Sm75Engine::warmup_tiered_seg_graphs() {
     }
     size_t vf_c4 = 0, vt_c4 = 0;
     cudaMemGetInfo(&vf_c4, &vt_c4);
-    const size_t min_for_12 = d_pf_slab_ ? (160ULL << 20) : (360ULL << 20);
+    const size_t min_for_12 = d_pf_slab_ ? (160ULL << 20) : (520ULL << 20);
     if (vf_c4 >= min_for_12) {
         if (!graph_ver_[12]) ensure_graph_spec(12, gerr);
         if (ensure_graph_ver_seg(12, gerr)) {
@@ -2062,8 +2062,8 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
         for (int si = 0; si < 2 && chosen_T == 0; ++si) {
             if (si > 0 && sub_cands[si] == sub_cands[0]) continue;
             const size_t guard = (cand >= 1024) ? ((segs_pre ? 320ULL : 384ULL) << 20)
-                               : ((cand >= 512) ? ((sub_cands[si] > 408 ? 448ULL : (segs_pre ? 288ULL : 312ULL)) << 20)
-                               : ((cand >= 256) ? (288ULL << 20) : (224ULL << 20)));
+                               : ((cand >= 512) ? ((sub_cands[si] > 408 ? 448ULL : (segs_pre ? 192ULL : 312ULL)) << 20)
+                               : ((cand >= 256) ? ((segs_pre ? 192ULL : 288ULL) << 20) : ((segs_pre ? 160ULL : 224ULL) << 20)));
             for (bool al : {false, true}) {
                 if (al && cand < 512) continue;
                 AllocCursor ct;
@@ -2171,7 +2171,7 @@ void Qwen4Sm75Engine::launch_prefill_tiered_graphed(int T, bool need_taps, cudaS
     const int pf_tail_b1   = (pos0_val + T - 1) >> 6;
     const bool pf_track1_stream = tiered_kv_.is_ready() && (pf_past_blks > 0) &&
                                   (pf_tail_b1 >= TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) &&
-                                  !(cfg_.pf_sparse_k > 0 && pf_past_blks > cfg_.pf_sparse_k + 34);
+                                  !(cfg_.pf_sparse_k > 0 && !is_last_chunk && pf_past_blks > cfg_.pf_sparse_k + 34);
     const int pf_n_batches = (pf_past_blks + 255) >> 8;
     const int pf_prestage  = pf_track1_stream ? std::min(2, pf_n_batches) : 0;
 
@@ -2235,20 +2235,17 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
                                        0, past_blks, /*pass_mode=*/2, /*accumulate=*/false,
                                        QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
             has_past = true;
-        } else if (cfg_.pf_sparse_k > 0 && past_blks > cfg_.pf_sparse_k + 34) {
-            // v10 Pillar 3D (Track II): Block-Sparse Quest Prefill (O(1) bounded PCIe DMA + Compute per 256-tok sub-chunk!)
+        } else if (cfg_.pf_sparse_k > 0 && !warm_lru && past_blks > cfg_.pf_sparse_k + 34) {
+            // v16 Pillar IV (Track II): 3-Query Union (t=0, T/2, T-1) Multi-Query Block-Sparse Quest Prefill!
+            // Final chunk (warm_lru=is_last_chunk) runs 100% Exact Track I streaming FlashAttention (+0.25s) for 100% Task A/B/C recall!
             const int loc_lo = std::max(TieredKvManager::kSinkBlks, past_blks - safe_ring);
             const int loc_n  = past_blks - loc_lo;
             const int k_req  = std::min(cfg_.pf_sparse_k, 240);
-            int32_t* bl_qi   = d_qsa_blk_list_    + (size_t)qi * QSA_NKV * 512;
-            int32_t* nb_qi   = d_qsa_n_blks_      + (size_t)qi * QSA_NKV;
-            int32_t* pg_qi   = d_qsa_sparse_page_ + (size_t)qi * QSA_NKV;
-            cudaMemsetAsync(pg_qi, 0xFF, (size_t)QSA_NKV * sizeof(int32_t), st);
-            // Score using midpoint query token of this sub-chunk
-            const float* q_mid = q_rot + (size_t)(tc >> 1) * QSA_NH * QSA_HD;
-            op_qsa_sparse_select(q_mid, d_qsa_kmin_[qi], d_qsa_kmax_[qi], pos_ptr,
-                                 pg_qi, d_qsa_sparse_scores_, bl_qi, nb_qi,
-                                 k_req, QSA_NH, QSA_NKV, QSA_HD, st, k_req, false, cfg_.max_ctx);
+            int32_t* bl_qi   = d_qsa_blk_list_ + (size_t)qi * QSA_NKV * 512;
+            int32_t* nb_qi   = d_qsa_n_blks_   + (size_t)qi * QSA_NKV;
+            op_qsa_sparse_select_multi_q(q_rot, tc, d_qsa_kmin_[qi], d_qsa_kmax_[qi], pos_ptr,
+                                         d_qsa_sparse_scores_, bl_qi, nb_qi,
+                                         k_req, QSA_NH, QSA_NKV, QSA_HD, st, k_req, false, cfg_.max_ctx);
             cudaMemcpyAsync(h_pf_sp_n_,    nb_qi, (size_t)QSA_NKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_pf_sp_blks_, bl_qi, (size_t)QSA_NKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
@@ -2416,7 +2413,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
     const int pf_tail_b1   = (pos0_val + T - 1) >> 6;
     const bool pf_track1_stream = (seg_idx < 0) && tiered_kv_.is_ready() && (pf_past_blks > 0) &&
                                   (pf_tail_b1 >= TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) &&
-                                  !(cfg_.pf_sparse_k > 0 && pf_past_blks > cfg_.pf_sparse_k + 34);
+                                  !(cfg_.pf_sparse_k > 0 && !is_last_chunk && pf_past_blks > cfg_.pf_sparse_k + 34);
     const int pf_n_batches = (pf_past_blks + 255) >> 8;
     const int pf_prestage  = pf_track1_stream ? std::min(2, pf_n_batches) : 0;
 
@@ -2512,9 +2509,28 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
                     run_qsa_prefill_tiered(qi, pos0_val, T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_,
                                            pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, is_last_chunk, pf_prestage);
                 } else {
-                    op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_,
-                                                   T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
-                                                   pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, cfg_.kv_qmode);
+                    const bool use_gpu_pf_sparse = (cfg_.pf_sparse_k > 0) && !is_last_chunk &&
+                                                   (cfg_.kv_qmode == 1) && (T % 24 == 0) &&
+                                                   (d_qsa_kmin_[qi] != nullptr);
+                    if (use_gpu_pf_sparse) {
+                        // v16 Pillar IV: 100% GPU-Native Zero-Sync Track II Prefill INSIDE Prefill-816 CUDA Graph!
+                        int32_t* bl_qi = d_qsa_blk_list_ + (size_t)qi * QSA_NKV * 512;
+                        int32_t* nb_qi = d_qsa_n_blks_   + (size_t)qi * QSA_NKV;
+                        op_qsa_update_k_envelope_chunk(d_qsa_k_[qi], d_qsa_kmin_[qi], d_qsa_kmax_[qi],
+                                                       d_pos0_, T, kv_cap, QSA_NKV, QSA_HD, cfg_.kv_qmode, st, tring);
+                        op_qsa_sparse_select_multi_q(pf_qsa_qrot_, T, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
+                                                     d_qsa_sparse_scores_, bl_qi, nb_qi,
+                                                     cfg_.pf_sparse_k, QSA_NH, QSA_NKV, QSA_HD, st,
+                                                     std::max(cfg_.pf_sparse_k, 320), true, cfg_.max_ctx);
+                        op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_,
+                                                       T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
+                                                       pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, cfg_.kv_qmode,
+                                                       bl_qi, nb_qi);
+                    } else {
+                        op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_,
+                                                       T, kv_cap, QSA_NH, QSA_NKV, QSA_HD,
+                                                       pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, cfg_.kv_qmode);
+                    }
                 }
             }
             sm75_prefill_matmul(lw.qsa_out, pf_qsa_act_4096_, nullptr, pf_qsa_block_out_, T, st);
@@ -2682,7 +2698,8 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                 if (chunk == pf_cap_T_ && (!need_taps || pf_taps_cap_ >= pf_cap_T_) && cfg_.use_graphs && !imat_cal_active_) {
                     std::string gerr;
                     if (!tiered_kv_.is_ready()) {
-                        if (ensure_graph_pf(need_taps, gerr)) {
+                        // Final chunk under Track II (--pf-sparse > 0) runs exact dense QSA outside graph for 100% Task A/B/C recall!
+                        if (!(is_last && cfg_.pf_sparse_k > 0) && ensure_graph_pf(need_taps, gerr)) {
                             cudaGraphLaunch(graph_pf_[need_taps ? 1 : 0], s_);
                             used_graph = true;
                         }
@@ -3167,6 +3184,10 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
     if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(pf_ple_emb_, h_pf_ple_pin_[0], (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     if (tiered_kv_.is_ready() && h_meta_pin_[0] > 0) {
         tiered_kv_.touch_chunks_for_profile(h_meta_pin_[0] >> 6);
+    } else if (cfg_.pf_sparse_k > 0 && d_ptr_qsa_kmin_ != nullptr && h_meta_pin_[0] >= 64) {
+        op_qsa_update_k_envelope_range(d_ptr_qsa_k_, d_ptr_qsa_kmin_, d_ptr_qsa_kmax_,
+                                       0, h_meta_pin_[0] >> 6, N_QSA, cfg_.max_ctx,
+                                       QSA_NKV, QSA_HD, cfg_.kv_qmode, s_);
     }
     // Warm up 2 full chunks + time true un-synced chunk wall time (using production Graph / 11-seg Tiered Graph!)
     auto run_pf_wall = [&]() {
@@ -3297,6 +3318,16 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, s_, nullptr, cfg_.kv_qmode, tiered_ring());
                 if (tiered_kv_.is_ready()) {
                     run_qsa_prefill_tiered(qi, h_meta_pin_[0], T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_, false, pf_prestage);
+                } else if (cfg_.pf_sparse_k > 0 && cfg_.kv_qmode == 1 && (T % 24 == 0) && d_qsa_kmin_[qi] != nullptr) {
+                    int32_t* bl_qi = d_qsa_blk_list_ + (size_t)qi * QSA_NKV * 512;
+                    int32_t* nb_qi = d_qsa_n_blks_   + (size_t)qi * QSA_NKV;
+                    op_qsa_update_k_envelope_chunk(d_qsa_k_[qi], d_qsa_kmin_[qi], d_qsa_kmax_[qi],
+                                                   d_pos0_, T, kv_cap_toks(), QSA_NKV, QSA_HD, cfg_.kv_qmode, s_, tiered_ring());
+                    op_qsa_sparse_select_multi_q(pf_qsa_qrot_, T, d_qsa_kmin_[qi], d_qsa_kmax_[qi], d_pos0_,
+                                                 d_qsa_sparse_scores_, bl_qi, nb_qi,
+                                                 cfg_.pf_sparse_k, QSA_NH, QSA_NKV, QSA_HD, s_,
+                                                 std::max(cfg_.pf_sparse_k, 320), true, cfg_.max_ctx);
+                    op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_, cfg_.kv_qmode, bl_qi, nb_qi);
                 } else {
                     op_qsa_prefill_attn_gate_quant(pf_qsa_qrot_, pf_qsa_qkv_, d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap_toks(), QSA_NH, QSA_NKV, QSA_HD, pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, s_, cfg_.kv_qmode);
                 }

@@ -1932,7 +1932,7 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&vf_w, &vt_w);
             const bool tight_vram = (vf_w < 2048ULL * 1024ULL * 1024ULL);
             std::vector<int> warm_ts = tight_vram
-                ? ((vf_w >= 650ULL * 1024ULL * 1024ULL) ? std::vector<int>{2, 4, 6, 8, 12, 16}
+                ? ((vf_w >= 850ULL * 1024ULL * 1024ULL) ? std::vector<int>{2, 4, 6, 8, 12, 16}
                                                         : std::vector<int>{2, 4, 6, 8, 16})
                 : std::vector<int>{2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
             for (int wt : warm_ts) {

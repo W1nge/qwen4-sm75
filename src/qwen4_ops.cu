@@ -3853,7 +3853,7 @@ __global__ void __launch_bounds__(512, 1) k_qsa_hmma_f16_prefill_tiered(
 //   - 1.50x HIGHER SM75 occupancy (8 -> 12 warps/SM) at <= 168 regs, 0 spills, 0 stacks!
 //   - 0-ULP Bit-Exact Per-Warp P@V Skip: __all_sync(rm0 <= m0 - 25.0f && rm1 <= m1 - 25.0f)!
 // ============================================================================
-template <int NSPLITS, bool TIERED>
+template <int NSPLITS, bool TIERED, bool SPARSE = false>
 __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
     const float* __restrict__ q_rot,
     const void* __restrict__ k_cache,
@@ -3863,7 +3863,9 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
     int pos0_val, int T,
     int slot_start, int n_blks, int pass_mode, int accumulate,
     float* __restrict__ scratch,
-    int n_head, int n_head_kv, int head_dim)
+    int n_head, int n_head_kv, int head_dim,
+    const int32_t* __restrict__ d_blk_list = nullptr,
+    const int32_t* __restrict__ d_n_blks = nullptr)
 {
     constexpr int NW    = 12;
     constexpr int T_CTA = 24;
@@ -3886,8 +3888,12 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
     const int tail_b0  = pos0 >> 6;
     const int tail_b1  = (pos0 + T - 1) >> 6;
     const int eff_blks = (pass_mode == 1) ? (tail_b1 - tail_b0 + 1) : n_blks;
+    const int nb_sp    = SPARSE ? d_n_blks[kvh] : -1;
+    const bool use_sp  = SPARSE && (nb_sp > 0);
+    const int sp_tail_b1  = (max_kv_len - 1) >> 6;
+    const int sp_tot_blks = use_sp ? (nb_sp + (sp_tail_b1 - tail_b0 + 1)) : 0;
 
-    const bool early_out = TIERED ? (sp >= eff_blks) : (sp * 64 >= max_kv_len);
+    const bool early_out = TIERED ? (sp >= eff_blks) : (use_sp ? (sp >= sp_tot_blks) : (sp * 64 >= max_kv_len));
     if (early_out) {
         if ((!TIERED || !accumulate) && pair == 0) {
             if (tok_r0 < T) {
@@ -3971,10 +3977,17 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
 
     int n_t16 = 0;
     if constexpr (!TIERED) {
-        const int last_bi   = (max_kv_len - 1 - sp * 64) / (NSPLITS * 64);
-        const int last_pb0  = (sp + last_bi * NSPLITS) * 64;
-        const int last_toks = min(64, max_kv_len - last_pb0);
-        n_t16 = last_bi * 4 + ((last_toks + 15) >> 4);
+        if (use_sp) {
+            const int n_bi      = (sp_tot_blks - 1 - sp) / NSPLITS + 1;
+            const int last_bi   = sp + (n_bi - 1) * NSPLITS;
+            const int last_toks = (last_bi < nb_sp) ? 64 : max(0, min(64, max_kv_len - (tail_b0 + last_bi - nb_sp) * 64));
+            n_t16 = (n_bi - 1) * 4 + ((last_toks + 15) >> 4);
+        } else {
+            const int last_bi   = (max_kv_len - 1 - sp * 64) / (NSPLITS * 64);
+            const int last_pb0  = (sp + last_bi * NSPLITS) * 64;
+            const int last_toks = min(64, max_kv_len - last_pb0);
+            n_t16 = last_bi * 4 + ((last_toks + 15) >> 4);
+        }
     } else {
         const int n_bi      = (eff_blks - 1 - sp) / NSPLITS + 1;
         const int last_bi   = sp + (n_bi - 1) * NSPLITS;
@@ -3985,11 +3998,20 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
     auto get_t16 = [&](int ti, int& pool_p, int& log_p, int& tile_n) {
         const int sub = (ti & 3) * 16;
         if constexpr (!TIERED) {
-            const int bi  = ti >> 2;
-            const int pb0 = (sp + bi * NSPLITS) * 64;
-            pool_p = pb0 + sub;
-            log_p  = pool_p;
-            tile_n = max(0, min(16, min(max_kv_len, pb0 + 64) - pool_p));
+            if (use_sp) {
+                const int bi = sp + (ti >> 2) * NSPLITS;
+                const int b_phys = (bi < nb_sp) ? __ldg(d_blk_list + (size_t)kvh * 512 + bi) : (tail_b0 + (bi - nb_sp));
+                const int pb0 = b_phys * 64;
+                pool_p = pb0 + sub;
+                log_p  = pool_p;
+                tile_n = (bi < nb_sp) ? 16 : max(0, min(16, min(max_kv_len, pb0 + 64) - pool_p));
+            } else {
+                const int bi  = ti >> 2;
+                const int pb0 = (sp + bi * NSPLITS) * 64;
+                pool_p = pb0 + sub;
+                log_p  = pool_p;
+                tile_n = max(0, min(16, min(max_kv_len, pb0 + 64) - pool_p));
+            }
         } else {
             const int bi = sp + (ti >> 2) * NSPLITS;
             int gslot, lp0, blk_toks;
@@ -4248,7 +4270,7 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
                 if (pass_mode == 0 || pass_mode == 2) n_fast = n_t16;
             } else {
                 const int lim_min = pos0 + t0;
-                const int full_blks_before = max(0, lim_min >> 6);
+                const int full_blks_before = use_sp ? (nb_sp + max(0, (lim_min >> 6) - tail_b0)) : max(0, lim_min >> 6);
                 const int full_bi = (full_blks_before > sp) ? ((full_blks_before - 1 - sp) / NSPLITS + 1) : 0;
                 n_fast = min(n_t16, full_bi * 4);
             }
@@ -4272,6 +4294,9 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
                     if constexpr (TIERED) {
                         if (pass_mode == 0) nxt_pp = cur_pp + 16;
                         else get_t16(ti + 1, nxt_pp, nxt_lp, nxt_tn);
+                    } else if constexpr (SPARSE) {
+                        if (use_sp && (((ti + 1) & 3) == 0)) get_t16(ti + 1, nxt_pp, nxt_lp, nxt_tn);
+                        else nxt_pp = cur_pp + 16;
                     } else {
                         nxt_pp = cur_pp + 16;
                     }
@@ -4287,6 +4312,9 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
                     if constexpr (TIERED) {
                         if (pass_mode == 0) nxt_pp = cur_pp + 16;
                         else get_t16(ti + 2, nxt_pp, nxt_lp, nxt_tn);
+                    } else if constexpr (SPARSE) {
+                        if (use_sp && (((ti + 2) & 3) == 0)) get_t16(ti + 2, nxt_pp, nxt_lp, nxt_tn);
+                        else nxt_pp = cur_pp + 16;
                     } else {
                         nxt_pp = cur_pp + 16;
                     }
@@ -7251,7 +7279,8 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
                                     const int32_t* d_pos0, int T, int max_ctx,
                                     int n_head, int n_head_kv, int head_dim,
                                     float* d_attn_scratch, float* d_attn_out, QuantAct& act_4096,
-                                    cudaStream_t s, int kv_qmode) {
+                                    cudaStream_t s, int kv_qmode,
+                                    const int32_t* d_blk_list, const int32_t* d_n_blks) {
     size_t meta_off = qsa_kv_meta_off(max_ctx, n_head_kv, head_dim, kv_qmode);
     static bool carveout_set = false;
     if (!carveout_set) {
@@ -7261,7 +7290,8 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
         cudaFuncSetAttribute(k_qsa_imma64_hmma_f16_prefill<1, false, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
         cudaFuncSetAttribute(k_qsa_imma64_hmma_f16_prefill<2, false, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
         cudaFuncSetAttribute(k_qsa_imma64_hmma_f16_prefill<4, false, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
-        cudaFuncSetAttribute(k_qsa_imma64_hmma_f16_prefill_nw12<1, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
+        cudaFuncSetAttribute(k_qsa_imma64_hmma_f16_prefill_nw12<1, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
+        cudaFuncSetAttribute(k_qsa_imma64_hmma_f16_prefill_nw12<1, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 33);
         cudaFuncSetAttribute(k_qsa_hmma_f16_prefill<1, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
         cudaFuncSetAttribute(k_qsa_hmma_f16_prefill<2, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
         cudaFuncSetAttribute(k_qsa_hmma_f16_prefill<4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
@@ -7271,7 +7301,15 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
     const int ns = qsa_pf_nsplits_for_T(T);
     dim3 g_pf16(ns, n_head_kv, (T + 15) / 16);
     if (ns == 1) {
-        if (kv_qmode == 1 && (T % 24 == 0)) k_qsa_imma64_hmma_f16_prefill_nw12<1, false><<<dim3(1, n_head_kv, T / 24), 384, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0, d_attn_scratch, n_head, n_head_kv, head_dim);
+        if (kv_qmode == 1 && (T % 24 == 0) && d_blk_list != nullptr && d_n_blks != nullptr) {
+            k_qsa_imma64_hmma_f16_prefill_nw12<1, false, true><<<dim3(1, n_head_kv, T / 24), 384, 0, s>>>(
+                d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0,
+                d_attn_scratch, n_head, n_head_kv, head_dim, d_blk_list, d_n_blks);
+        } else if (kv_qmode == 1 && (T % 24 == 0)) {
+            k_qsa_imma64_hmma_f16_prefill_nw12<1, false, false><<<dim3(1, n_head_kv, T / 24), 384, 0, s>>>(
+                d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0,
+                d_attn_scratch, n_head, n_head_kv, head_dim);
+        }
         else if (kv_qmode == 1)             k_qsa_imma64_hmma_f16_prefill<1, false, 8><<<g_pf16, 256, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0, d_attn_scratch, n_head, n_head_kv, head_dim);
         else if (kv_qmode == 2)             k_qsa_hmma_f16_prefill<1, 2><<<g_pf16, 512, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_attn_scratch, T, n_head, n_head_kv, head_dim);
         else                                k_qsa_hmma_f16_prefill<1, 0><<<g_pf16, 512, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, 0,        d_pos0, d_attn_scratch, T, n_head, n_head_kv, head_dim);
@@ -7383,6 +7421,24 @@ __global__ void __launch_bounds__(256) k_qsa_update_k_envelope_single(
     size_t kv_meta_off, int blk_start, int n_head_kv, int tiered_ring)
 {
     const int b   = blk_start + blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int d   = threadIdx.x;
+    store_dual32_envelope_blk<KV_FMT>(kc, kv_meta_off, kmin, kmax, b, kvh, n_head_kv, tiered_ring, d);
+}
+
+// v16 Pillar IV: CUDA-Graph-safe GPU-native chunk K-envelope updater (reads *d_pos0 on GPU -> 0 CPU sync!)
+template <int KV_FMT>
+__global__ void __launch_bounds__(256) k_qsa_update_k_envelope_chunk(
+    const void* __restrict__ kc,
+    half* __restrict__ kmin,
+    half* __restrict__ kmax,
+    size_t kv_meta_off, const int32_t* __restrict__ d_pos0, int T, int n_head_kv, int tiered_ring)
+{
+    const int pos0 = *d_pos0;
+    const int b0   = pos0 >> 6;
+    const int b1   = (pos0 + T) >> 6;
+    const int b    = b0 + (int)blockIdx.x;
+    if (b >= b1) return;
     const int kvh = blockIdx.y;
     const int d   = threadIdx.x;
     store_dual32_envelope_blk<KV_FMT>(kc, kv_meta_off, kmin, kmax, b, kvh, n_head_kv, tiered_ring, d);
@@ -7638,6 +7694,138 @@ __global__ void __launch_bounds__(256, 4) k_qsa_sparse_score_imma(
     }
 }
 
+// v16 Pillar IV: 3-Query Union (t=0, T/2, T-1) Tensor-Core IMMA.8816.S32 Quest Prefill Scorer!
+// - 14,080 B SMEM (<= 16 KB -> 2 CTAs/SM in default 32 KB SMEM + 64 KB L1, ZERO carveout flush!)
+// - Reads each K-envelope block ONCE from DRAM, scores all 3 L2-normalized chunk anchor queries via IMMA,
+//   takes unbiased union max(score_q0, score_qmid, score_qlast) across all 8 GQA heads & both 32t sub-blocks!
+template <int MAX_BLKS>
+__global__ void __launch_bounds__(256, 2) k_qsa_sparse_score_imma_3q(
+    const float* __restrict__ q_rot,   // [T, 16, 256]
+    int T,
+    const half* __restrict__ d_kmin,   // [max_blks, 2, 528 B]
+    const half* __restrict__ d_kmax,   // [max_blks, 2, 528 B]
+    const int32_t* __restrict__ d_pos0,
+    float* __restrict__ d_scores,      // [2, MAX_BLKS]
+    int k_top, int n_head_kv)
+{
+    constexpr int K_SINK      = 2;
+    constexpr int K_LOCAL     = 32;
+    constexpr int LIST_STRIDE = 512;
+
+    const int kvh  = blockIdx.y;
+    const int bx   = blockIdx.x;
+    const int nbx  = gridDim.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int pos0 = *d_pos0;
+    const int full_blks = min(pos0 >> 6, MAX_BLKS);
+    const int k_top_eff = max(1, min(k_top, LIST_STRIDE - K_SINK - K_LOCAL));
+    if (full_blks <= K_SINK + K_LOCAL + k_top_eff) return;
+
+    const int mid_end = full_blks - K_LOCAL;
+    const int n_mid   = mid_end - K_SINK;
+    const int b_lo    = K_SINK + (int)(((int64_t)n_mid * bx) / nbx);
+    const int b_hi    = K_SINK + (int)(((int64_t)n_mid * (bx + 1)) / nbx);
+    if (b_lo >= b_hi) return;
+
+    // 14,080 B SMEM total (<= 16,384 B -> 2 CTAs/SM + 64 KB L1, 0 bank conflicts!)
+    alignas(16) __shared__ int8_t smQp[3][8][272]; // 6,528 B
+    alignas(16) __shared__ int8_t smQn[3][8][272]; // 6,528 B
+    __shared__ float smQs[3][8][8];                //   768 B
+    __shared__ float sm_wv[8][8];                  //   256 B
+
+    for (int a = 0; a < 3; ++a) {
+        const int ta = (a == 0) ? 0 : ((a == 1) ? (T >> 1) : max(0, T - 1));
+        const float* qa = q_rot + (size_t)ta * (n_head_kv * 8) * 256;
+        float q_loc[8], wam_loc[8];
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            const float qv = __ldg(qa + (size_t)(kvh * 8 + h) * 256 + tid);
+            q_loc[h] = qv;
+            const float wsq = warp_sum(qv * qv);
+            if (lane == 0) sm_wv[h][warp] = wsq;
+            wam_loc[h] = warp_max(fabsf(qv));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            const float hsq = ((sm_wv[h][0] + sm_wv[h][1]) + (sm_wv[h][2] + sm_wv[h][3])) +
+                              ((sm_wv[h][4] + sm_wv[h][5]) + (sm_wv[h][6] + sm_wv[h][7]));
+            const float inv_norm = rsqrtf(hsq + 1e-6f);
+            const float wam = wam_loc[h];
+            const float inv_q = (wam > 0.0f) ? (127.0f / wam) : 0.0f;
+            const int qi = max(-127, min(127, __float2int_rn(q_loc[h] * inv_q)));
+            smQp[a][h][tid] = (int8_t)(qi > 0 ? qi : 0);
+            smQn[a][h][tid] = (int8_t)(qi < 0 ? qi : 0);
+            if (lane == 0) smQs[a][h][warp] = (wam * inv_norm) * (1.0f / 127.0f);
+        }
+        __syncthreads();
+    }
+
+    const int grp  = lane >> 2;
+    const int pair = lane & 3;
+    float* sc_out = d_scores + (size_t)kvh * MAX_BLKS;
+    const uint8_t* kmin_b = reinterpret_cast<const uint8_t*>(d_kmin);
+    const uint8_t* kmax_b = reinterpret_cast<const uint8_t*>(d_kmax);
+
+    for (int b_base = b_lo + warp * 4; b_base < b_hi; b_base += 32) {
+        const int b_in  = min(b_base + (grp >> 1), b_hi - 1);
+        const int sb_in = grp & 1;
+        const int b_out = min(b_base + pair, b_hi - 1);
+        const size_t in_off  = ((size_t)b_in  * n_head_kv + kvh) * QSA_ENV_BLK_BYTES + sb_in * 256;
+        const size_t out_off = ((size_t)b_out * n_head_kv + kvh) * QSA_ENV_BLK_BYTES;
+        const uint8_t* mn_in = kmin_b + in_off;
+        const uint8_t* mx_in = kmax_b + in_off;
+
+        const uint4 ksc0_u = __ldg(reinterpret_cast<const uint4*>(kmin_b + out_off + 512));
+        const uint4 ksc1_u = __ldg(reinterpret_cast<const uint4*>(kmax_b + out_off + 512));
+        const half* ksc0_h = reinterpret_cast<const half*>(&ksc0_u);
+        const half* ksc1_h = reinterpret_cast<const half*>(&ksc1_u);
+
+        float sc0_0 = 0.0f, sc1_0 = 0.0f;
+        float sc0_1 = 0.0f, sc1_1 = 0.0f;
+        float sc0_2 = 0.0f, sc1_2 = 0.0f;
+#pragma unroll
+        for (int sg = 0; sg < 8; ++sg) {
+            const int d_lo = sg * 32 + pair * 4;
+            const int d_hi = d_lo + 16;
+            const int32_t mx_l = __ldg(reinterpret_cast<const int32_t*>(mx_in + d_lo));
+            const int32_t mx_h = __ldg(reinterpret_cast<const int32_t*>(mx_in + d_hi));
+            const int32_t mn_l = __ldg(reinterpret_cast<const int32_t*>(mn_in + d_lo));
+            const int32_t mn_h = __ldg(reinterpret_cast<const int32_t*>(mn_in + d_hi));
+            const float ks0 = __half2float(ksc0_h[sg]);
+            const float ks1 = __half2float(ksc1_h[sg]);
+
+            auto score_a = [&](int a, float& o0, float& o1) {
+                const int32_t qp_l = *reinterpret_cast<const int32_t*>(&smQp[a][grp][d_lo]);
+                const int32_t qp_h = *reinterpret_cast<const int32_t*>(&smQp[a][grp][d_hi]);
+                const int32_t qn_l = *reinterpret_cast<const int32_t*>(&smQn[a][grp][d_lo]);
+                const int32_t qn_h = *reinterpret_cast<const int32_t*>(&smQn[a][grp][d_hi]);
+                int d0 = 0, d1 = 0;
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(qp_l), "r"(mx_l), "r"(d0), "r"(d1));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(qp_h), "r"(mx_h), "r"(d0), "r"(d1));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(qn_l), "r"(mn_l), "r"(d0), "r"(d1));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(qn_h), "r"(mn_h), "r"(d0), "r"(d1));
+                const float qs = smQs[a][grp][sg];
+                o0 = fmaf((float)d0, qs * ks0, o0);
+                o1 = fmaf((float)d1, qs * ks1, o1);
+            };
+            score_a(0, sc0_0, sc1_0);
+            score_a(1, sc0_1, sc1_1);
+            score_a(2, sc0_2, sc1_2);
+        }
+        float best = fmaxf(fmaxf(fmaxf(sc0_0, sc1_0), fmaxf(sc0_1, sc1_1)), fmaxf(sc0_2, sc1_2));
+        best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, 4));
+        best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, 8));
+        best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, 16));
+        if (grp == 0 && (b_base + pair) < b_hi) {
+            sc_out[b_base + pair] = best;
+        }
+    }
+}
+
 // v10/v16 Pillar I: Templated uint16_t 2-Pass Deterministic Radix Selector + Zero-Extra-DRAM Entropy-Adaptive K_top!
 // - MAX_BLKS=4096 (<=262K): smU=8 KB -> total 9.4 KB SMEM -> ZERO carveout flush, keeps 64 KB L1 intact!
 // - MAX_BLKS=16384 (1M):    smU=32 KB -> total 34.0 KB SMEM -> carveout=66 only when max_ctx > 262144!
@@ -7661,14 +7849,14 @@ __global__ void __launch_bounds__(256) k_qsa_sparse_topk(
 
     const int pos0 = *d_pos0;
     const int cur_page = pos0 >> 4;
-    if (cur_page == d_sparse_page[kvh]) return;
+    if (d_sparse_page && cur_page == d_sparse_page[kvh]) return;
 
     const int full_blks = min(pos0 >> 6, MAX_BLKS);
     const int k_top_base = max(1, min(k_top, LIST_STRIDE - K_SINK - K_LOCAL));
     if (full_blks <= K_SINK + K_LOCAL + k_top_base) {
         if (tid == 0) {
             d_n_blks[kvh] = -1;
-            d_sparse_page[kvh] = cur_page;
+            if (d_sparse_page) d_sparse_page[kvh] = cur_page;
         }
         return;
     }
@@ -7847,7 +8035,7 @@ __global__ void __launch_bounds__(256) k_qsa_sparse_topk(
 
     if (tid == 0) {
         d_n_blks[kvh] = K_SINK + k_top_eff + K_LOCAL;
-        d_sparse_page[kvh] = cur_page;
+        if (d_sparse_page) d_sparse_page[kvh] = cur_page;
     }
 }
 
@@ -7888,6 +8076,17 @@ void op_qsa_update_k_envelope_single_layer(const void* d_k_cache, half* d_kmin, 
     else                    k_qsa_update_k_envelope_single<0><<<g, 256, 0, s>>>(d_k_cache, d_kmin, d_kmax, 0,        blk_start, n_head_kv, tiered_ring);
 }
 
+void op_qsa_update_k_envelope_chunk(const void* d_k_cache, half* d_kmin, half* d_kmax,
+                                    const int32_t* d_pos0, int T, int kv_cap_toks,
+                                    int n_head_kv, int head_dim, int kv_qmode, cudaStream_t s, int tiered_ring) {
+    if (T <= 0) return;
+    size_t meta_off = qsa_kv_meta_off(kv_cap_toks, n_head_kv, head_dim, kv_qmode);
+    dim3 g((T >> 6) + 2, n_head_kv);
+    if (kv_qmode == 1)      k_qsa_update_k_envelope_chunk<1><<<g, 256, 0, s>>>(d_k_cache, d_kmin, d_kmax, meta_off, d_pos0, T, n_head_kv, tiered_ring);
+    else if (kv_qmode == 2) k_qsa_update_k_envelope_chunk<2><<<g, 256, 0, s>>>(d_k_cache, d_kmin, d_kmax, meta_off, d_pos0, T, n_head_kv, tiered_ring);
+    else                    k_qsa_update_k_envelope_chunk<0><<<g, 256, 0, s>>>(d_k_cache, d_kmin, d_kmax, 0,        d_pos0, T, n_head_kv, tiered_ring);
+}
+
 void op_qsa_update_k_envelope_decode(void* const* d_qsa_k, half* const* d_kmin, half* const* d_kmax,
                                      const int32_t* d_pos0, const int32_t* d_keep,
                                      int n_qsa_layers, int max_ctx, int n_head_kv, int head_dim,
@@ -7924,6 +8123,32 @@ void op_qsa_sparse_select(const float* d_q_rot, const half* d_kmin, const half* 
             d_q_rot, d_kmin, d_kmax, d_pos0, d_sparse_page, d_sparse_scores, k_top, n_head_kv);
         k_qsa_sparse_topk<16384><<<dim3(n_head_kv), 256, 0, s>>>(
             d_sparse_scores, d_pos0, d_sparse_page, d_blk_list, d_n_blks, k_top, km, ad);
+    }
+}
+
+void op_qsa_sparse_select_multi_q(const float* d_q_rot, int T, const half* d_kmin, const half* d_kmax,
+                                  const int32_t* d_pos0, float* d_sparse_scores,
+                                  int32_t* d_blk_list, int32_t* d_n_blks,
+                                  int k_top, int n_head, int n_head_kv, int head_dim, cudaStream_t s,
+                                  int k_top_max, bool adaptive, int max_ctx) {
+    (void)n_head; (void)head_dim;
+    const int km = (k_top_max > 0 ? k_top_max : k_top);
+    const int ad = adaptive ? 1 : 0;
+    if (max_ctx <= 262144) {
+        k_qsa_sparse_score_imma_3q<4096><<<dim3(68, n_head_kv), 256, 0, s>>>(
+            d_q_rot, T, d_kmin, d_kmax, d_pos0, d_sparse_scores, k_top, n_head_kv);
+        k_qsa_sparse_topk<4096><<<dim3(n_head_kv), 256, 0, s>>>(
+            d_sparse_scores, d_pos0, nullptr, d_blk_list, d_n_blks, k_top, km, ad);
+    } else {
+        static bool sp_carve16_mq = false;
+        if (!sp_carve16_mq) {
+            cudaFuncSetAttribute(k_qsa_sparse_topk<16384>, cudaFuncAttributePreferredSharedMemoryCarveout, 66);
+            sp_carve16_mq = true;
+        }
+        k_qsa_sparse_score_imma_3q<16384><<<dim3(68, n_head_kv), 256, 0, s>>>(
+            d_q_rot, T, d_kmin, d_kmax, d_pos0, d_sparse_scores, k_top, n_head_kv);
+        k_qsa_sparse_topk<16384><<<dim3(n_head_kv), 256, 0, s>>>(
+            d_sparse_scores, d_pos0, nullptr, d_blk_list, d_n_blks, k_top, km, ad);
     }
 }
 
