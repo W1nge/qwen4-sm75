@@ -12,7 +12,9 @@ namespace q4sm75 {
 struct QuantAct {
     int8_t*  q_dp = nullptr; // [T, K] contiguous int8 (for T=1..3 DP4A and MoE gather)
     int32_t* q_tc = nullptr; // [T_tiles, K/16, 32] (for T=4..16 m8n8k16.s8, T_tiles = ceil(T/8))
-    float2*  ds   = nullptr; // [T, K/32] -> .x = d_x, .y = d_x * sum(q_x)
+    float2*  ds   = nullptr; // [T, K/32] -> .x = d_x (or d_sb in SB256), .y = d_x * sum(q_x)
+    int16_t* q_s16 = nullptr;// [T, K/32] optional integer qsum per 32-dim block (for Q8_SB256 IMAD -min!)
+    bool     is_sb256 = false;// true when quantized with unified 256-dim d_sb!
     int max_T = 0;
     int max_K = 0;
 };
@@ -154,6 +156,11 @@ struct MoeGroupPlan {
     int32_t* grp_count   = nullptr;
     int32_t* pair_tok    = nullptr;
     int32_t* pair_slot   = nullptr;
+    // v16 Pillar III-B: Split-T (T_tile=64) Heavy-First work-queue for parallel heavy-expert prefill!
+    int32_t* n_tiles     = nullptr;
+    int32_t* tile_g      = nullptr;
+    int32_t* tile_toff   = nullptr;
+    int      max_tiles   = 0;
     int32_t* gu_x_tc     = nullptr;
     float2*  gu_x_ds     = nullptr;
     float*   gu_out      = nullptr; // [max_pairs, 2 * I]

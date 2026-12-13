@@ -1941,15 +1941,17 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             pf_taps_packed_ = c.take<float>((size_t)cap_T * 5 * D);
         }
 
-        auto alloc_qa_in = [&](AllocCursor& ac, QuantAct& qa, int maxT, int maxK) {
+        auto alloc_qa_in = [&](AllocCursor& ac, QuantAct& qa, int maxT, int maxK, bool with_s16 = false) {
             qa.max_T = maxT; qa.max_K = maxK;
-            qa.q_dp = ac.take<int8_t>((size_t)maxT * maxK);
-            qa.q_tc = nullptr; // v12 Phase 3C: HMMA prefill reads q_dp directly -> saves 18 MiB VRAM & dead q_tc writes!
-            qa.ds   = ac.take<float2>((size_t)maxT * (maxK / 32));
+            qa.q_dp  = ac.take<int8_t>((size_t)maxT * maxK);
+            qa.q_tc  = nullptr; // v12 Phase 3C: HMMA prefill reads q_dp directly -> saves 18 MiB VRAM & dead q_tc writes!
+            qa.ds    = ac.take<float2>((size_t)maxT * (maxK / 32));
+            qa.q_s16 = with_s16 ? ac.take<int16_t>((size_t)maxT * (maxK / 32)) : nullptr;
+            qa.is_sb256 = false;
         };
         alloc_qa_in(c, pf_act_hd_,   cap_T, HD);
         alloc_qa_in(c, pf_act_lr_,   cap_T, LR);
-        alloc_qa_in(c, pf_act_d_,    cap_T, D);
+        alloc_qa_in(c, pf_act_d_,    cap_T, D, true);
         alloc_qa_in(c, pf_act_512_,  cap_T, I_MOE);
 
         const size_t union_base = align256(c.pos);
@@ -2023,6 +2025,10 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             pf_moe_plan_.grp_count = u.take<int32_t>(N_EXP);
             pf_moe_plan_.pair_tok  = u.take<int32_t>(max_p);
             pf_moe_plan_.pair_slot = u.take<int32_t>(max_p);
+            pf_moe_plan_.max_tiles = 512;
+            pf_moe_plan_.n_tiles   = u.take<int32_t>(1);
+            pf_moe_plan_.tile_g    = u.take<int32_t>(pf_moe_plan_.max_tiles);
+            pf_moe_plan_.tile_toff = u.take<int32_t>(pf_moe_plan_.max_tiles);
             pf_moe_plan_.dn_x_dp   = u.take<int8_t>((size_t)max_p * I_MOE);
             pf_moe_plan_.dn_x_ds   = u.take<float2>((size_t)max_p * (I_MOE / 32));
             if (!cpu_moe_.ready()) {
@@ -2381,13 +2387,19 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, layers_[0].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, st);
     }
 
-    auto run_hc_pf = [&](const HcLayerWeights& hc, bool has_inj, bool quant_mixed, bool fwht_d = false) {
+    auto run_hc_pf = [&](const HcLayerWeights& hc, bool has_inj, bool quant_mixed, bool fwht_d = false, bool use_sb256 = false) {
         if (!hc_norm_done) {
             op_hc_norm_quant_f16xn(pf_R_, hc.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, st);
         }
         hc_norm_done = false;
         hc_down_silu_quant_prefill_imma_sm75(hc.down_inj, pf_act_hd_, has_inj ? pf_inj_ : nullptr, pf_act_lr_, T, st);
-        hc_up_mix_quant_prefill_f16xn_sm75(hc.up, pf_act_lr_, pf_xn_h_, pf_mixed_, quant_mixed ? &pf_act_d_ : nullptr, T, D, HC, st, fwht_d);
+        if (quant_mixed && use_sb256 && T >= 17) {
+            hc_up_mix_quant_prefill_f16xn_sm75(hc.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, T, D, HC, st, false);
+            op_quant_f32_sb256(pf_mixed_, pf_act_d_, T, D, fwht_d, st);
+        } else {
+            pf_act_d_.is_sb256 = false;
+            hc_up_mix_quant_prefill_f16xn_sm75(hc.up, pf_act_lr_, pf_xn_h_, pf_mixed_, quant_mixed ? &pf_act_d_ : nullptr, T, D, HC, st, fwht_d);
+        }
     };
 
     auto slice_qa = [](const QuantAct& qa, int t0, int tc) -> QuantAct {
@@ -2396,6 +2408,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         s.q_dp  = qa.q_dp + (size_t)t0 * qa.max_K;
         s.q_tc  = qa.q_tc ? (qa.q_tc + (size_t)(t0 >> 3) * (qa.max_K >> 4) * 32) : nullptr;
         s.ds    = qa.ds   + (size_t)t0 * (qa.max_K >> 5);
+        s.q_s16 = qa.q_s16 ? (qa.q_s16 + (size_t)t0 * (qa.max_K >> 5)) : nullptr;
         return s;
     };
 
@@ -2437,7 +2450,9 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
                 hc_norm_done = false;
             }
 
-            run_hc_pf(lw.hc_attn, true, true);
+            const Sm75Format attn_fmt = lw.is_qsa ? lw.qsa_qkv.fmt : lw.gdn_qkvz.fmt;
+            const bool use_attn_sb256 = (T >= 17) && (attn_fmt != Sm75Format::Q8 && attn_fmt != Sm75Format::Q4_0);
+            run_hc_pf(lw.hc_attn, true, true, false, use_attn_sb256);
 
             if (need_taps && l >= 20 && l <= 36 && (l & 3) == 0) {
                 const int tap_idx = (l - 20) >> 2;
@@ -2508,7 +2523,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
             hc_norm_done = true;
         }
 
-        run_hc_pf(lw.hc_ffn, true, true, lw.fwht_gu);
+        run_hc_pf(lw.hc_ffn, true, true, lw.fwht_gu, T >= 128);
 
         const int active_k = cfg_.layer_topk(l);
         router_topk_prefill_sm75(lw.router_sh, pf_mixed_, pf_rlogits_, pf_topk_ids_, pf_topk_w_, pf_sh_gate_,
@@ -3197,6 +3212,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         s.q_dp  = qa.q_dp + (size_t)t0 * qa.max_K;
         s.q_tc  = qa.q_tc ? (qa.q_tc + (size_t)(t0 >> 3) * (qa.max_K >> 4) * 32) : nullptr;
         s.ds    = qa.ds   + (size_t)t0 * (qa.max_K >> 5);
+        s.q_s16 = qa.q_s16 ? (qa.q_s16 + (size_t)t0 * (qa.max_K >> 5)) : nullptr;
         return s;
     };
 
@@ -3239,7 +3255,14 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         timed(t_hc, [&]() {
             if (!hc_norm_done) op_hc_norm_quant_f16xn(pf_R_, lw.hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, s_);
             hc_down_silu_quant_prefill_imma_sm75(lw.hc_attn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
-            hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_);
+            const Sm75Format attn_fmt = lw.is_qsa ? lw.qsa_qkv.fmt : lw.gdn_qkvz.fmt;
+            if (T >= 17 && attn_fmt != Sm75Format::Q8 && attn_fmt != Sm75Format::Q4_0) {
+                hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, T, D, HC, s_);
+                op_quant_f32_sb256(pf_mixed_, pf_act_d_, T, D, false, s_);
+            } else {
+                pf_act_d_.is_sb256 = false;
+                hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_);
+            }
         });
         hc_norm_done = false;
         if (!lw.is_qsa) {
@@ -3284,7 +3307,13 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         }
         timed(t_hc, [&]() {
             hc_down_silu_quant_prefill_imma_sm75(lw.hc_ffn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
-            hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_, lw.fwht_gu);
+            if (T >= 128) {
+                hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, T, D, HC, s_, false);
+                op_quant_f32_sb256(pf_mixed_, pf_act_d_, T, D, lw.fwht_gu, s_);
+            } else {
+                pf_act_d_.is_sb256 = false;
+                hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_, lw.fwht_gu);
+            }
         });
         const int active_k = cfg_.layer_topk(l);
         timed(t_router, [&]() {
@@ -4318,6 +4347,70 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
                              ms_tot[0], ms_tot[1], ms_tot[1] - ms_tot[0]);
             }
         }
+
+        // TEST 9: v16 Pillar III-C Q8_SB256 + INT32 IMAD Exact Algebraic Parity & Speedup (128x48 Dense + 128r MoE_GU)
+        {
+            op_quant_f32_sb256(pf_mixed_, pf_act_d_, Tpf, D, lw.fwht_gu, s_);
+            // 9a. Dense GDN_qkvz: SB256 IMAD (128x48, 2 CTAs/SM, 816=17x48 exact!) vs Q8_32 IMMA (128x64)
+            {
+                const Sm75Matrix& W = lw.gdn_qkvz;
+                const int Td = PREFILL_SUB_T;
+                const size_t n_el = (size_t)Td * W.M;
+                QuantAct qa_ref = pf_act_d_; qa_ref.is_sb256 = false;
+                QuantAct qa_sb  = pf_act_d_; qa_sb.is_sb256  = true;
+                std::vector<float> y_ref(n_el), y_48(n_el);
+                sm75_prefill_matmul(W, qa_ref, nullptr, pf_gdn_qkvz_, Td, s_);
+                cudaMemcpyAsync(y_ref.data(), pf_gdn_qkvz_, n_el * 4, cudaMemcpyDeviceToHost, s_);
+                sm75_prefill_matmul(W, qa_sb,  nullptr, pf_gdn_qkvz_, Td, s_);
+                cudaMemcpyAsync(y_48.data(),  pf_gdn_qkvz_, n_el * 4, cudaMemcpyDeviceToHost, s_);
+                cudaStreamSynchronize(s_);
+                double s2_48 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < n_el; ++i) {
+                    double d48 = y_ref[i] - y_48[i]; s2_48 += d48 * d48;
+                    r2 += (double)y_ref[i] * y_ref[i];
+                }
+                const double r48 = std::sqrt(s2_48 / std::max(r2, 1e-12));
+                const double ms_ref = bench_us([&]() { sm75_prefill_matmul(W, qa_ref, nullptr, pf_gdn_qkvz_, Td, s_); }, 15) * 0.030;
+                const double ms_48  = bench_us([&]() { sm75_prefill_matmul(W, qa_sb,  nullptr, pf_gdn_qkvz_, Td, s_); }, 15) * 0.030;
+                const bool ok = (r48 < 1e-4);
+                if (!ok) all_ok = false;
+                std::fprintf(stderr, "  [SB256_GDN_qkvz fmt=%d T=%d] %s | rmse=%.2e | 30x: q832=%.2f | sb48=%.2f (%+.2f ms)\n",
+                             (int)W.fmt, Td, ok ? "PASS" : "FAIL", r48, ms_ref, ms_48, ms_48 - ms_ref);
+            }
+            // Rebuild pf_moe_plan_ (unioned with pf_gdn_qkvz_!)
+            router_topk_prefill_sm75(lw.router_sh, pf_mixed_, pf_rlogits_, pf_topk_ids_, pf_topk_w_, pf_sh_gate_,
+                                     pf_moe_plan_, Tpf, N_EXP, active_k, s_, cfg_.moe_drop_w);
+            // 9b. MoE_GU: SB256 IMAD (128r_sb256) vs Q8_32 IMMA (128r) on IDENTICAL Q8_SB256 input!
+            {
+                QuantAct qa_ref = pf_act_d_; qa_ref.is_sb256 = false;
+                QuantAct qa_sb  = pf_act_d_; qa_sb.is_sb256  = true;
+                std::vector<int8_t> q0(n_pairs * I_MOE), q1(n_pairs * I_MOE);
+                std::vector<float2> d0(n_pairs * (I_MOE >> 5)), d1(n_pairs * (I_MOE >> 5));
+                moe_grouped_gu_swiglu_quant_prefill(lw.d_exp_gu_slab, lw.exp_gu_stride, qa_ref, pf_moe_plan_, Tpf, mg, I_MOE, D, s_, lw.exp_gu_fmt, lw.d_exp_gu_off, lw.d_exp_gu_fmt, lw.fwht_dn);
+                cudaMemcpyAsync(q0.data(), pf_moe_plan_.dn_x_dp, q0.size(), cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(d0.data(), pf_moe_plan_.dn_x_ds, d0.size() * sizeof(float2), cudaMemcpyDeviceToHost, s_);
+                moe_grouped_gu_swiglu_quant_prefill(lw.d_exp_gu_slab, lw.exp_gu_stride, qa_sb,  pf_moe_plan_, Tpf, mg, I_MOE, D, s_, lw.exp_gu_fmt, lw.d_exp_gu_off, lw.d_exp_gu_fmt, lw.fwht_dn);
+                cudaMemcpyAsync(q1.data(), pf_moe_plan_.dn_x_dp, q1.size(), cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(d1.data(), pf_moe_plan_.dn_x_ds, d1.size() * sizeof(float2), cudaMemcpyDeviceToHost, s_);
+                cudaStreamSynchronize(s_);
+                double s2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < d0.size(); ++i) {
+                    for (int k = 0; k < 32; ++k) {
+                        double v0 = (double)q0[i * 32 + k] * d0[i].x;
+                        double v1 = (double)q1[i * 32 + k] * d1[i].x;
+                        double df = v0 - v1; s2 += df * df; r2 += v0 * v0;
+                    }
+                }
+                const double rmse = std::sqrt(s2 / std::max(r2, 1e-12));
+                const double ms_ref = bench_us([&]() { moe_grouped_gu_swiglu_quant_prefill(lw.d_exp_gu_slab, lw.exp_gu_stride, qa_ref, pf_moe_plan_, Tpf, mg, I_MOE, D, s_, lw.exp_gu_fmt, lw.d_exp_gu_off, lw.d_exp_gu_fmt, lw.fwht_dn); }, 15) * 0.040;
+                const double ms_sb  = bench_us([&]() { moe_grouped_gu_swiglu_quant_prefill(lw.d_exp_gu_slab, lw.exp_gu_stride, qa_sb,  pf_moe_plan_, Tpf, mg, I_MOE, D, s_, lw.exp_gu_fmt, lw.d_exp_gu_off, lw.d_exp_gu_fmt, lw.fwht_dn); }, 15) * 0.040;
+                const bool ok = (rmse < 1e-4);
+                if (!ok) all_ok = false;
+                std::fprintf(stderr, "  [SB256_MoE_GU fmt=%d T=%d] %s | rmse=%.2e | 40x: q832=%.2f | sb256=%.2f (%+.2f ms)\n",
+                             (int)lw.exp_gu_fmt, Tpf, ok ? "PASS" : "FAIL", rmse, ms_ref, ms_sb, ms_sb - ms_ref);
+            }
+            pf_act_d_.is_sb256 = false;
+        }
     }
 
     reset();
@@ -4396,6 +4489,66 @@ bool Qwen4Sm75Engine::eval_ppl(const int32_t* tokens, int n_tokens, double& out_
     CpuColdMoeEngine::StepGuard cpu_guard(cpu_moe_);
     CpuColdMoeEngine::PrefillGuard cpu_pf_guard(cpu_moe_);
     auto t0 = std::chrono::steady_clock::now();
+
+    // v16 Pillar III-C: Fast Exact Prefill-Path 7.2K NLL Evaluator (QWEN4_EVAL_PREFILL=1 -> evaluates ALL tokens via Prefill chunks in ~3s!)
+    const char* ev_pf = std::getenv("QWEN4_EVAL_PREFILL");
+    if (ev_pf && ev_pf[0] == '1') {
+        const int n_eval = n_tokens - 1;
+        const bool use_big = (cfg_.prefill_chunk > 16) && ensure_prefill_slab();
+        const int max_ch = use_big ? pf_cap_T_ : std::min(cfg_.prefill_chunk, MAX_T);
+        constexpr int kLogBatch = 16;
+        float* d_log = nullptr; int32_t* d_tgt = nullptr; float* d_nll = nullptr;
+        if (cudaMalloc(&d_log, (size_t)kLogBatch * V * sizeof(float)) != cudaSuccess) return false;
+        if (cudaMalloc(&d_tgt, (size_t)kLogBatch * sizeof(int32_t)) != cudaSuccess) { cudaFree(d_log); return false; }
+        if (cudaMalloc(&d_nll, (size_t)kLogBatch * sizeof(float)) != cudaSuccess) { cudaFree(d_tgt); cudaFree(d_log); return false; }
+        double sum_nll = 0.0;
+        int done = 0;
+        while (done < n_eval) {
+            const int chunk = std::min(max_ch, n_eval - done);
+            if (use_big) {
+                embed_ram_.gather(tokens + done, chunk, h_pf_x0_pin_[0]);
+                if (!cfg_.ple_gguf.empty()) ple_ram_.gather(tokens + done, chunk, ple_ctx_, h_pf_ple_pin_[0]);
+                h_meta_pin_[0] = pos_;
+                h_meta_pin_[1] = pos_ + PREFILL_SUB_T;
+                h_meta_pin_[2] = pos_ + 2 * PREFILL_SUB_T;
+                h_meta_pin_[3] = pos_ + 3 * PREFILL_SUB_T;
+                cudaMemcpyAsync(d_pos0_, h_meta_pin_, 16, cudaMemcpyHostToDevice, s_);
+                cudaMemcpyAsync(pf_x0_, h_pf_x0_pin_[0], (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
+                if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(pf_ple_emb_, h_pf_ple_pin_[0], (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
+                record_prefill_chunk(chunk, false, s_, pos_, false, -1);
+            } else {
+                embed_ram_.gather(tokens + done, chunk, h_x0_pin_);
+                if (!cfg_.ple_gguf.empty()) ple_ram_.gather(tokens + done, chunk, ple_ctx_, h_ple_pin_);
+                h_meta_pin_[0] = pos_;
+                cudaMemcpyAsync(d_pos0_, h_meta_pin_, 4, cudaMemcpyHostToDevice, s_);
+                cudaMemcpyAsync(d_x0_, h_x0_pin_, (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
+                if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)chunk * D * 4, cudaMemcpyHostToDevice, s_);
+                record_forward(chunk, true, false, false, s_, 0, false, false);
+            }
+            for (int off = 0; off < chunk; off += kLogBatch) {
+                const int b = std::min(kLogBatch, chunk - off);
+                const float* r_ptr = (use_big ? pf_R_ : d_R_) + (size_t)off * HD;
+                op_hc_norm_quant(r_ptr, out_hc_.d_norm, d_xn_, act_hd_, b, D, EPS, s_);
+                hc_down_silu_quant_v4_sm75(out_hc_.down_inj, act_hd_, nullptr, act_lr_, d_split_, d_bar_state_, b, s_);
+                hc_up_mix_quant_sm75(out_hc_.up, act_lr_, d_xn_, d_mixed_, &act_d_, b, D, HC, s_);
+                sm75_matmul(lm_head_, act_d_, nullptr, d_log, b, d_split_, s_);
+                cudaMemcpyAsync(d_tgt, tokens + done + off + 1, (size_t)b * sizeof(int32_t), cudaMemcpyHostToDevice, s_);
+                op_eval_nll_rows(d_log, d_tgt, d_nll, b, V, s_);
+                float h_nlls[kLogBatch] = {};
+                cudaMemcpyAsync(h_nlls, d_nll, (size_t)b * sizeof(float), cudaMemcpyDeviceToHost, s_);
+                cudaStreamSynchronize(s_);
+                for (int i = 0; i < b; ++i) sum_nll += (double)h_nlls[i];
+            }
+            for (int i = 0; i < chunk; ++i) { ple_ctx_[0] = ple_ctx_[1]; ple_ctx_[1] = tokens[done + i]; }
+            pos_ += chunk;
+            done += chunk;
+        }
+        cudaFree(d_nll); cudaFree(d_tgt); cudaFree(d_log);
+        out_mean_nll = sum_nll / (double)n_eval;
+        out_ppl = std::exp(out_mean_nll);
+        if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
 
     float* d_log = nullptr;
     int32_t* d_tgt = nullptr;

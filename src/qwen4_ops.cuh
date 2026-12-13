@@ -300,6 +300,9 @@ void op_logits_top128_stats(float* d_logits, const int32_t* d_rep_ids, int n_rep
 void op_spec_accept(const int32_t* d_argmax, const int32_t* d_draft_ids,
                     int32_t* d_keep, int32_t* d_next_tok, int T, cudaStream_t s);
 
+//    v16 Pillar III-C: Direct FP32 -> Q8_SB256 (optional H_32 FWHT) superblock quantizer
+void op_quant_f32_sb256(const float* d_x, QuantAct& out, int T, int K, bool fwht32, cudaStream_t s);
+
 // 8. v7 Pillar 5: Self-Calibrated imatrix Hessian + Expert Weight-Mass Accumulators
 void op_imat_accum_gu(const float* d_mixed, float* d_h_gu, int T, int D, cudaStream_t s);
 void op_imat_accum_dn_router(const int8_t* dn_x_dp, const float2* dn_x_ds,

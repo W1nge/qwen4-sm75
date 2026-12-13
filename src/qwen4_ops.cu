@@ -1915,12 +1915,10 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
 
     const int r0 = wy * 16;
     const int c_off = wx * 32; // 0 or 32 inside 64 cols
-    // Vectorized uint4 load coords (256 threads: 16 threads/row x 16 rows per step -> 4 steps for 64x128!)
-    const int u4_r0 = tid >> 4;        // 0..15
-    const int u4_c  = (tid & 15) * 8;  // 0, 8, ..., 120
-    // Vectorized float4 load coords for Q/K (256 threads: 32 threads/row x 8 rows per step -> 8 steps for 64x128!)
-    const int f4_r0 = tid >> 5;        // 0..7
-    const int f4_c  = (tid & 31) * 4;  // 0, 4, ..., 124
+    const int u4_r0 = tid >> 4;
+    const int u4_c  = (tid & 15) * 8;
+    const int f4_r0 = tid >> 5;
+    const int f4_c  = (tid & 31) * 4;
 
     for (int ch = 0; ch < n_chunks; ++ch) {
         const int t0   = ch * 64;
@@ -1933,7 +1931,6 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
 
         if (tid < 128) sm_sc[tid >> 6][tid & 63] = __ldg(src_sc + tid);
 
-        // 2a. Refresh FP16 view of S directly from s_reg[4][8] + uint4 load W[64, 128] -> uB.smBuf!
 #pragma unroll
         for (int nc = 0; nc < 4; ++nc) {
             const int sc0 = wx * 64 + nc * 16;
@@ -1949,7 +1946,6 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
         }
         __syncthreads();
 
-        // 2b. Compute U[64, 64] = U0 - W @ S_f16^T -> smU[64][72] via full-rate HMMA.1688.F16!
         {
             uint32_t ws0[4] = {}, ws1[4] = {};
 #pragma unroll
@@ -1978,7 +1974,6 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
         }
         __syncthreads();
 
-        // 2c. Load Q directly from qkv * gamma[r] -> uB.smBuf (ZERO wy_Q DRAM!) & compute o = Q_gamma @ S_f16^T via HMMA.1688.F16
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int r = f4_r0 + s * 8;
@@ -2019,10 +2014,9 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
         }
         __syncthreads();
 
-        // 2d. uint4 load L[64, 64] -> uB.smL (2 uint4 loads/thread!) & accumulate o += L @ smU via HMMA.1688.F16
         {
-            const int lr0 = tid >> 3;       // 0..31
-            const int lc  = (tid & 7) * 8;  // 0, 8, ..., 56
+            const int lr0 = tid >> 3;
+            const int lc  = (tid & 7) * 8;
             *reinterpret_cast<uint4*>(&uB.smL[lr0][lc])      = __ldg(reinterpret_cast<const uint4*>(src_L + (size_t)lr0 * 64 + lc));
             *reinterpret_cast<uint4*>(&uB.smL[lr0 + 32][lc]) = __ldg(reinterpret_cast<const uint4*>(src_L + (size_t)(lr0 + 32) * 64 + lc));
         }
@@ -2051,7 +2045,6 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
             }
         }
 
-        // 2e. Scale O, store float2 to y_out & uS.smO, reduce 64-col partial sum-of-squares -> d_gdn_ss
         const int rr0 = r0 + grp, rr1 = r0 + 8 + grp;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
@@ -2063,7 +2056,6 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
             if (rr0 < ceff) *reinterpret_cast<float2*>(y_out + (size_t)(t0 + rr0) * y_dim + head * S + col0 + cc) = f0;
             if (rr1 < ceff) *reinterpret_cast<float2*>(y_out + (size_t)(t0 + rr1) * y_dim + head * S + col0 + cc) = f1;
         }
-        // Also load K directly from qkv * kdec[r] -> uB.smBuf BEFORE next sync!
         __syncthreads();
         for (int i = warp; i < ceff; i += 8) {
             float v0 = uS.smO[i][lane];
@@ -2085,7 +2077,6 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
         }
         __syncthreads();
 
-        // 2f. Update s_reg[4][8] DIRECTLY IN REGISTERS: s_reg = g_end * s_reg + smU^T @ K_decay!
         const float g_end = sm_sc[0][63];
 #pragma unroll
         for (int nc = 0; nc < 4; ++nc) {
@@ -2110,7 +2101,6 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
         __syncthreads();
     }
 
-    // 3. Write final state S back to global memory ONCE directly from s_reg[4][8]!
     if constexpr (FP16_STATE) {
         half* sb = reinterpret_cast<half*>(state_v) + st_base;
 #pragma unroll
@@ -2133,7 +2123,7 @@ __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
         }
     }
 
-    (void)qkvz; (void)gamma; (void)q_dp; (void)q_tc; (void)ds; (void)d_bar_head; (void)eps;
+    (void)qkvz; (void)gamma; (void)q_dp; (void)q_tc; (void)ds; (void)d_bar_head; (void)eps; (void)z_stride;
 }
 
 // v12 Phase 1C: High-Occupancy 68-SM GDN WY Post-Norm + Gate + Q8_1 Quant (replaces 32-CTA serial tail & dead y_out store!)
@@ -8295,6 +8285,68 @@ void op_logits_top128_stats(float* d_logits, const int32_t* d_rep_ids, int n_rep
 void op_spec_accept(const int32_t* d_argmax, const int32_t* d_draft_ids,
                     int32_t* d_keep, int32_t* d_next_tok, int T, cudaStream_t s) {
     k_spec_accept<<<1, 32, 0, s>>>(d_argmax, d_draft_ids, d_keep, d_next_tok, T);
+}
+
+// v16 Pillar III-C: Direct FP32 -> Q8_SB256 superblock quantizer (0 double-quant loss, optional H_32 FWHT!)
+__device__ __forceinline__ float fwht32_warp_o(float v) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const float o = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+        v = (lane & mask) ? (o - v) : (v + o);
+    }
+    return v * 0.17677669529663689f;
+}
+
+template <bool FWHT32>
+__global__ void __launch_bounds__(256) k_quant_f32_sb256(
+    const float* __restrict__ x,
+    int8_t* __restrict__ q_dp,
+    float2* __restrict__ ds,
+    int16_t* __restrict__ q_s16,
+    int T, int K)
+{
+    const int sb   = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int ib   = tid >> 5;   // 0..7
+    const int lane = tid & 31;
+    const int nblk = K >> 5;
+    __shared__ float sm_am[8];
+
+    const size_t q_idx = (size_t)t * K + sb * 256 + tid;
+    float v = __ldg(x + q_idx);
+    if constexpr (FWHT32) v = fwht32_warp_o(v);
+
+    float am = warp_max(fabsf(v));
+    if (lane == 0) sm_am[ib] = am;
+    __syncthreads();
+
+    const float am_sb = fmaxf(fmaxf(fmaxf(sm_am[0], sm_am[1]), fmaxf(sm_am[2], sm_am[3])),
+                              fmaxf(fmaxf(sm_am[4], sm_am[5]), fmaxf(sm_am[6], sm_am[7])));
+    const float d_sb = am_sb * (1.0f / 127.0f);
+    const float inv  = (am_sb > 0.0f) ? (127.0f / am_sb) : 0.0f;
+    const int qi = max(-127, min(127, __float2int_rn(v * inv)));
+    q_dp[q_idx] = (int8_t)qi;
+
+    int qsum = qi;
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+    if (lane == 0) {
+        const size_t ds_idx = (size_t)t * nblk + sb * 8 + ib;
+        ds[ds_idx] = make_float2(d_sb, d_sb * (float)qsum);
+        if (q_s16) q_s16[ds_idx] = (int16_t)qsum;
+    }
+}
+
+void op_quant_f32_sb256(const float* d_x, QuantAct& out, int T, int K, bool fwht32, cudaStream_t s) {
+    if (T <= 0 || K < 256) return;
+    if (fwht32) {
+        k_quant_f32_sb256<true><<<dim3(K >> 8, T), 256, 0, s>>>(d_x, out.q_dp, out.ds, out.q_s16, T, K);
+    } else {
+        k_quant_f32_sb256<false><<<dim3(K >> 8, T), 256, 0, s>>>(d_x, out.q_dp, out.ds, out.q_s16, T, K);
+    }
+    out.is_sb256 = true;
 }
 
 __global__ void __launch_bounds__(256) k_imat_accum_gu(
