@@ -9443,13 +9443,13 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_mix_sb256_prefill_imma(
                 const int tok1 = tok0 + 1;
                 if (tok0 < T) {
                     const half* xc0 = xn_h + (size_t)tok0 * HD + (size_t)c * D;
-                    sm3[tb][0] += __half2float(__ldg(xc0 + col0)) * sigmoidf_g(acc[tb][0]);
-                    sm3[tb][2] += __half2float(__ldg(xc0 + col1)) * sigmoidf_g(acc[tb][2]);
+                    sm3[tb][0] = __fadd_rn(sm3[tb][0], __fmul_rn(__half2float(__ldg(xc0 + col0)), sigmoidf_g(acc[tb][0])));
+                    sm3[tb][2] = __fadd_rn(sm3[tb][2], __fmul_rn(__half2float(__ldg(xc0 + col1)), sigmoidf_g(acc[tb][2])));
                 }
                 if (tok1 < T) {
                     const half* xc1 = xn_h + (size_t)tok1 * HD + (size_t)c * D;
-                    sm3[tb][1] += __half2float(__ldg(xc1 + col0)) * sigmoidf_g(acc[tb][1]);
-                    sm3[tb][3] += __half2float(__ldg(xc1 + col1)) * sigmoidf_g(acc[tb][3]);
+                    sm3[tb][1] = __fadd_rn(sm3[tb][1], __fmul_rn(__half2float(__ldg(xc1 + col0)), sigmoidf_g(acc[tb][1])));
+                    sm3[tb][3] = __fadd_rn(sm3[tb][3], __fmul_rn(__half2float(__ldg(xc1 + col1)), sigmoidf_g(acc[tb][3])));
                 }
             };
             mix_tb(0);

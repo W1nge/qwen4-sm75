@@ -2051,19 +2051,21 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
     int chosen_sub_T = PREFILL_SUB_T;
     bool chosen_alias = false;
     AllocCursor c1;
-    // Prefer full-width pf_taps_packed_ + single-pass 816t GDN; gracefully step to sub_T=408 (127 MiB!) BEFORE dropping from 816 -> 512!
-    for (int cand : {req_T, 816, 512, 256, 128}) {
+    // Prefer full-width pf_taps_packed_ + single-pass 816t GDN; gracefully step to sub_T=408 (129.7 MiB!) BEFORE dropping from 816 -> 480!
+    // All fallback chunk sizes (816, 480, 240, 120) are multiples of 24 so Pillar I Unified Single-Pass QSA Prefill NEVER disables!
+    for (int cand : {req_T, 816, 480, 240, 120}) {
         if (cand > req_T || cand <= MAX_T) continue;
         // If 11-seg Tiered graphs are already pre-captured during serve warmup:
         // - sub_T=816 (162-194 MiB) requires >=448 MiB post-slab headroom (Crazy 262K & roomy configs)
-        // - sub_T=408 (101-130 MiB) requires >=288 MiB post-slab headroom -> reliably selects Prefill-816 on Lossless 262K (keeps >=220 MiB free!)
+        // - sub_T=408 (101-130 MiB) requires >=128 MiB post-slab headroom -> deterministically selects Prefill-816 on Lossless 262K
+        //   even under +/-60 MiB WDDM/DWM VRAM jitter (129.7+128=257.7 MiB vs 315-345 MiB free -> leaves ~150-190 MiB clean free VRAM!)
         const bool segs_pre = graph_ver_seg_ready_[8] && graph_t1_seg_ready_;
         const int sub_cands[2] = { std::min(cand, PREFILL_SUB_T), std::min(cand, 408) };
         for (int si = 0; si < 2 && chosen_T == 0; ++si) {
             if (si > 0 && sub_cands[si] == sub_cands[0]) continue;
             const size_t guard = (cand >= 1024) ? ((segs_pre ? 320ULL : 384ULL) << 20)
-                               : ((cand >= 512) ? ((sub_cands[si] > 408 ? 448ULL : (segs_pre ? 192ULL : 312ULL)) << 20)
-                               : ((cand >= 256) ? ((segs_pre ? 192ULL : 288ULL) << 20) : ((segs_pre ? 160ULL : 224ULL) << 20)));
+                               : ((cand >= 512) ? ((sub_cands[si] > 408 ? 448ULL : (segs_pre ? 128ULL : 288ULL)) << 20)
+                               : ((cand >= 240) ? ((segs_pre ? 128ULL : 256ULL) << 20) : ((segs_pre ? 112ULL : 192ULL) << 20)));
             for (bool al : {false, true}) {
                 if (al && cand < 512) continue;
                 AllocCursor ct;
@@ -2137,7 +2139,7 @@ bool Qwen4Sm75Engine::ensure_graph_pf_seg(bool need_taps, std::string& err) {
     graph_pf_seg_tried_[idx] = true;
     size_t vf0 = 0, vt0 = 0;
     cudaMemGetInfo(&vf0, &vt0);
-    const size_t min_free = need_taps ? (360ULL << 20) : (160ULL << 20);
+    const size_t min_free = need_taps ? (360ULL << 20) : (112ULL << 20);
     if (vf0 < min_free) {
         std::fprintf(stderr, "[qwen4-sm75] Skipping 11-seg Tiered Prefill-%d CUDA Graphs (taps=%d, only %.0f MiB free -> avoiding WDDM paging)\n",
                      pf_cap_T_, idx, vf0 / 1048576.0);
