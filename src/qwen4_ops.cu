@@ -3865,7 +3865,8 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
     float* __restrict__ scratch,
     int n_head, int n_head_kv, int head_dim,
     const int32_t* __restrict__ d_blk_list = nullptr,
-    const int32_t* __restrict__ d_n_blks = nullptr)
+    const int32_t* __restrict__ d_n_blks = nullptr,
+    int tiered_ring = 0)
 {
     constexpr int NW    = 12;
     constexpr int T_CTA = 24;
@@ -4000,11 +4001,16 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
         if constexpr (!TIERED) {
             if (use_sp) {
                 const int bi = sp + (ti >> 2) * NSPLITS;
-                const int b_phys = (bi < nb_sp) ? __ldg(d_blk_list + (size_t)kvh * 512 + bi) : (tail_b0 + (bi - nb_sp));
+                const bool is_past = (bi < nb_sp);
+                const int lb = tail_b0 + (bi - nb_sp);
+                const int b_phys = is_past
+                    ? __ldg(d_blk_list + (size_t)kvh * 512 + bi)
+                    : (tiered_ring > 0 ? tiered_local_slot_d(lb) : lb);
                 const int pb0 = b_phys * 64;
+                const int lp0 = is_past ? 0 : (lb * 64);
                 pool_p = pb0 + sub;
-                log_p  = pool_p;
-                tile_n = (bi < nb_sp) ? 16 : max(0, min(16, min(max_kv_len, pb0 + 64) - pool_p));
+                log_p  = lp0 + sub;
+                tile_n = is_past ? 16 : max(0, min(16, min(max_kv_len, lp0 + 64) - log_p));
             } else {
                 const int bi  = ti >> 2;
                 const int pb0 = (sp + bi * NSPLITS) * 64;
@@ -7280,7 +7286,8 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
                                     int n_head, int n_head_kv, int head_dim,
                                     float* d_attn_scratch, float* d_attn_out, QuantAct& act_4096,
                                     cudaStream_t s, int kv_qmode,
-                                    const int32_t* d_blk_list, const int32_t* d_n_blks) {
+                                    const int32_t* d_blk_list, const int32_t* d_n_blks,
+                                    int tiered_ring) {
     size_t meta_off = qsa_kv_meta_off(max_ctx, n_head_kv, head_dim, kv_qmode);
     static bool carveout_set = false;
     if (!carveout_set) {
@@ -7304,7 +7311,7 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
         if (kv_qmode == 1 && (T % 24 == 0) && d_blk_list != nullptr && d_n_blks != nullptr) {
             k_qsa_imma64_hmma_f16_prefill_nw12<1, false, true><<<dim3(1, n_head_kv, T / 24), 384, 0, s>>>(
                 d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0,
-                d_attn_scratch, n_head, n_head_kv, head_dim, d_blk_list, d_n_blks);
+                d_attn_scratch, n_head, n_head_kv, head_dim, d_blk_list, d_n_blks, tiered_ring);
         } else if (kv_qmode == 1 && (T % 24 == 0)) {
             k_qsa_imma64_hmma_f16_prefill_nw12<1, false, false><<<dim3(1, n_head_kv, T / 24), 384, 0, s>>>(
                 d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0,
@@ -8188,7 +8195,8 @@ __global__ void __launch_bounds__(256) k_tiered_try_resolve(
     const int32_t* __restrict__ d_req_n_blks_qi,
     int32_t* __restrict__ d_slot_list_qi,
     int32_t* __restrict__ d_slot_n_blks_qi,
-    int32_t* __restrict__ d_miss_cnt)
+    int32_t* __restrict__ d_miss_cnt,
+    int local_ring_keep)
 {
     constexpr int kSinkBlks  = 2;
     constexpr int kLocalRing = 34;
@@ -8201,7 +8209,7 @@ __global__ void __launch_bounds__(256) k_tiered_try_resolve(
 
     const int pos0      = *d_pos0;
     const int full_blks = min(pos0 >> 6, max_blks);
-    const int local_lo  = max(kSinkBlks, full_blks - 32);
+    const int local_lo  = max(kSinkBlks, full_blks - local_ring_keep);
 
     if (full_blks < kDistStart) {
         if (tid < 2) d_slot_n_blks_qi[tid] = -1;
@@ -8240,10 +8248,51 @@ void op_tiered_try_resolve(const int32_t* d_pos0, int max_blks,
                            const int16_t* d_slot_of_blk_qi,
                            const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
                            int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
-                           int32_t* d_miss_cnt, cudaStream_t s) {
+                           int32_t* d_miss_cnt, cudaStream_t s, int local_ring_keep) {
     k_tiered_try_resolve<<<1, 256, 0, s>>>(
         d_pos0, max_blks, d_slot_of_blk_qi, d_req_blk_list_qi, d_req_n_blks_qi,
-        d_slot_list_qi, d_slot_n_blks_qi, d_miss_cnt);
+        d_slot_list_qi, d_slot_n_blks_qi, d_miss_cnt, local_ring_keep);
+}
+
+__global__ void __launch_bounds__(256) k_tiered_scatter_kv_blocks(
+    const uint8_t* __restrict__ d_stage,
+    const int32_t* __restrict__ d_vics,
+    int n_blks,
+    uint8_t* __restrict__ d_k_cache,
+    uint8_t* __restrict__ d_v_cache,
+    size_t gpu_meta_off)
+{
+    constexpr size_t kQsBlkBytes   = 32768; // 64 * 2 * 256
+    constexpr size_t kMetaBlkBytes = 2048;  // 64 * 2 * 8 * 2
+    const int bi  = (int)blockIdx.x;
+    const int kv  = (int)blockIdx.y; // 0 = K, 1 = V
+    const int tid = (int)threadIdx.x;
+    if (bi >= n_blks) return;
+    const int vic = d_vics[bi];
+    const size_t stride_qs   = (size_t)n_blks * kQsBlkBytes;
+    const size_t stride_meta = (size_t)n_blks * kMetaBlkBytes;
+    const uint8_t* src_base  = d_stage + (kv ? (stride_qs + stride_meta) : 0);
+    const int4* src_qs       = reinterpret_cast<const int4*>(src_base + (size_t)bi * kQsBlkBytes);
+    const int4* src_meta     = reinterpret_cast<const int4*>(src_base + stride_qs + (size_t)bi * kMetaBlkBytes);
+    uint8_t* dst_kv          = kv ? d_v_cache : d_k_cache;
+    int4* dst_qs             = reinterpret_cast<int4*>(dst_kv + (size_t)vic * kQsBlkBytes);
+    int4* dst_meta           = reinterpret_cast<int4*>(dst_kv + gpu_meta_off + (size_t)vic * kMetaBlkBytes);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst_qs[i * 256 + tid] = __ldg(src_qs + i * 256 + tid);
+    }
+    if (tid < 128) {
+        dst_meta[tid] = __ldg(src_meta + tid);
+    }
+}
+
+void op_tiered_scatter_kv_blocks(const uint8_t* d_stage, const int32_t* d_vics, int n_blks,
+                                 void* d_k_cache, void* d_v_cache, size_t gpu_meta_off,
+                                 cudaStream_t s) {
+    if (n_blks <= 0) return;
+    k_tiered_scatter_kv_blocks<<<dim3(n_blks, 2), 256, 0, s>>>(
+        d_stage, d_vics, n_blks,
+        static_cast<uint8_t*>(d_k_cache), static_cast<uint8_t*>(d_v_cache), gpu_meta_off);
 }
 
 void op_taps_compact(float* d_taps_packed, const int32_t* d_keep, const int32_t* d_win_path,

@@ -110,14 +110,23 @@ public:
                               const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
                               int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
                               cudaStream_t compute_stream,
-                              int* out_misses = nullptr, int* out_hits = nullptr);
+                              int* out_misses = nullptr, int* out_hits = nullptr,
+                              int local_ring_keep = 32,
+                              void* d_gpu_stage = nullptr, size_t gpu_stage_bytes = 0,
+                              bool req_already_copied = false);
+
+    // v17 Pillar I: Enqueue D2H of req lists alongside miss_cnt BEFORE single sync for 1-sync Prefill Track II!
+    void enqueue_req_d2h(int qi, const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
+                         cudaStream_t compute_stream);
 
     // v11 Pillar 2C: Finish GPU L2 Hit Fast-Path check (syncs stream, returns immediately on 0 misses,
     // else runs miss-only resolve_decode_layer & syncs updated slot_of_blk_[qi] -> GPU L2 map!).
     bool finish_gpu_try_resolve(int qi, int pos0,
                                 const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
                                 int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
-                                cudaStream_t compute_stream);
+                                cudaStream_t compute_stream, int local_ring_keep = 32,
+                                void* d_gpu_stage = nullptr, size_t gpu_stage_bytes = 0,
+                                bool req_already_copied = false);
 
     // Batch 10-layer resolver (for profile / diagnostics)
     bool resolve_decode_page(int pos0,

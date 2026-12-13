@@ -195,7 +195,8 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
                                     float* d_attn_scratch, float* d_attn_out, QuantAct& act_4096,
                                     cudaStream_t s, int kv_qmode = 0,
                                     const int32_t* d_blk_list = nullptr,
-                                    const int32_t* d_n_blks = nullptr);
+                                    const int32_t* d_n_blks = nullptr,
+                                    int tiered_ring = 0);
 
 //    v10 Pillar 3A/3D: Tiered Host-RAM Q8_0 Streaming Exact & Block-Sparse Prefill FlashAttention!
 //    pass_mode: 0 = contiguous non-causal pool slots [slot_start .. slot_start+n_blks),
@@ -270,7 +271,12 @@ void op_tiered_try_resolve(const int32_t* d_pos0, int max_blks,
                            const int16_t* d_slot_of_blk_qi,
                            const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
                            int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
-                           int32_t* d_miss_cnt, cudaStream_t s);
+                           int32_t* d_miss_cnt, cudaStream_t s, int local_ring_keep = 32);
+
+//    v17 Pillar I: Single-Burst Coalesced GPU KV-Block Scatter (1 H2D DMA + 12us GDDR6 scatter vs 800 fragmented WDDM DMAs!)
+void op_tiered_scatter_kv_blocks(const uint8_t* d_stage, const int32_t* d_vics, int n_blks,
+                                 void* d_k_cache, void* d_v_cache, size_t gpu_meta_off,
+                                 cudaStream_t s);
 
 void op_taps_compact(float* d_taps_packed, const int32_t* d_keep, const int32_t* d_win_path,
                      int tap_w, cudaStream_t s);

@@ -1,4 +1,5 @@
 #include "tiered_kv.hpp"
+#include "qwen4_ops.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -423,14 +424,26 @@ bool TieredKvManager::stage_sparse_list_h2d(int qi, const int32_t* blks, int n_b
     return true;
 }
 
+void TieredKvManager::enqueue_req_d2h(int qi, const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
+                                      cudaStream_t compute_stream) {
+    if (!ready_ || qi < 0 || qi >= kNLayers) return;
+    const size_t l_off = (size_t)qi * kNKV * 512;
+    const size_t n_off = (size_t)qi * kNKV;
+    cudaMemcpyAsync(h_req_n_ + n_off,    d_req_n_blks_qi,   (size_t)kNKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, compute_stream);
+    cudaMemcpyAsync(h_req_blks_ + l_off, d_req_blk_list_qi, (size_t)kNKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream);
+}
+
 bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
                                            const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
                                            int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
                                            cudaStream_t compute_stream,
-                                           int* out_misses, int* out_hits) {
+                                           int* out_misses, int* out_hits,
+                                           int local_ring_keep,
+                                           void* d_gpu_stage, size_t gpu_stage_bytes,
+                                           bool req_already_copied) {
     if (!ready_ || qi < 0 || qi >= kNLayers) return false;
     const int full_blks = std::min(pos0 >> 6, max_blks_);
-    const int local_lo  = std::max(kSinkBlks, full_blks - 32);
+    const int local_lo  = std::max(kSinkBlks, full_blks - local_ring_keep);
 
     const size_t l_off = (size_t)qi * kNKV * 512;
     const size_t n_off = (size_t)qi * kNKV;
@@ -439,10 +452,12 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
     int32_t* h_sn = h_slot_n_ + n_off;
     int32_t* h_sb = h_slot_blks_ + l_off;
 
-    // 1. Copy THIS layer's Quest logical block lists [2][512] + counts [2] -> pinned host (4 KB, < 2 us!)
-    cudaMemcpyAsync(h_rn, d_req_n_blks_qi,   (size_t)kNKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, compute_stream);
-    cudaMemcpyAsync(h_rb, d_req_blk_list_qi, (size_t)kNKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream);
-    cudaStreamSynchronize(compute_stream);
+    // 1. Copy THIS layer's Quest logical block lists [2][512] + counts [2] -> pinned host (skipped if already synced!)
+    if (!req_already_copied) {
+        cudaMemcpyAsync(h_rn, d_req_n_blks_qi,   (size_t)kNKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, compute_stream);
+        cudaMemcpyAsync(h_rb, d_req_blk_list_qi, (size_t)kNKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream);
+        cudaStreamSynchronize(compute_stream);
+    }
 
     // Ensure any previous D2H flush is finished before reading back missed blocks!
     if (flush_pending_ || qi == 0) {
@@ -532,9 +547,50 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
         }
     }
 
-    // Coalesce consecutive GPU destination victim slots into pinned-staged burst DMAs!
-    // Eliminates 8,000+ WDDM API calls on cold start & achieves peak 13.24 GB/s even for pageable 360K-1M chunks!
-    if (n_miss_pairs > 0) {
+    // Coalesce miss transfers: if caller supplies a temporary GPU staging buffer (`d_gpu_stage`), pack ALL
+    // misses (even fragmented LRU victims!) into ONE single contiguous H2D DMA + 12us GPU scatter kernel!
+    constexpr size_t kBlkTotalBytes = 2 * (kQsBlkBytes + kMetaBlkBytes); // 69,632 B
+    const int gpu_batch_cap = (d_gpu_stage && gpu_stage_bytes >= kBlkTotalBytes + 2048)
+                                ? std::min(kChunkBlks - 1, (int)((gpu_stage_bytes - 2048) / kBlkTotalBytes))
+                                : 0;
+    if (n_miss_pairs > 0 && gpu_batch_cap >= 16) {
+        int mi = 0;
+        int stage_buf = 0;
+        uint8_t* dst_stage = static_cast<uint8_t*>(d_gpu_stage);
+        while (mi < n_miss_pairs) {
+            const int batch = std::min(gpu_batch_cap, n_miss_pairs - mi);
+            cudaEventSynchronize(ev_dma_[stage_buf]);
+            uint8_t* st = h_stage_[stage_buf];
+            const size_t qs_bytes   = (size_t)batch * kQsBlkBytes;
+            const size_t meta_bytes = (size_t)batch * kMetaBlkBytes;
+            uint8_t* d_kqs   = st;
+            uint8_t* d_kmeta = d_kqs   + qs_bytes;
+            uint8_t* d_vqs   = d_kmeta + meta_bytes;
+            uint8_t* d_vmeta = d_vqs   + qs_bytes;
+            int32_t* h_vics  = reinterpret_cast<int32_t*>(d_vmeta + meta_bytes);
+            for (int r = 0; r < batch; ++r) {
+                const int b = misses[mi + r].blk;
+                h_vics[r]   = misses[mi + r].vic;
+                const int c_idx = b >> 8;
+                const int c_off = b & 255;
+                HostChunk* hc = (c_idx >= 0 && c_idx < kMaxChunks) ? &chunks_[qi][c_idx] : nullptr;
+                if (!hc || !hc->ptr) continue;
+                std::memcpy(d_kqs   + (size_t)r * kQsBlkBytes,   hc->ptr + kOffKQs   + (size_t)c_off * kQsBlkBytes,   kQsBlkBytes);
+                std::memcpy(d_kmeta + (size_t)r * kMetaBlkBytes, hc->ptr + kOffKMeta + (size_t)c_off * kMetaBlkBytes, kMetaBlkBytes);
+                std::memcpy(d_vqs   + (size_t)r * kQsBlkBytes,   hc->ptr + kOffVQs   + (size_t)c_off * kQsBlkBytes,   kQsBlkBytes);
+                std::memcpy(d_vmeta + (size_t)r * kMetaBlkBytes, hc->ptr + kOffVMeta + (size_t)c_off * kMetaBlkBytes, kMetaBlkBytes);
+            }
+            const size_t vic_off   = 2 * (qs_bytes + meta_bytes);
+            const size_t tot_bytes = vic_off + (size_t)batch * sizeof(int32_t);
+            cudaMemcpyAsync(dst_stage, st, tot_bytes, cudaMemcpyHostToDevice, s_dma_);
+            op_tiered_scatter_kv_blocks(dst_stage, reinterpret_cast<const int32_t*>(dst_stage + vic_off),
+                                        batch, d_qsa_k_[qi], d_qsa_v_[qi], gpu_meta_off_, s_dma_);
+            record_dma_event(stage_buf);
+            stat_dma_bytes_ += 2 * (qs_bytes + meta_bytes);
+            stage_buf ^= 1;
+            mi += batch;
+        }
+    } else if (n_miss_pairs > 0) {
         std::sort(misses, misses + n_miss_pairs, [](const MissPair& a, const MissPair& b) { return a.vic < b.vic; });
         uint8_t* dk = static_cast<uint8_t*>(d_qsa_k_[qi]);
         uint8_t* dv = static_cast<uint8_t*>(d_qsa_v_[qi]);
@@ -611,13 +667,17 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
 bool TieredKvManager::finish_gpu_try_resolve(int qi, int pos0,
                                              const int32_t* d_req_blk_list_qi, const int32_t* d_req_n_blks_qi,
                                              int32_t* d_slot_list_qi, int32_t* d_slot_n_blks_qi,
-                                             cudaStream_t compute_stream) {
+                                             cudaStream_t compute_stream, int local_ring_keep,
+                                             void* d_gpu_stage, size_t gpu_stage_bytes,
+                                             bool req_already_copied) {
     cudaStreamSynchronize(compute_stream);
     if (*h_miss_cnt_ == 0) {
         return true; // 100% GPU L2 HIT! Zero 4KB D2H, zero CPU LRU, zero DMA, zero 4KB H2D!
     }
     return resolve_decode_layer(qi, pos0, d_req_blk_list_qi, d_req_n_blks_qi,
-                                d_slot_list_qi, d_slot_n_blks_qi, compute_stream);
+                                d_slot_list_qi, d_slot_n_blks_qi, compute_stream,
+                                nullptr, nullptr, local_ring_keep,
+                                d_gpu_stage, gpu_stage_bytes, req_already_copied);
 }
 
 bool TieredKvManager::resolve_decode_page(int pos0,

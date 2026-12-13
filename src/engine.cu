@@ -2236,16 +2236,32 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
                                        QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
             has_past = true;
         } else if (cfg_.pf_sparse_k > 0 && !warm_lru && past_blks > cfg_.pf_sparse_k + 34) {
-            // v16 Pillar IV (Track II): 3-Query Union (t=0, T/2, T-1) Multi-Query Block-Sparse Quest Prefill!
+            // v17 Pillar I (Track II): 640-Slot GPU Hot-LRU Miss-Only DMA + Single-Pass Unified IMMA+HMMA Prefill!
             // Final chunk (warm_lru=is_last_chunk) runs 100% Exact Track I streaming FlashAttention (+0.25s) for 100% Task A/B/C recall!
-            const int loc_lo = std::max(TieredKvManager::kSinkBlks, past_blks - safe_ring);
-            const int loc_n  = past_blks - loc_lo;
-            const int k_req  = std::min(cfg_.pf_sparse_k, 240);
-            int32_t* bl_qi   = d_qsa_blk_list_ + (size_t)qi * QSA_NKV * 512;
-            int32_t* nb_qi   = d_qsa_n_blks_   + (size_t)qi * QSA_NKV;
+            const int max_k_lru = std::max(32, (tiered_kv_.dist_cap() - 32) / 2);
+            const int k_req     = std::min({cfg_.pf_sparse_k, 240, max_k_lru});
+            int32_t* bl_qi      = d_qsa_blk_list_    + (size_t)qi * QSA_NKV * 512;
+            int32_t* nb_qi      = d_qsa_n_blks_      + (size_t)qi * QSA_NKV;
             op_qsa_sparse_select_multi_q(q_rot, tc, d_qsa_kmin_[qi], d_qsa_kmax_[qi], pos_ptr,
                                          d_qsa_sparse_scores_, bl_qi, nb_qi,
                                          k_req, QSA_NH, QSA_NKV, QSA_HD, st, k_req, false, cfg_.max_ctx);
+            if (tc % 24 == 0) {
+                int32_t* sl_qi = d_qsa_slot_list_   + (size_t)qi * QSA_NKV * 512;
+                int32_t* sn_qi = d_qsa_slot_n_blks_ + (size_t)qi * QSA_NKV;
+                op_tiered_try_resolve(pos_ptr, tiered_kv_.max_blks(), tiered_kv_.d_slot_of_blk(qi),
+                                      bl_qi, nb_qi, sl_qi, sn_qi, tiered_kv_.d_miss_cnt(), st, safe_ring);
+                cudaMemcpyAsync(tiered_kv_.h_miss_cnt(), tiered_kv_.d_miss_cnt(), sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                tiered_kv_.enqueue_req_d2h(qi, bl_qi, nb_qi, st);
+                const size_t scr_bytes = (size_t)std::max(pf_cap_T_, (pf_cap_T_ >= 256) ? 1024 : (pf_cap_T_ * 4)) * QSA_NH * (QSA_HD + 2) * sizeof(float);
+                tiered_kv_.finish_gpu_try_resolve(qi, sub_pos0, bl_qi, nb_qi, sl_qi, sn_qi, st, safe_ring,
+                                                  qsa_scr, scr_bytes, /*req_already_copied=*/true);
+                op_qsa_prefill_attn_gate_quant(q_rot, qkv_all, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr,
+                                               tc, pool_toks, QSA_NH, QSA_NKV, QSA_HD,
+                                               qsa_scr, qsa_out, out_act4096, st, 1, sl_qi, sn_qi, tring);
+                return;
+            }
+            const int loc_lo = std::max(TieredKvManager::kSinkBlks, past_blks - safe_ring);
+            const int loc_n  = past_blks - loc_lo;
             cudaMemcpyAsync(h_pf_sp_n_,    nb_qi, (size_t)QSA_NKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_pf_sp_blks_, bl_qi, (size_t)QSA_NKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
