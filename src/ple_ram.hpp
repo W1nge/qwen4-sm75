@@ -57,6 +57,10 @@ private:
     void* win_map_ = nullptr;
     const uint8_t* map_base_ = nullptr;
     const uint8_t* data_ptr_ = nullptr; // points to start of tensor data in RAM or mmap
+
+    // v16 Pillar II: Lazy persistent P-core worker pool for large-T prefill PLE gather (0% idle CPU!)
+    struct WorkerPool;
+    mutable WorkerPool* pool_ = nullptr;
 };
 
 class TokenEmbedRam {

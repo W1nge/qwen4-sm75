@@ -6,14 +6,101 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace q4sm75 {
 
-PleRamTable::~PleRamTable() { close(); }
+struct PleRamTable::WorkerPool {
+    static constexpr int kWorkers = 3; // 3 workers + calling thread = 4 P-cores!
+    std::vector<std::thread> threads;
+    std::mutex mtx;
+    std::condition_variable cv_go;
+    std::condition_variable cv_done;
+    uint64_t gen = 0;
+    int pending = 0;
+    bool stop = false;
+
+    const uint8_t* data_ptr = nullptr;
+    size_t row_bytes = 72;
+    int head_dim = 128;
+    const uint32_t* ids = nullptr;
+    float* out_f32 = nullptr;
+    int total = 0;
+
+    static void run_slice(const uint8_t* dp, size_t rb, int hd,
+                          const uint32_t* ids_p, float* out_p, int i0, int i1);
+
+    WorkerPool() {
+        threads.reserve(kWorkers);
+        for (int w = 0; w < kWorkers; ++w) {
+            threads.emplace_back([this, w]() {
+                uint64_t my_gen = 0;
+                while (true) {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv_go.wait(lk, [&]() { return stop || gen != my_gen; });
+                    if (stop) return;
+                    my_gen = gen;
+                    const uint8_t* dp = data_ptr;
+                    const size_t rb = row_bytes;
+                    const int hd = head_dim;
+                    const uint32_t* idp = ids;
+                    float* op = out_f32;
+                    const int tot = total;
+                    lk.unlock();
+
+                    const int npart = kWorkers + 1;
+                    const int s0 = (int)(((int64_t)tot * (w + 1)) / npart);
+                    const int s1 = (int)(((int64_t)tot * (w + 2)) / npart);
+                    if (s0 < s1) run_slice(dp, rb, hd, idp, op, s0, s1);
+
+                    lk.lock();
+                    if (--pending == 0) cv_done.notify_one();
+                }
+            });
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_go.notify_all();
+        for (auto& th : threads) if (th.joinable()) th.join();
+    }
+
+    void dispatch(const uint8_t* dp, size_t rb, int hd, const uint32_t* idp, float* op, int tot) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            data_ptr = dp;
+            row_bytes = rb;
+            head_dim = hd;
+            ids = idp;
+            out_f32 = op;
+            total = tot;
+            pending = kWorkers;
+            ++gen;
+        }
+        cv_go.notify_all();
+        const int npart = kWorkers + 1;
+        const int s1 = (int)((int64_t)tot / npart);
+        if (s1 > 0) run_slice(dp, rb, hd, idp, op, 0, s1);
+        std::unique_lock<std::mutex> lk(mtx);
+        cv_done.wait(lk, [&]() { return pending == 0; });
+    }
+};
+
+PleRamTable::~PleRamTable() {
+    close();
+    delete pool_;
+    pool_ = nullptr;
+}
 
 void PleRamTable::close() {
     if (ram_buf_) {
@@ -245,6 +332,28 @@ void PleRamTable::gather(const int32_t* tokens, int n_tokens, const int32_t prev
     gather_tree(tokens, nullptr, n_tokens, prev_ctx, out_f32);
 }
 
+void PleRamTable::WorkerPool::run_slice(const uint8_t* dp, size_t rb, int hd,
+                                        const uint32_t* ids_p, float* out_p, int i0, int i1) {
+    // v16 Pillar II: Rolling +12 lookahead prefetch keeps ~24 cache lines in flight without overflowing MSHR!
+    constexpr int kPrefDist = 12;
+    const int pre_end = std::min(i1, i0 + kPrefDist);
+    for (int i = i0; i < pre_end; ++i) {
+        const char* p = (const char*)(dp + (size_t)ids_p[i] * rb);
+        _mm_prefetch(p, _MM_HINT_T0);
+        _mm_prefetch(p + 64, _MM_HINT_T0);
+    }
+    for (int i = i0; i < i1; ++i) {
+        const int pi = i + kPrefDist;
+        if (pi < i1) {
+            const char* p = (const char*)(dp + (size_t)ids_p[pi] * rb);
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p + 64, _MM_HINT_T0);
+        }
+        const uint8_t* row = dp + (size_t)ids_p[i] * rb;
+        dequant_iq4nl_128_fast(row, out_p + (size_t)i * hd);
+    }
+}
+
 void PleRamTable::gather_tree(const int32_t* tokens, const int32_t* parent, int n_tokens,
                               const int32_t prev_ctx[2], float* out_f32) const {
     uint32_t row_ids[16 * 32]; // stack fast path for up to 32 tokens
@@ -256,16 +365,12 @@ void PleRamTable::gather_tree(const int32_t* tokens, const int32_t* parent, int 
     }
     hash_tokens_tree(tokens, parent, n_tokens, prev_ctx, ids);
 
-    // Issue software prefetches for all rows first (hides DDR4 70ns latency across 16 parallel misses!)
     const int total = n_tokens * 16;
-    for (int i = 0; i < total; ++i) {
-        const char* p = (const char*)(data_ptr_ + (size_t)ids[i] * row_bytes_);
-        _mm_prefetch(p, _MM_HINT_T0);
-        _mm_prefetch(p + 64, _MM_HINT_T0);
-    }
-    for (int i = 0; i < total; ++i) {
-        const uint8_t* row = data_ptr_ + (size_t)ids[i] * row_bytes_;
-        dequant_iq4nl_128_fast(row, out_f32 + (size_t)i * cfg_.head_dim);
+    if (n_tokens >= 64) {
+        if (!pool_) pool_ = new WorkerPool();
+        pool_->dispatch(data_ptr_, row_bytes_, cfg_.head_dim, ids, out_f32, total);
+    } else {
+        WorkerPool::run_slice(data_ptr_, row_bytes_, cfg_.head_dim, ids, out_f32, 0, total);
     }
 }
 

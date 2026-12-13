@@ -2925,11 +2925,11 @@ bool Qwen4Sm75Engine::verify_tree(const int32_t* draft_ids, const int32_t* paren
                                   int32_t* win_path_out, StepTiming* tm) {
     if (T < 2 || T > MAX_T) return false;
     CpuColdMoeEngine::StepGuard cpu_guard(cpu_moe_);
-    auto t0 = std::chrono::steady_clock::now();
     std::string err;
     if (cfg_.use_graphs && !graph_ver_[T]) {
         if (!ensure_graph_spec(T, err)) { std::fprintf(stderr, "Graph err: %s\n", err.c_str()); return false; }
     }
+    auto t0 = std::chrono::steady_clock::now();
 
     // 1. CPU RAM gather for all T tree nodes (~3-8 us!)
     embed_ram_.gather(draft_ids, T, h_x0_pin_);

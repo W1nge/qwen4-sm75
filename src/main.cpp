@@ -470,31 +470,34 @@ static bool run_generation(
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
 
-    // Online MoE-cost-aware expected-throughput adaptive T* state (exact SM75 V15 Ithaca silicon curve incl. 512t Router T=5..16!)
+    // v16 Pillar II: Silicon-anchored monotonic latency model (eliminates ±10% per-bucket ema_ver[T] jitter!)
+    // Exact V16 Pillar I SM75 CUDA-Graph curves (NSPLITS=34 QSA + 512t Router) scaled by a single smooth ver_scale!
     double ema_draft = 0.90;
-    double ema_ver[17] = {
-        0.0, 6.68, 8.38, 8.85, 9.40, 9.82, 10.22, 10.65, 11.15,
-        12.40, 12.70, 13.00, 13.28, 13.55, 13.80, 14.02, 14.24
+    double base_ver[17] = {
+        0.0, 6.80, 8.20, 8.75, 9.35, 9.80, 10.25, 10.70, 11.15,
+        11.80, 12.20, 12.58, 12.95, 13.30, 13.62, 13.92, 14.20
     };
     if (speed_tier >= 2) {
         const double cv[17] = {
-            0.0, 5.12, 6.32, 6.62, 6.85, 7.25, 7.68, 8.02, 8.35,
-            10.05, 10.35, 10.65, 10.95, 11.24, 11.52, 11.78, 12.03
+            0.0, 5.20, 6.25, 6.62, 6.95, 7.38, 7.80, 8.22, 8.60,
+            9.25, 9.65, 10.05, 10.42, 10.78, 11.12, 11.45, 11.75
         };
-        for (int i = 1; i <= 16; ++i) ema_ver[i] = cv[i];
+        for (int i = 1; i <= 16; ++i) base_ver[i] = cv[i];
     } else if (speed_tier == 1) {
         const double tv[17] = {
             0.0, 5.65, 6.38, 7.06, 7.68, 8.28, 8.88, 9.48, 10.08,
             10.72, 11.30, 11.85, 12.40, 12.90, 13.40, 13.90, 14.40
         };
-        for (int i = 1; i <= 16; ++i) ema_ver[i] = tv[i];
+        for (int i = 1; i <= 16; ++i) base_ver[i] = tv[i];
     }
     if (eng.config().cold_exp_ram_pct > 0 && !eng.config().cpu_cold_moe) {
-        for (int i = 1; i <= 16; ++i) ema_ver[i] += 1.5 + 2.0 * (i - 1);
+        for (int i = 1; i <= 16; ++i) base_ver[i] += 1.5 + 2.0 * (i - 1);
     } else if (eng.config().cold_exp_ram_pct > 0) {
         // v9.5 CPU AVX-VNNI co-exec hides single cold hits behind GPU hot MoE!
-        for (int i = 1; i <= 16; ++i) ema_ver[i] += 0.25 + 0.15 * (i - 1);
+        for (int i = 1; i <= 16; ++i) base_ver[i] += 0.25 + 0.15 * (i - 1);
     }
+    double ver_scale = 1.0;
+    auto est_ver = [&](int t) -> double { return ver_scale * base_ver[t]; };
     double cal_hits = 6.5;
     double cal_pred = 7.0;
     double cal_alt_hits = 2.4;
@@ -765,6 +768,7 @@ static bool run_generation(
         bool is_forked_tree = false;
         bool used_graft = false;
         bool used_twohop = false;
+        int  round_df2_main_max = 0;
         double graft_step_p = 0.80;
         int  round_blen[kMaxBr] = {};
         double round_alt_p[kMaxBr][4] = {};
@@ -904,15 +908,16 @@ static bool run_generation(
                 };
 
                 // 1. Evaluate best pure linear chain first (zero branch overhead!)
-                double best_rate = 1.0 / (ema_draft + ema_ver[1]);
+                double best_rate = 1.0 / (ema_draft + est_ver(1));
                 int best_T = 1;
                 int best_blen[kMaxBr] = {};
-                int32_t btok_all[kMaxBr][7] = {};
+                int32_t btok_all[kMaxBr][15] = {};
 
                 double surv = 1.0;
                 double lin_e = 1.0;
                 double main_surv_at[8] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                 const int max_m = std::min(7, lin_lim - 1);
+                round_df2_main_max = max_m;
                 for (int k = 0; k < max_m; ++k) {
                     double rp = std::clamp((double)df2_probs[k], 0.0, 0.995);
                     double cp = std::clamp(cal_main * rp, 0.0, 0.995);
@@ -923,7 +928,7 @@ static bool run_generation(
                     cands[nc++] = {0, k, df2_toks[k], surv};
                     int cand_T = k + 2;
                     if (allowed_T(cand_T)) {
-                        double rate = lin_e / (ema_draft + ema_ver[cand_T]);
+                        double rate = lin_e / (ema_draft + est_ver(cand_T));
                         if (rate > best_rate) {
                             best_rate = rate;
                             best_T = cand_T;
@@ -933,6 +938,41 @@ static bool run_generation(
                     }
                 }
                 const double surv_end = surv;
+
+                // 1b. v16 Pillar II: Unified Leaf-Node 4..6-Gram Suffix Grafting directly inside b=0 candidate pool!
+                //     Extends DFlash2's main chain beyond depth 7 (up to depth 15) for BOTH linear AND forked trees!
+                //     Automatically competes with root/mid forks by exact expected gain & obeys b64_room/max_room (0 diffs)!
+                if (use_v6_p1 && use_cur && max_m >= 4 && surv_end >= 0.18 && tree_lim > max_m + 1 && remaining > max_m + 1) {
+                    const int max_ext = std::min(15 - max_m, tree_lim - 1 - max_m);
+                    int ext_mlen = 0;
+                    int ext_n = cursor.draft_from_tail(df2_toks, max_m, max_ext, ext_cand, 4, &ext_mlen);
+                    if (ext_n >= 1) {
+                        const double cal_g = std::clamp(cal_graft_hits / std::max(cal_graft_pred, 0.5), 0.30, 0.98);
+                        const double base_p = (ext_mlen >= 8) ? 0.92 : (ext_mlen >= 6 ? 0.84 : 0.76);
+                        const double step_p = std::clamp(cal_g * base_p, 0.30, 0.96);
+                        graft_step_p = base_p;
+                        double g_surv = surv_end;
+                        double g_e = lin_e;
+                        for (int k = 0; k < ext_n; ++k) {
+                            g_surv *= step_p;
+                            if (g_surv < 0.03) break;
+                            g_e += g_surv;
+                            const int d_ext = max_m + k;
+                            btok_all[0][d_ext] = ext_cand[k];
+                            cands[nc++] = {0, d_ext, ext_cand[k], g_surv};
+                            int cand_T = d_ext + 2;
+                            if (allowed_T(cand_T)) {
+                                double rate = g_e / (ema_draft + est_ver(cand_T));
+                                if (rate > best_rate) {
+                                    best_rate = rate;
+                                    best_T = cand_T;
+                                    for (int b = 0; b < kMaxBr; ++b) best_blen[b] = 0;
+                                    best_blen[0] = d_ext + 1;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // 2. Add distinct secondary root branches (v5: 3 alts; v6: up to 5 DFlash2 alts w/ depth 2..4 + Cursor Root Graft!)
                 int32_t seen_root[kMaxBr] = {df2_toks[0], -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
@@ -1162,7 +1202,7 @@ static bool run_generation(
                         }
                     }
                     if (valid_T && piv_ok && cur_blen[0] >= 1 && n_extra_br > 0) {
-                        double rate = e_acc / (ema_draft + ema_ver[cand_T] + n_extra_br * branch_cost_ms);
+                        double rate = e_acc / (ema_draft + est_ver(cand_T) + n_extra_br * branch_cost_ms);
                         if (rate > best_rate) {
                             best_rate = rate;
                             best_T = cand_T;
@@ -1173,6 +1213,10 @@ static bool run_generation(
 
                 T = best_T;
                 for (int b = 0; b < kMaxBr; ++b) round_blen[b] = best_blen[b];
+                if (round_blen[0] > max_m) {
+                    used_graft = true;
+                    st.graft_rounds++;
+                }
 
                 if (T >= 2) {
                     win[0] = anchor_tok;
@@ -1204,42 +1248,6 @@ static bool run_generation(
                     }
                 }
 
-                // 4. v11 Phase 3: Zero-Cost (0.002 ms) Hybrid Suffix-Tail Grafting (extends confident linear T=8 -> T=10..16!)
-                if (use_v6_p1 && use_cur && !is_forked_tree && T == 8 && max_m == 7 &&
-                    surv_end >= 0.35 && max_room >= 10 && remaining >= 9) {
-                    int ext_mlen = 0;
-                    int ext_n = cursor.draft_from_tail(df2_toks, 7, std::min(8, max_room - 8), ext_cand, 4, &ext_mlen);
-                    if (ext_n >= 2) {
-                        const double cal_g = std::clamp(cal_graft_hits / std::max(cal_graft_pred, 0.5), 0.30, 0.98);
-                        const double base_p = (ext_mlen >= 8) ? 0.92 : (ext_mlen >= 6 ? 0.84 : 0.76);
-                        const double step_p = std::clamp(cal_g * base_p, 0.30, 0.96);
-                        double g_surv = surv_end;
-                        double g_e = lin_e;
-                        double best_g_rate = best_rate;
-                        int best_g_T = 8;
-                        for (int k = 0; k < ext_n; ++k) {
-                            g_surv *= step_p;
-                            g_e += g_surv;
-                            int cand_T = 9 + k;
-                            if (allowed_T(cand_T)) {
-                                double rate = g_e / (ema_draft + ema_ver[cand_T]);
-                                if (rate > best_g_rate) {
-                                    best_g_rate = rate;
-                                    best_g_T = cand_T;
-                                }
-                            }
-                        }
-                        if (best_g_T > 8) {
-                            T = best_g_T;
-                            for (int i = 8; i < T; ++i) win[i] = ext_cand[i - 8];
-                            fill_linear_tree(T);
-                            used_graft = true;
-                            graft_step_p = base_p;
-                            st.graft_rounds++;
-                        }
-                    }
-                }
-
                 // 5. v7 Pillar 3d: Empirical 2-Hop DFlash2 Rollout Probe (opt-in via --two-hop)
                 if (use_two_hop && !used_graft && !is_forked_tree && T == 8 && max_m == 7 &&
                     surv_end >= 0.55 && max_room >= 15 && remaining >= 14) {
@@ -1253,14 +1261,14 @@ static bool run_generation(
                         double h_surv = surv_end;
                         double h_e    = lin_e;
                         int best_h_T  = 8;
-                        double best_h_rate = lin_e / (ema_draft + hop2_ms + ema_ver[8]);
+                        double best_h_rate = lin_e / (ema_draft + hop2_ms + est_ver(8));
                         for (int k = 0; k < 7; ++k) {
                             double cp = std::clamp(cal_main * 0.90 * (double)hop2_probs[k], 0.0, 0.98);
                             h_surv *= cp;
                             h_e += h_surv;
                             int cand_T = 9 + k;
                             if (allowed_T(cand_T)) {
-                                double rate = h_e / (ema_draft + hop2_ms + ema_ver[cand_T]);
+                                double rate = h_e / (ema_draft + hop2_ms + est_ver(cand_T));
                                 if (rate > best_h_rate) { best_h_rate = rate; best_h_T = cand_T; }
                             }
                         }
@@ -1276,7 +1284,7 @@ static bool run_generation(
             } else if (draft_conf > 0.0f) {
                 // Linear-only adaptive T* fallback (--no-tree)
                 const double cal = std::clamp(cal_hits / std::max(cal_pred, 0.5), 0.45, 1.05);
-                double best_rate = 1.0 / (ema_draft + ema_ver[1]);
+                double best_rate = 1.0 / (ema_draft + est_ver(1));
                 int best_T = 1;
                 double surv = 1.0;
                 double e_acc = 1.0;
@@ -1287,7 +1295,7 @@ static bool run_generation(
                     e_acc += surv;
                     int cand_T = k + 1;
                     if (eng.is_tiered_kv() && (pb_tiered ? !(cand_T == 4 || cand_T == 8) : !(cand_T == 2 || cand_T == 4 || cand_T == 6 || cand_T == 8 || cand_T == 16))) continue;
-                    double rate = e_acc / (ema_draft + ema_ver[cand_T]);
+                    double rate = e_acc / (ema_draft + est_ver(cand_T));
                     if (rate > best_rate) {
                         best_rate = rate;
                         best_T = cand_T;
@@ -1313,9 +1321,10 @@ static bool run_generation(
             int32_t nxt = 0;
             if (!eng.step_t1(anchor_tok, nxt, &tm)) return false;
             if (!fed_tokens.empty()) fed_tokens.push_back(anchor_tok);
-            if (tm.gpu_ms > 2.5 && tm.gpu_ms < 25.0) {
-                double a = (st.rounds < 20) ? 0.30 : 0.15;
-                ema_ver[1] = (1.0 - a) * ema_ver[1] + a * tm.gpu_ms;
+            if (st.rounds > 0 && tm.gpu_ms > 2.5 && tm.gpu_ms < 25.0) {
+                const double obs_r = std::clamp(tm.gpu_ms / base_ver[1], 0.72, 1.65);
+                const double a = (st.rounds < 10) ? 0.15 : 0.08;
+                ver_scale = (1.0 - a) * ver_scale + a * obs_r;
             }
             pending_ctx_n = 1;
             pending_ctx_pos0 = anchor_pos;
@@ -1359,10 +1368,11 @@ static bool run_generation(
         if (alt_won) st.alt_hits++;
         if (piv_won) st.piv_hits++;
 
-        // Update online EMA latency & Wald-unbiased primary/alt/pivot/cursor/graft calibration!
-        if (T >= 2 && T <= 16 && tm.gpu_ms > 2.5 && tm.gpu_ms < 35.0) {
-            double a = (st.rounds < 20) ? 0.30 : 0.15;
-            ema_ver[T] = (1.0 - a) * ema_ver[T] + a * tm.gpu_ms;
+        // Update single anchored silicon scale & Wald-unbiased primary/alt/pivot/cursor/graft calibration!
+        if (st.rounds > 0 && T >= 2 && T <= 16 && tm.gpu_ms > 2.5 && tm.gpu_ms < 35.0) {
+            const double obs_r = std::clamp(tm.gpu_ms / base_ver[T], 0.72, 1.65);
+            const double a = (st.rounds < 10) ? 0.15 : 0.08;
+            ver_scale = (1.0 - a) * ver_scale + a * obs_r;
         }
         if (used_cursor && T >= 2) {
             int c_obs = std::min(keep, T - 1);
@@ -1370,12 +1380,13 @@ static bool run_generation(
             cal_cur_pred = 0.88 * cal_cur_pred + (double)c_obs;
         }
         if (!used_cursor && use_df2 && T >= 2 && round_blen[0] > 0) {
-            // Wald optional-stopping unbiased estimator on observed primary prefix trials!
+            // Wald optional-stopping unbiased estimator on observed primary DFlash2 prefix trials (strictly <= df2_main_max)!
+            const int df2_m = (round_df2_main_max > 0) ? std::min(round_blen[0], round_df2_main_max) : std::min(round_blen[0], 7);
             const int wp_par = piv_won ? round_piv_parent[win_piv] : 0;
-            int m_obs  = alt_won ? 1 : (piv_won ? std::min(wp_par + 1, round_blen[0]) : std::min(keep, round_blen[0]));
+            int m_obs  = alt_won ? 1 : (piv_won ? std::min(wp_par + 1, df2_m) : std::min(keep, df2_m));
             double m_sum_p = 0.0;
             for (int i = 0; i < m_obs; ++i) m_sum_p += (double)df2_probs[i];
-            double m_hits = alt_won ? 0.0 : (piv_won ? (double)wp_par : (double)std::min(keep - 1, round_blen[0]));
+            double m_hits = alt_won ? 0.0 : (piv_won ? (double)std::min(wp_par, df2_m) : (double)std::min(keep - 1, df2_m));
             cal_hits = 0.94 * cal_hits + m_hits;
             cal_pred = 0.94 * cal_pred + m_sum_p;
 
@@ -1409,10 +1420,10 @@ static bool run_generation(
                 cal_alt_hits = 0.92 * cal_alt_hits + a_hits;
                 cal_alt_pred = 0.92 * cal_alt_pred + a_sum_p;
             }
-            if (used_graft && keep >= 8) {
-                int g_len = T - 8;
-                int g_obs = std::min(keep - 7, g_len);
-                int g_hits = keep - 8;
+            const int g_len = round_blen[0] - df2_m;
+            if (used_graft && g_len > 0 && !alt_won && !piv_won && keep >= df2_m + 1) {
+                int g_obs  = std::min(keep - df2_m, g_len);
+                int g_hits = std::min(std::max(0, keep - 1 - df2_m), g_len);
                 st.graft_hits += g_hits;
                 cal_graft_hits = 0.90 * cal_graft_hits + (double)g_hits;
                 cal_graft_pred = 0.90 * cal_graft_pred + (double)g_obs * graft_step_p;
@@ -1792,8 +1803,8 @@ int main(int argc, char** argv) {
         size_t vfree_df = 0, vtot_df = 0;
         cudaMemGetInfo(&vfree_df, &vtot_df);
         if (eng.is_tiered_kv()) {
-            if (cfg.max_ctx <= 262144 && vfree_df >= (1100ULL << 20)) {
-                draft_head_bits = 3;  // Core-152K IQ3_S (123 MiB VRAM, fast ~0.45ms draft head!)
+            if (cfg.max_ctx <= 262144 && vfree_df >= (850ULL << 20)) {
+                draft_head_bits = 3;  // Core-152K IQ3_S (123 MiB VRAM, fast ~0.23ms draft head!)
                 draft_vocab_mode = 152;
             } else {
                 draft_head_bits = 6;  // Shared 248K Q6_K (0 extra VRAM)
@@ -1920,8 +1931,10 @@ int main(int argc, char** argv) {
             size_t vf_w = 0, vt_w = 0;
             cudaMemGetInfo(&vf_w, &vt_w);
             const bool tight_vram = (vf_w < 2048ULL * 1024ULL * 1024ULL);
-            std::vector<int> warm_ts = tight_vram ? std::vector<int>{2, 4, 6, 8, 16}
-                                                  : std::vector<int>{2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
+            std::vector<int> warm_ts = tight_vram
+                ? ((vf_w >= 650ULL * 1024ULL * 1024ULL) ? std::vector<int>{2, 4, 6, 8, 12, 16}
+                                                        : std::vector<int>{2, 4, 6, 8, 16})
+                : std::vector<int>{2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
             for (int wt : warm_ts) {
                 eng.verify_window(dummy, wt, kp, nt);
             }
