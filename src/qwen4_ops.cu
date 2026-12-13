@@ -1387,7 +1387,7 @@ __global__ void __launch_bounds__(128) k_gdn_prefill_norm_quant(
         }
     }
 
-    __shared__ float sm_wss[640][4];
+    __shared__ float sm_wss[832][4];
     constexpr float kInvSqrt128 = 0.08838834764831844f;
 
     for (int t = 0; t < T; ++t) {

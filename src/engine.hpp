@@ -259,8 +259,8 @@ private:
     static constexpr int QSA_ROT = 64;
     static constexpr float ROPE_THETA = 10000000.0f;
     static constexpr int MAX_T = 16;
-    static constexpr int PREFILL_T = 1088;     // v13: 68 SMs x 16 = 1088 (17x64 -> exact 2.000 QSA waves on TU102!)
-    static constexpr int PREFILL_SUB_T = 576;  // 576 + 512 = 1088 (optimal GDN_proj tile & -19 MiB VRAM!)
+    static constexpr int PREFILL_T = 1088;     // v13: 68 SMs x 16 = 1088 (default chunk 816 = exact 1.000 NW=12 QSA wave!)
+    static constexpr int PREFILL_SUB_T = 816;  // v15 Canto VIII: Single-pass 816t GDN & PLE (2x less GDN weight reads, -120 launches!)
 
     EngineConfig cfg_;
     PleRamTable ple_ram_;
@@ -395,6 +395,7 @@ private:
 
     // v8 Pillar 1: Lazy large-chunk prefill slab (256t or auto-128t fallback) + double-buffered async PLE + Prefill Graph!
     int      pf_cap_T_         = 0;
+    int      pf_sub_T_         = PREFILL_SUB_T;
     uint8_t* d_pf_slab_        = nullptr;
     float*   h_pf_x0_pin_[2]   = {}; // [2][pf_cap_T_, D]
     float*   h_pf_ple_pin_[2]  = {}; // [2][pf_cap_T_, D]

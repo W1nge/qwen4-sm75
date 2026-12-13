@@ -249,10 +249,15 @@ void moe_grouped_dn_q4k(const uint8_t* d_layer_dn_slab, size_t exp_dn_stride,
 void sm75_prefill_matmul(const Sm75Matrix& W, const QuantAct& act, const float* d_x_f32,
                          float* d_y, int T, cudaStream_t stream);
 
-// v10 Pillar 1B: Fused Prefill HC_up (8192x256) + HC_mix (FP16 xn!) + Q8_1 Quant (deletes 1.34 GB pf_hc_gate_ + 80 launches!)
+// v10 Pillar 1B / v15 Canto VIII: Fused Prefill HC_up (8192x256) + HC_mix (FP16 xn!) + Q8_1 Quant (215.2 TOPS IMMA.8816!)
 void hc_up_mix_quant_prefill_f16xn_sm75(const Sm75Matrix& W_up, const QuantAct& act_lr,
                                         const half* d_xn_h, float* d_mixed, QuantAct* act_d_opt,
                                         int T, int D, int HC, cudaStream_t stream, bool fwht_d = false);
+
+// v15 Canto VIII: Fused Prefill HC_down_inj (260x8192) + 0.25*SiLU + Q8_1 Quant + inj write (130 CTAs = 1.91 waves, 0 pf_down_inj_ I/O!)
+void hc_down_silu_quant_prefill_imma_sm75(const Sm75Matrix& W_down, const QuantAct& act_hd,
+                                          float* d_inj_opt, QuantAct& act_lr,
+                                          int T, cudaStream_t stream);
 
 void router_topk_prefill_sm75(const Sm75Matrix& W_router_sh, const float* d_mixed,
                               float* d_rlogits, int32_t* d_topk_ids, float* d_topk_w, float* d_sh_gate,

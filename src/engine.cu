@@ -1923,8 +1923,9 @@ bool Qwen4Sm75Engine::ensure_graph_spec(int T, std::string& err) {
 
 bool Qwen4Sm75Engine::ensure_prefill_slab() {
     if (d_pf_slab_) return true;
-    auto layout_pf = [&](AllocCursor& c, int cap_T, bool alias_taps) {
-        const int sub_T = std::min(cap_T, PREFILL_SUB_T);
+    auto layout_pf = [&](AllocCursor& c, int cap_T, bool alias_taps, int gdn_sub_T) {
+        const int sub_T     = std::min(cap_T, gdn_sub_T);
+        const int ple_sub_T = std::min(sub_T, 408);
         // Keep pf_x0_ and pf_ple_emb_ strictly contiguous so pf_taps_packed_ can alias them if VRAM is tight!
         pf_x0_          = c.take<float>((size_t)cap_T * D);
         pf_ple_emb_     = c.take<float>((size_t)cap_T * D);
@@ -1961,9 +1962,9 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
         }
         {
             AllocCursor u{union_base, c.base};
-            pf_ple_kv_    = u.take<float>((size_t)sub_T * (HD + D));
-            pf_ple_gated_ = u.take<float>((size_t)sub_T * HD);
-            pf_ple_normg_ = u.take<float>((size_t)sub_T * HD);
+            pf_ple_kv_    = u.take<float>((size_t)ple_sub_T * (HD + D));
+            pf_ple_gated_ = u.take<float>((size_t)ple_sub_T * HD);
+            pf_ple_normg_ = u.take<float>((size_t)ple_sub_T * HD);
             if (u.pos > union_end) union_end = u.pos;
         }
         {
@@ -1971,17 +1972,28 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             const int max_ch = (sub_T + 63) / 64;
             pf_gdn_ab_    = u.take<float>((size_t)cap_T * 2 * GDN_HV);
             pf_gdn_qkvz_  = u.take<float>((size_t)sub_T * 12288);
+            const size_t qkv_off = align256(u.pos);
             pf_gdn_qkv_   = u.take<float>((size_t)sub_T * HD);
             pf_gdn_gate_  = u.take<float>((size_t)sub_T * GDN_HV);
             pf_gdn_beta_  = u.take<float>((size_t)sub_T * GDN_HV);
             pf_gdn_y_     = u.take<float>((size_t)sub_T * 4096);
             pf_gdn_ss_    = u.take<float>((size_t)GDN_HV * sub_T * 8);
-            pf_block_out_ = u.take<float>((size_t)sub_T * D);
-            alloc_qa_in(u, pf_act_4096_, sub_T, 4096);
+            // v15 Canto VIII: pf_block_out_ is written in gdn_out AFTER pf_gdn_qkv_ is dead (saves 6.4 MiB!)
+            {
+                AllocCursor ub{qkv_off, c.base};
+                pf_block_out_ = ub.take<float>((size_t)sub_T * D);
+            }
+            // v15 Canto VIII: pf_act_4096_ is written in k_gdn_wy_norm_quant AFTER pf_wy_ is dead (saves 3.8 MiB!)
+            const size_t wy_off = align256(u.pos);
             pf_wy_.W      = u.take<half>((size_t)GDN_HV * max_ch * 64 * 128);
             pf_wy_.U0     = u.take<half>((size_t)GDN_HV * max_ch * 64 * 128);
             pf_wy_.L      = u.take<half>((size_t)GDN_HV * max_ch * 64 * 64);
             pf_wy_.sc     = u.take<float>((size_t)GDN_HV * max_ch * 128);
+            {
+                AllocCursor ua{wy_off, c.base};
+                alloc_qa_in(ua, pf_act_4096_, sub_T, 4096);
+                if (ua.pos > u.pos) u.pos = ua.pos;
+            }
             if (u.pos > union_end) union_end = u.pos;
         }
         {
@@ -2030,21 +2042,29 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
     int req_T = std::min(PREFILL_T, std::max(MAX_T, cfg_.prefill_chunk));
     if (cpu_moe_.ready()) req_T = std::min(req_T, CpuMoeMailbox::kMaxT);
     int chosen_T = 0;
+    int chosen_sub_T = PREFILL_SUB_T;
     bool chosen_alias = false;
     AllocCursor c1;
-    // Prefer full-width pf_taps_packed_ (zero chunk-splitting, 0-diff parity & max 4K PP!), alias only if VRAM tight!
+    // Prefer full-width pf_taps_packed_ + single-pass 816t GDN; gracefully step to sub_T=408 (127 MiB!) BEFORE dropping from 816 -> 512!
     for (int cand : {req_T, 816, 512, 256, 128}) {
         if (cand > req_T || cand <= MAX_T) continue;
-        // If 11-seg Tiered graphs are already pre-captured during serve warmup, 288 MiB post-slab headroom is ample!
+        // If 11-seg Tiered graphs are already pre-captured during serve warmup, 264 MiB post-slab headroom leaves ~160+ MiB after Prefill Graphs!
         const bool segs_pre = graph_ver_seg_ready_[8] && graph_t1_seg_ready_;
         size_t guard = (cand >= 1024) ? ((segs_pre ? 288ULL : 384ULL) << 20)
-                     : ((cand >= 512) ? (320ULL << 20)
+                     : ((cand >= 512) ? ((segs_pre ? 264ULL : 320ULL) << 20)
                      : ((cand >= 256) ? (288ULL << 20) : (224ULL << 20)));
-        for (bool al : {false, true}) {
-            if (al && cand < 512) continue;
-            AllocCursor ct;
-            layout_pf(ct, cand, al);
-            if (vfree >= ct.pos + guard) { chosen_T = cand; chosen_alias = al; c1 = ct; break; }
+        const int sub_cands[2] = { std::min(cand, PREFILL_SUB_T), std::min(cand, 408) };
+        for (int si = 0; si < 2 && chosen_T == 0; ++si) {
+            if (si > 0 && sub_cands[si] == sub_cands[0]) continue;
+            for (bool al : {false, true}) {
+                if (al && cand < 512) continue;
+                AllocCursor ct;
+                layout_pf(ct, cand, al, sub_cands[si]);
+                if (vfree >= ct.pos + guard) {
+                    chosen_T = cand; chosen_sub_T = sub_cands[si]; chosen_alias = al; c1 = ct;
+                    break;
+                }
+            }
         }
         if (chosen_T > 0) break;
     }
@@ -2058,8 +2078,9 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
         return false;
     }
     pf_cap_T_ = chosen_T;
+    pf_sub_T_ = chosen_sub_T;
     AllocCursor c2{0, d_pf_slab_};
-    layout_pf(c2, pf_cap_T_, chosen_alias);
+    layout_pf(c2, pf_cap_T_, chosen_alias, pf_sub_T_);
 
     bool pin_ok = (cudaHostAlloc(&h_pf_pos0_pin_, 8 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
     for (int i = 0; i < 2 && pin_ok; ++i) {
@@ -2078,8 +2099,8 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
         pf_cap_T_ = 0;
         return false;
     }
-    std::fprintf(stderr, "[qwen4-sm75] Allocated v11 Phase 1 Prefill-%d slab (taps_cap=%d): %.1f MiB VRAM (free=%.2f GiB)\n",
-                 pf_cap_T_, pf_taps_cap_, c1.pos / 1048576.0, (vfree - c1.pos) / 1073741824.0);
+    std::fprintf(stderr, "[qwen4-sm75] Allocated v11 Phase 1 Prefill-%d slab (sub_T=%d, taps_cap=%d): %.1f MiB VRAM (free=%.2f GiB)\n",
+                 pf_cap_T_, pf_sub_T_, pf_taps_cap_, c1.pos / 1048576.0, (vfree - c1.pos) / 1073741824.0);
     return true;
 }
 
@@ -2362,8 +2383,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
             op_hc_norm_quant_f16xn(pf_R_, hc.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, st);
         }
         hc_norm_done = false;
-        sm75_prefill_matmul(hc.down_inj, pf_act_hd_, nullptr, pf_down_inj_, T, st);
-        op_hc_down_silu_quant(pf_down_inj_, has_inj ? pf_inj_ : nullptr, has_inj, pf_act_lr_, T, LR, HC, 1, st);
+        hc_down_silu_quant_prefill_imma_sm75(hc.down_inj, pf_act_hd_, has_inj ? pf_inj_ : nullptr, pf_act_lr_, T, st);
         hc_up_mix_quant_prefill_f16xn_sm75(hc.up, pf_act_lr_, pf_xn_h_, pf_mixed_, quant_mixed ? &pf_act_d_ : nullptr, T, D, HC, st, fwht_d);
     };
 
@@ -2403,8 +2423,9 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         }
         if (!is_seg_resume_qsa) {
             if (l == 1 && !cfg_.ple_gguf.empty()) {
-                for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
-                    const int tc = std::min(PREFILL_SUB_T, T - t0);
+                const int ple_sub = std::min(pf_sub_T_, 408);
+                for (int t0 = 0; t0 < T; t0 += ple_sub) {
+                    const int tc = std::min(ple_sub, T - t0);
                     sm75_prefill_matmul(ple_w_.kv_proj, pf_act_d_, pf_ple_emb_ + (size_t)t0 * D, pf_ple_kv_, tc, st);
                     op_ple_postops(pf_ple_kv_, pf_R_ + (size_t)t0 * HD, ple_w_.d_norm_key, ple_w_.d_norm_query, ple_w_.d_norm_conv,
                                    ple_w_.d_conv_w, d_ple_hist_, pf_ple_gated_, pf_ple_normg_,
@@ -2430,8 +2451,8 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
                 sm75_prefill_matmul(lw.gdn_ab, pf_act_d_, pf_mixed_, pf_gdn_ab_, T, st);
                 ab_pre = pf_gdn_ab_;
             }
-            for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
-                const int tc = std::min(PREFILL_SUB_T, T - t0);
+            for (int t0 = 0; t0 < T; t0 += pf_sub_T_) {
+                const int tc = std::min(pf_sub_T_, T - t0);
                 QuantAct sub_d  = slice_qa(pf_act_d_,  t0, tc);
                 QuantAct sub_hd = slice_qa(pf_act_hd_, t0, tc);
                 sm75_prefill_matmul(lw.gdn_qkvz, sub_d, nullptr, pf_gdn_qkvz_, tc, st);
@@ -3202,8 +3223,9 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         }
         if (l == 1 && !cfg_.ple_gguf.empty()) {
             timed(t_ple, [&]() {
-                for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
-                    const int tc = std::min(PREFILL_SUB_T, T - t0);
+                const int ple_sub = std::min(pf_sub_T_, 408);
+                for (int t0 = 0; t0 < T; t0 += ple_sub) {
+                    const int tc = std::min(ple_sub, T - t0);
                     sm75_prefill_matmul(ple_w_.kv_proj, pf_act_d_, pf_ple_emb_ + (size_t)t0 * D, pf_ple_kv_, tc, s_);
                     op_ple_postops(pf_ple_kv_, pf_R_ + (size_t)t0 * HD, ple_w_.d_norm_key, ple_w_.d_norm_query, ple_w_.d_norm_conv,
                                    ple_w_.d_conv_w, d_ple_hist_, pf_ple_gated_, pf_ple_normg_, tc, D, HC, EPS, true, s_);
@@ -3213,8 +3235,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         }
         timed(t_hc, [&]() {
             if (!hc_norm_done) op_hc_norm_quant_f16xn(pf_R_, lw.hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, s_);
-            sm75_prefill_matmul(lw.hc_attn.down_inj, pf_act_hd_, nullptr, pf_down_inj_, T, s_);
-            op_hc_down_silu_quant(pf_down_inj_, pf_inj_, true, pf_act_lr_, T, LR, HC, 1, s_);
+            hc_down_silu_quant_prefill_imma_sm75(lw.hc_attn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
             hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_);
         });
         hc_norm_done = false;
@@ -3225,8 +3246,8 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 timed(t_gdn_pre, [&]() { sm75_prefill_matmul(lw.gdn_ab, pf_act_d_, pf_mixed_, pf_gdn_ab_, T, s_); });
                 ab_pre = pf_gdn_ab_;
             }
-            for (int t0 = 0; t0 < T; t0 += PREFILL_SUB_T) {
-                const int tc = std::min(PREFILL_SUB_T, T - t0);
+            for (int t0 = 0; t0 < T; t0 += pf_sub_T_) {
+                const int tc = std::min(pf_sub_T_, T - t0);
                 QuantAct sub_d  = slice_qa(pf_act_d_,  t0, tc);
                 QuantAct sub_hd = slice_qa(pf_act_hd_, t0, tc);
                 timed(t_gdn_proj, [&]() { sm75_prefill_matmul(lw.gdn_qkvz, sub_d, nullptr, pf_gdn_qkvz_, tc, s_); });
@@ -3259,8 +3280,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
             hc_norm_done = true;
         }
         timed(t_hc, [&]() {
-            sm75_prefill_matmul(lw.hc_ffn.down_inj, pf_act_hd_, nullptr, pf_down_inj_, T, s_);
-            op_hc_down_silu_quant(pf_down_inj_, pf_inj_, true, pf_act_lr_, T, LR, HC, 1, s_);
+            hc_down_silu_quant_prefill_imma_sm75(lw.hc_ffn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
             hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_, lw.fwht_gu);
         });
         const int active_k = cfg_.layer_topk(l);
