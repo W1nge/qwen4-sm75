@@ -1255,6 +1255,7 @@ __global__ void __launch_bounds__(128) k_hc_down_silu_quant_tc(
     int32_t* __restrict__ d_bar_grp,
     int M_down, int T)
 {
+    (void)lr_dp;
     const int r_tile = blockIdx.x; // 0..16
     const int sk     = blockIdx.y; // 0..7
     const int tid    = threadIdx.x;
@@ -1382,7 +1383,7 @@ __global__ void __launch_bounds__(128) k_hc_down_silu_quant_tc(
             for (int s = 0; s < 8; ++s) raw += __ldcg(d_split + ((size_t)s * T + t) * 272 + g * 32 + lane);
             const float x = raw * 0.25f;
             const float v = x / (1.0f + __expf(-x));
-            warp_quantize_32_g(v, t, g, 256, T, lr_dp, lr_tc, lr_ds, true);
+            warp_quantize_32_g(v, t, g, 256, T, nullptr, lr_tc, lr_ds, true);
         }
     }
 }
@@ -4404,6 +4405,250 @@ __global__ void __launch_bounds__(256) k_router_topk_hmma_v2(
     }
 }
 
+// Ithaca Canto IX: 68-CTA x 512t (16 warps/SM = 2x occ!) L1-Cached Ozaki FP22 HMMA Router for T=5..16!
+//   - Shares sm.mm.w[8][16][40] across warp_t=0 & warp_t=1 -> 2x HMMA throughput + 1-wave 16-warp Top-K!
+//   - 100% L1-cached __ldg(X), ZERO grid barriers, 0-ULP bit-exact == T=1!
+template <int T_TILES>
+__global__ void __launch_bounds__(512, 1) k_router_topk_hmma_v2_512(
+    const half* __restrict__ W, const float* __restrict__ X, float* __restrict__ rlogits,
+    int32_t* __restrict__ topk_ids, float* __restrict__ topk_w, float* __restrict__ sh_gate,
+    int32_t* __restrict__ n_unique, int32_t* __restrict__ uniq_exp,
+    int32_t* __restrict__ grp_start, int32_t* __restrict__ grp_count,
+    int32_t* __restrict__ pair_tok, int32_t* __restrict__ pair_slot,
+    float* __restrict__ d_split, int32_t* __restrict__ bar_cnt,
+    int T, int M, int K, int n_exp, int top_k, float drop_w)
+{
+    constexpr int MAX_TOK = T_TILES * 8;
+    const int r_tile  = (int)blockIdx.x >> 2; // 0..16
+    const int sk4     = (int)blockIdx.x & 3;  // 0..3
+    const int r0_base = r_tile * 16;
+    const int tid     = threadIdx.x; // 0..511
+    const int warp    = tid >> 5;    // 0..15
+    const int lane    = tid & 31;
+    const int warp_k  = warp & 7;    // 0..7 (64 K-cols/warp, exact T=1 accumulation!)
+    const int warp_t  = warp >> 3;   // 0..1 (2x token-block parallel!)
+    const int grp     = lane >> 2;   // 0..7
+    const int pair    = lane & 3;    // 0..3
+    const int wr0     = lane >> 2;   // 0..7
+    const int wcol    = (lane & 3) * 8;
+
+    alignas(16) __shared__ union {
+        struct {
+            half w[8][16][40]; // 10,240 B
+            half x[8][16][40]; // 10,240 B -> 20,480 B total (<= 32KB SMEM, 64KB L1!)
+        } mm;
+        float red[8][MAX_TOK][16];
+        struct {
+            float rl[MAX_TOK][272];
+            int cnt[256], gid[256], g_cur[256], w_act[8], w_off[8];
+        } tk;
+    } sm;
+
+    const int k_base = sk4 * 512 + warp_k * 64;
+    float c0[T_TILES], c1[T_TILES], c2[T_TILES], c3[T_TILES];
+#pragma unroll
+    for (int p = 0; p < T_TILES; ++p) { c0[p] = 0.0f; c1[p] = 0.0f; c2[p] = 0.0f; c3[p] = 0.0f; }
+
+#pragma unroll
+    for (int ks = 0; ks < 64; ks += 32) {
+        const int kb = k_base + ks;
+        if (warp_t == 0) {
+            const int g0 = r0_base + wr0;
+            const int g1 = g0 + 8;
+            *reinterpret_cast<uint4*>(&sm.mm.w[warp_k][wr0][wcol]) =
+                (g0 < M) ? __ldg(reinterpret_cast<const uint4*>(W + (size_t)g0 * K + kb + wcol)) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sm.mm.w[warp_k][wr0 + 8][wcol]) =
+                (g1 < M) ? __ldg(reinterpret_cast<const uint4*>(W + (size_t)g1 * K + kb + wcol)) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int p = 0; p < T_TILES; ++p) {
+            const int tb = p * 2 + warp_t;
+            if (wr0 < 4) {
+                const int tok = tb * 4 + wr0;
+                if (tok < T) {
+                    const float* xp = X + (size_t)tok * K + kb + wcol;
+                    float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+                    float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+                    uint4 pk_hi, pk_lo;
+                    ozaki_f32_to_2f16(x0, x1, pk_hi, pk_lo);
+                    *reinterpret_cast<uint4*>(&sm.mm.x[warp_k][warp_t * 8 + wr0 * 2][wcol])     = pk_hi;
+                    *reinterpret_cast<uint4*>(&sm.mm.x[warp_k][warp_t * 8 + wr0 * 2 + 1][wcol]) = pk_lo;
+                } else {
+                    *reinterpret_cast<uint4*>(&sm.mm.x[warp_k][warp_t * 8 + wr0 * 2][wcol])     = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(&sm.mm.x[warp_k][warp_t * 8 + wr0 * 2 + 1][wcol]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
+            if (tb * 4 < T) {
+#pragma unroll
+                for (int ki = 0; ki < 32; ki += 8) {
+                    uint32_t a0, a1, b0;
+                    uint32_t aa = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.mm.w[warp_k][lane & 15][ki]));
+                    uint32_t ab = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.mm.x[warp_k][warp_t * 8 + (lane & 7)][ki]));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a0), "=r"(a1) : "r"(aa));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n" : "=r"(b0) : "r"(ab));
+                    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                                 : "=f"(c0[p]), "=f"(c1[p]), "=f"(c2[p]), "=f"(c3[p])
+                                 : "r"(a0), "r"(a1), "r"(b0), "f"(c0[p]), "f"(c1[p]), "f"(c2[p]), "f"(c3[p]));
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int p = 0; p < T_TILES; ++p) {
+        const int tb = p * 2 + warp_t;
+        if (tb * 4 + pair < T) {
+            sm.red[warp_k][tb * 4 + pair][grp]     = fmaf(c1[p], 1.0f / 512.0f, c0[p] * 4.0f);
+            sm.red[warp_k][tb * 4 + pair][8 + grp] = fmaf(c3[p], 1.0f / 512.0f, c2[p] * 4.0f);
+        }
+    }
+    __syncthreads();
+    if (tid < MAX_TOK * 16) {
+        const int tin = tid >> 4;
+        const int r   = tid & 15;
+        const int row = r0_base + r;
+        if (tin < T && row < M) {
+            const float s = ((sm.red[0][tin][r] + sm.red[1][tin][r]) + (sm.red[2][tin][r] + sm.red[3][tin][r]))
+                          + ((sm.red[4][tin][r] + sm.red[5][tin][r]) + (sm.red[6][tin][r] + sm.red[7][tin][r]));
+            d_split[((size_t)sk4 * T + tin) * 272 + row] = s;
+        }
+    }
+
+    __shared__ int sm_last;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+        int old;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;" : "=r"(old) : "l"(bar_cnt) : "memory");
+        sm_last = (old == 67) ? 1 : 0;
+        if (sm_last) { *bar_cnt = 0; __threadfence(); }
+    }
+    __syncthreads();
+    if (!sm_last) return;
+
+    if (tid < 256) sm.tk.cnt[tid] = 0;
+    for (int idx = tid; idx < T * M; idx += 512) {
+        const int tk  = idx / M;
+        const int row = idx - tk * M;
+        const float v = (__ldcg(d_split + ((size_t)0 * T + tk) * 272 + row)
+                       + __ldcg(d_split + ((size_t)1 * T + tk) * 272 + row))
+                      + (__ldcg(d_split + ((size_t)2 * T + tk) * 272 + row)
+                       + __ldcg(d_split + ((size_t)3 * T + tk) * 272 + row));
+        sm.tk.rl[tk][row] = v;
+        rlogits[(size_t)tk * M + row] = v;
+    }
+    __syncthreads();
+
+    if (warp < T) {
+        const int tk = warp;
+        const float* row_p = sm.tk.rl[tk];
+        if (lane == 0) sh_gate[tk] = sigmoidf_g(row_p[n_exp]);
+        float vals[8]; float mx = -1e30f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { float v = row_p[lane + i * 32]; vals[i] = v; mx = fmaxf(mx, v); }
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { vals[i] = __expf(vals[i] - mx); sum += vals[i]; }
+        float inv_sum = 1.0f / warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) vals[i] *= inv_sum;
+        float sel_w = 0.0f, sel_sum = 0.0f; int sel_e = -1;
+        for (int r = 0; r < top_k; ++r) {
+            float best = vals[0]; int best_e = lane;
+#pragma unroll
+            for (int i = 1; i < 8; ++i) if (vals[i] > best) { best = vals[i]; best_e = lane + i * 32; }
+#pragma unroll
+            for (int mask = 16; mask >= 1; mask >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, best, mask);
+                int   oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, mask);
+                if (ov > best || (ov == best && oe < best_e)) { best = ov; best_e = oe; }
+            }
+            if ((best_e & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) if (lane + i * 32 == best_e) vals[i] = -1e30f;
+                sel_sum += best;
+            }
+            if (r == lane) { sel_w = best; sel_e = best_e; }
+        }
+        sel_sum = fmaxf(warp_sum(sel_sum), 6.103515625e-5f);
+        float w_norm = (lane < top_k) ? (sel_w / sel_sum) : 0.0f;
+        if (drop_w > 0.0f) {
+            bool keep = (lane < top_k) && (lane < 4 || w_norm >= drop_w);
+            float kept_sum = fmaxf(warp_sum(keep ? w_norm : 0.0f), 6.103515625e-5f);
+            if (lane < top_k) {
+                topk_ids[tk * top_k + lane] = keep ? sel_e : -1;
+                topk_w[tk * top_k + lane]   = keep ? (w_norm / kept_sum) : 0.0f;
+                if (keep) atomicAdd(&sm.tk.cnt[sel_e], 1);
+            }
+        } else if (lane < top_k) {
+            topk_ids[tk * top_k + lane] = sel_e;
+            topk_w[tk * top_k + lane]   = w_norm;
+            atomicAdd(&sm.tk.cnt[sel_e], 1);
+        }
+    }
+    __syncthreads();
+
+    int c_e = 0, wa = 0, wc = 0;
+    if (tid < 256) {
+        c_e = sm.tk.cnt[tid];
+        wa = (((c_e >= 2) ? 1 : 0) << 16) | ((c_e == 1) ? 1 : 0);
+        wc = c_e;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            int pa = __shfl_up_sync(0xFFFFFFFFu, wa, d);
+            int pc = __shfl_up_sync(0xFFFFFFFFu, wc, d);
+            if (lane >= d) { wa += pa; wc += pc; }
+        }
+        if (lane == 31) { sm.tk.w_act[warp] = wa; sm.tk.w_off[warp] = wc; }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int ba = (lane < 8) ? sm.tk.w_act[lane] : 0;
+        int bc = (lane < 8) ? sm.tk.w_off[lane] : 0;
+#pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            int pa = __shfl_up_sync(0xFFFFFFFFu, ba, d);
+            int pc = __shfl_up_sync(0xFFFFFFFFu, bc, d);
+            if (lane >= d) { ba += pa; bc += pc; }
+        }
+        if (lane < 8) { sm.tk.w_act[lane] = ba; sm.tk.w_off[lane] = bc; }
+    }
+    __syncthreads();
+    if (tid < 256) {
+        const int tot_pack = sm.tk.w_act[7];
+        const int tot_h    = tot_pack >> 16;
+        const int tot_s    = tot_pack & 0xFFFF;
+        const int ba = (warp > 0) ? sm.tk.w_act[warp - 1] : 0;
+        const int bc = (warp > 0) ? sm.tk.w_off[warp - 1] : 0;
+        if (c_e > 0) {
+            int pk = ba + wa;
+            int u  = (c_e >= 2) ? ((pk >> 16) - 1) : (tot_h + (pk & 0xFFFF) - 1);
+            int po = bc + wc - c_e;
+            sm.tk.gid[tid] = u; uniq_exp[u] = tid; grp_start[u] = po; grp_count[u] = c_e; sm.tk.g_cur[u] = po;
+        }
+        if (tid == 255) {
+            int total_u = tot_h + tot_s;
+            grp_start[total_u] = bc + wc;
+            *n_unique = total_u;
+        }
+    }
+    __syncthreads();
+    const int P = T * top_k;
+    if (tid < P) {
+        int ex = topk_ids[tid];
+        if (ex >= 0) {
+            int g   = sm.tk.gid[ex];
+            int pos = atomicAdd(&sm.tk.g_cur[g], 1);
+            pair_tok[pos]  = tid / top_k;
+            pair_slot[pos] = tid % top_k;
+        }
+    }
+}
+
 // ============================================================================
 // 13. Fused MoE Kernels: T=1 GU+SwiGLU+Quant, T=1 DN+Combine+Inject, T>=2 Grouped GU+SwiGLU+Quant
 // ============================================================================
@@ -6374,12 +6619,18 @@ void router_topk_v2_hmma_sm75(const Sm75Matrix& W_router_sh, const float* d_mixe
             plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
             d_split, d_bar_cnt, T, W_router_sh.M, W_router_sh.K, n_exp, top_k, drop_w);
     } else if (T <= 8) {
-        k_router_topk_hmma_v2<2><<<68, 256, 0, stream>>>(
+        static bool s_rtr512_c = false;
+        if (!s_rtr512_c) {
+            cudaFuncSetAttribute(k_router_topk_hmma_v2_512<1>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
+            cudaFuncSetAttribute(k_router_topk_hmma_v2_512<2>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
+            s_rtr512_c = true;
+        }
+        k_router_topk_hmma_v2_512<1><<<68, 512, 0, stream>>>(
             (const half*)W_router_sh.d_qs, d_mixed, d_rlogits, d_topk_ids, d_topk_w, d_sh_gate,
             plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
             d_split, d_bar_cnt, T, W_router_sh.M, W_router_sh.K, n_exp, top_k, drop_w);
     } else {
-        k_router_topk_hmma_v2<4><<<68, 256, 0, stream>>>(
+        k_router_topk_hmma_v2_512<2><<<68, 512, 0, stream>>>(
             (const half*)W_router_sh.d_qs, d_mixed, d_rlogits, d_topk_ids, d_topk_w, d_sh_gate,
             plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok, plan.pair_slot,
             d_split, d_bar_cnt, T, W_router_sh.M, W_router_sh.K, n_exp, top_k, drop_w);
@@ -9337,8 +9588,8 @@ __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
 
 template <Sm75Format FMT>
 static void dispatch_prefill_tc(const Sm75Matrix& W, const QuantAct& act, float* d_y, int T, cudaStream_t stream) {
-    if (T >= 64 && W.M >= 256) {
-        // Odyssey Canto II-B: Zero-smW Direct IMMA.8816.S32 (215.2 TOPS!) 128x64 L2-Stationary (t-fast) Prefill GEMM!
+    if (T >= 17 && W.M >= 256) {
+        // Odyssey Canto II-B + Ithaca Canto VIII: Zero-smW Direct IMMA.8816.S32 (215.2 TOPS, 0 FP16 matmul error!) for ALL T>=17!
         dim3 grid((T + 63) / 64, (W.M_pad + 127) / 128);
         k_sm75_imma_prefill_128x64<FMT, true><<<grid, 256, 0, stream>>>(W.d_qs, W.d_qh, W.d_meta, act.q_dp, act.ds, d_y, W.M, W.K, T);
     } else {

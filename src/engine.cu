@@ -3785,6 +3785,11 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
                 std::fprintf(stderr, "  [Router  T=%-2d] %s | T1==T%d: dm=%.1e dq=%d dr=%.2e dtk=%d | v1=%.2f v2fp32=%.2f hmma=%.2f us (40x: %.3f -> %.3f ms, %+.3f ms)\n",
                              T, ok ? "PASS" : "FAIL", T, t1_parity_m, t1_parity_q, t1_parity_r, t1_parity_tk,
                              u_rt1, u_rt2f, u_rt2h, u_rt1 * 0.040, u_rt2h * 0.040, (u_rt2h - u_rt1) * 0.040);
+                double u_nm = bench_us([&]() { op_hc_norm_quant_hiocc(d_R_, d_hc_ss_part_, lw.hc_ffn.d_norm, d_xn_, act_hd_, T, D, EPS, s_); });
+                double u_dn = bench_us([&]() { hc_down_silu_quant_v4_sm75(lw.hc_ffn.down_inj, act_hd_, d_inj_, act_lr_, d_split_, d_bar_state_, T, s_); });
+                double u_up = bench_us([&]() { hc_up_mix_quant_sm75(lw.hc_ffn.up, act_lr_, d_xn_, d_mixed_, &act_d_, T, D, HC, s_, lw.fwht_gu); });
+                std::fprintf(stderr, "  [HC_T%-2d  81x ] norm=%.2f down=%.2f up=%.2f us (81x=%.3f ms)\n",
+                             T, u_nm, u_dn, u_up, (u_nm + u_dn + u_up) * 0.081);
             }
         }
 
@@ -3997,6 +4002,69 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
         for (int i = 0; i < Tpf; ++i) pf_toks[i] = 100 + ((i * 137 + 19) % 40000);
         embed_ram_.gather(pf_toks.data(), Tpf, h_pf_x0_pin_[0]);
         cudaMemcpyAsync(pf_x0_, h_pf_x0_pin_[0], (size_t)Tpf * D * 4, cudaMemcpyHostToDevice, s_);
+        op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, Tpf, D, EPS, s_);
+        // Canto VIII Unit Parity Test: hc_down_silu_quant_prefill_imma + hc_up_mix_quant_prefill_f16xn_imma at T=42, 98, Tpf!
+        for (int t_chk : {42, 98, Tpf}) {
+            const int t_ref = std::max(t_chk, 64);
+            op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, t_ref, D, EPS, s_);
+            // Reference: exact IMMA sm75_prefill_matmul (T>=64) + op_hc_down_silu_quant
+            sm75_prefill_matmul(lw.hc_ffn.down_inj, pf_act_hd_, nullptr, pf_down_inj_, t_ref, s_);
+            op_hc_down_silu_quant(pf_down_inj_, pf_inj_, true, pf_act_lr_, t_ref, LR, HC, 1, s_);
+            std::vector<int8_t> lr_dp_ref((size_t)t_chk * LR);
+            std::vector<float2> lr_ds_ref((size_t)t_chk * (LR >> 5));
+            std::vector<float>  inj_ref((size_t)t_chk * HC);
+            cudaMemcpyAsync(lr_dp_ref.data(), pf_act_lr_.q_dp, lr_dp_ref.size(), cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(lr_ds_ref.data(), pf_act_lr_.ds, lr_ds_ref.size() * sizeof(float2), cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(inj_ref.data(), pf_inj_, inj_ref.size() * 4, cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            // New fused IMMA hc_down at exact t_chk
+            cudaMemsetAsync(pf_act_lr_.q_dp, 0, lr_dp_ref.size(), s_);
+            cudaMemsetAsync(pf_act_lr_.ds, 0, lr_ds_ref.size() * sizeof(float2), s_);
+            cudaMemsetAsync(pf_inj_, 0, inj_ref.size() * 4, s_);
+            hc_down_silu_quant_prefill_imma_sm75(lw.hc_ffn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, t_chk, s_);
+            std::vector<int8_t> lr_dp_new((size_t)t_chk * LR);
+            std::vector<float2> lr_ds_new((size_t)t_chk * (LR >> 5));
+            std::vector<float>  inj_new((size_t)t_chk * HC);
+            cudaMemcpyAsync(lr_dp_new.data(), pf_act_lr_.q_dp, lr_dp_new.size(), cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(lr_ds_new.data(), pf_act_lr_.ds, lr_ds_new.size() * sizeof(float2), cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(inj_new.data(), pf_inj_, inj_new.size() * 4, cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            double md_inj = 0.0, md_lr = 0.0;
+            for (size_t i = 0; i < inj_ref.size(); ++i) md_inj = std::max(md_inj, (double)std::fabs(inj_ref[i] - inj_new[i]));
+            for (int t = 0; t < t_chk; ++t) for (int k = 0; k < LR; ++k) {
+                float a = (float)lr_dp_ref[(size_t)t * LR + k] * lr_ds_ref[(size_t)t * (LR >> 5) + (k >> 5)].x;
+                float b = (float)lr_dp_new[(size_t)t * LR + k] * lr_ds_new[(size_t)t * (LR >> 5) + (k >> 5)].x;
+                md_lr = std::max(md_lr, (double)std::fabs(a - b));
+            }
+            // Compare hc_up_mix_quant_prefill_f16xn_sm75 vs exact IMMA sm75_prefill_matmul (t_ref>=64) + host mix
+            cudaMemsetAsync(pf_mixed_, 0, (size_t)t_chk * D * 4, s_);
+            hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, t_chk, D, HC, s_, false);
+            std::vector<float> mix_new((size_t)t_chk * D);
+            cudaMemcpyAsync(mix_new.data(), pf_mixed_, mix_new.size() * 4, cudaMemcpyDeviceToHost, s_);
+            sm75_prefill_matmul(lw.hc_ffn.up, pf_act_lr_, nullptr, pf_gdn_qkv_, t_ref, s_);
+            std::vector<float> up_ref((size_t)t_chk * HD);
+            std::vector<uint16_t> xn_h((size_t)t_chk * HD);
+            cudaMemcpyAsync(up_ref.data(), pf_gdn_qkv_, up_ref.size() * 4, cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(xn_h.data(), pf_xn_h_, xn_h.size() * 2, cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            auto h2f = [](uint16_t h) -> float {
+                uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
+                uint32_t f = (e == 0) ? (m ? 0 : s) : (s | ((e + 112) << 23) | (m << 13));
+                float r; std::memcpy(&r, &f, 4); return r;
+            };
+            double md_mix = 0.0;
+            for (int t = 0; t < t_chk; ++t) for (int d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int c = 0; c < 4; ++c) {
+                    size_t idx = (size_t)t * HD + (size_t)c * D + d;
+                    float g = up_ref[idx];
+                    acc += h2f(xn_h[idx]) * (1.0f / (1.0f + std::exp(-g)));
+                }
+                md_mix = std::max(md_mix, (double)std::fabs(0.25f * acc - mix_new[(size_t)t * D + d]));
+            }
+            std::fprintf(stderr, "[selftest] C8 HC_PF T=%d: inj_diff=%.3e lr_diff=%.3e mix_diff=%.3e\n", t_chk, md_inj, md_lr, md_mix);
+            if (md_inj > 1e-2 || md_lr > 1e-2 || md_mix > 1e-2) all_ok = false;
+        }
         op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, lw.hc_ffn.d_norm, pf_xn_h_, pf_act_hd_, Tpf, D, EPS, s_);
         sm75_prefill_matmul(lw.hc_ffn.down_inj, pf_act_hd_, nullptr, pf_down_inj_, Tpf, s_);
         op_hc_down_silu_quant(pf_down_inj_, pf_inj_, true, pf_act_lr_, Tpf, LR, HC, 1, s_);

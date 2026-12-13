@@ -48,7 +48,7 @@ __device__ __forceinline__ void warp_quantize_32(
     for (int off = 16; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
 
     if (lane == 0) ds[(size_t)t * nblk + b] = make_float2(d, d * (float)qsum);
-    q_dp[(size_t)t * K + b * 32 + lane] = q8;
+    if (q_dp) q_dp[(size_t)t * K + b * 32 + lane] = q8;
 
     if (write_tc && q_tc != nullptr) {
         uint32_t b0 = (uint32_t)(uint8_t)q8;
@@ -6717,7 +6717,7 @@ void op_hc_norm_quant_hiocc(const float* d_R, const float* d_hc_ss_part, const f
                             QuantAct& act_hd, int T, int D, float eps, cudaStream_t s) {
     bool write_tc = (T >= 4);
     k_hc_norm_quant_hiocc<<<dim3(D / 128, 4, T), 128, 0, s>>>(
-        d_R, d_hc_ss_part, d_wnorm, d_xn, act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, eps, write_tc);
+        d_R, d_hc_ss_part, d_wnorm, d_xn, write_tc ? nullptr : act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, eps, write_tc);
 }
 
 void op_hc_down_silu_quant(const float* d_down_inj, float* d_inj_out, bool has_inj,
@@ -7852,7 +7852,7 @@ void op_moe_combine_inject_norm_quant(float* d_R, const float* d_dn_out, const f
     bool write_tc = (T >= 4 && T < 64);
     k_moe_combine_inject_norm_quant<float, float><<<dim3(HC, T), 256, 0, s>>>(
         d_R, d_dn_out, d_topk_w, d_sh_y, d_sh_gate, d_inj, d_wnorm, d_xn,
-        act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, HC, top_k, sh_SK, eps, write_tc);
+        write_tc ? nullptr : act_hd.q_dp, act_hd.q_tc, act_hd.ds, T, D, HC, top_k, sh_SK, eps, write_tc);
 }
 
 void op_moe_combine_inject_norm_quant_f16xn(float* d_R, const float* d_dn_out, const float* d_topk_w,
