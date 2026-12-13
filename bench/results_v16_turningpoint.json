@@ -1,0 +1,1334 @@
+{
+  "version": "v16.0-turningpoint",
+  "git_rev": "27650bd",
+  "timestamp": "2026-12-14 01:55:49",
+  "precheck": {
+    "cuobjdump_exit": 0,
+    "nonzero_stacks": 0,
+    "selftest_ll_exit": 0,
+    "selftest_cr_exit": 0,
+    "selftest_pass": true,
+    "selftest_summary": [
+      "  [QSA_SEL_200K] PASS | TopK overlap: dp4a68=99.50% dp4a136=99.50% | 10x: fp32=0.600ms dp4a68=0.310ms (1.94x) dp4a136=0.326ms (1.84x)",
+      "  [SB256_GDN_qkvz fmt=4 T=816] PASS | rmse=2.46e-07 | 30x: q832=27.64 | sb48=23.94 (-3.70 ms)",
+      "  [SB256_MoE_GU fmt=3 T=816] PASS | rmse=4.91e-05 | 40x: q832=41.77 | sb256=39.33 (-2.44 ms)",
+      "=== [selftest] OVERALL: ALL PASS ===",
+      "  [QSA_SEL_200K] PASS | TopK overlap: dp4a68=99.50% dp4a136=99.50% | 10x: fp32=0.594ms dp4a68=0.311ms (1.91x) dp4a136=0.324ms (1.83x)",
+      "  [SB256_GDN_qkvz fmt=3 T=816] PASS | rmse=1.58e-07 | 30x: q832=25.12 | sb48=21.47 (-3.65 ms)",
+      "  [SB256_MoE_GU fmt=3 T=816] PASS | rmse=4.62e-05 | 40x: q832=37.42 | sb256=34.29 (-3.13 ms)",
+      "=== [selftest] OVERALL: ALL PASS ==="
+    ]
+  },
+  "profile_262k": {
+    "lossless_v16_262k": {
+      "df2_vocab": 152000,
+      "df2_pos81_sum_ms": 0.936,
+      "df2_pos81_graph_ms": 1.012,
+      "df2_pos2000_sum_ms": 0.884,
+      "df2_pos2000_graph_ms": 1.075,
+      "graph_t1_ms": 7.064,
+      "graph_t1_nodes": 342,
+      "graph_t4_ms": 10.091,
+      "graph_t4_nodes": 583,
+      "graph_t8_ms": 12.471,
+      "graph_t8_nodes": 583,
+      "pf816_T": 816,
+      "pf816_pos": 816,
+      "pf816_wall_ms": 167.3,
+      "pf816_tok_s": 4877.4,
+      "pf816_stage_ms": 161.41,
+      "pf816_stage_tok_s": 5055.3,
+      "pf816_hc_ms": 28.31,
+      "pf816_gdn_proj_ms": 29.6,
+      "pf816_gdn_rec_ms": 18.63,
+      "pf816_qsa_proj_ms": 8.07,
+      "pf816_qsa_attn_ms": 4.15,
+      "pf816_moe_gu_ms": 31.09,
+      "pf816_moe_dn_ms": 17.23,
+      "pf200k_t1_T": 816,
+      "pf200k_t1_pos": 200000,
+      "pf200k_t1_wall_ms": 461.75,
+      "pf200k_t1_tok_s": 1767.2,
+      "pf200k_t1_stage_ms": 452.3,
+      "pf200k_t1_stage_tok_s": 1804.1,
+      "pf200k_t1_hc_ms": 28.33,
+      "pf200k_t1_gdn_proj_ms": 30.04,
+      "pf200k_t1_gdn_rec_ms": 18.9,
+      "pf200k_t1_qsa_proj_ms": 8.4,
+      "pf200k_t1_qsa_attn_ms": 297.43,
+      "pf200k_t1_moe_gu_ms": 28.64,
+      "pf200k_t1_moe_dn_ms": 16.35,
+      "pf200k_t2_T": 816,
+      "pf200k_t2_pos": 200000,
+      "pf200k_t2_wall_ms": 210.94,
+      "pf200k_t2_tok_s": 3868.3,
+      "pf200k_t2_stage_ms": 202.83,
+      "pf200k_t2_stage_tok_s": 4023.1,
+      "pf200k_t2_hc_ms": 27.79,
+      "pf200k_t2_gdn_proj_ms": 28.58,
+      "pf200k_t2_gdn_rec_ms": 19.16,
+      "pf200k_t2_qsa_proj_ms": 7.8,
+      "pf200k_t2_qsa_attn_ms": 50.44,
+      "pf200k_t2_moe_gu_ms": 29.1,
+      "pf200k_t2_moe_dn_ms": 16.2
+    },
+    "crazy_v16_262k": {
+      "df2_vocab": 152000,
+      "df2_pos81_sum_ms": 0.995,
+      "df2_pos81_graph_ms": 1.048,
+      "df2_pos2000_sum_ms": 0.997,
+      "df2_pos2000_graph_ms": 1.138,
+      "graph_t1_ms": 5.347,
+      "graph_t1_nodes": 362,
+      "graph_t4_ms": 7.198,
+      "graph_t4_nodes": 603,
+      "graph_t8_ms": 8.555,
+      "graph_t8_nodes": 603,
+      "pf816_T": 816,
+      "pf816_pos": 816,
+      "pf816_wall_ms": 152.74,
+      "pf816_tok_s": 5342.3,
+      "pf816_stage_ms": 147.91,
+      "pf816_stage_tok_s": 5516.8,
+      "pf816_hc_ms": 28.67,
+      "pf816_gdn_proj_ms": 28.65,
+      "pf816_gdn_rec_ms": 18.42,
+      "pf816_qsa_proj_ms": 8.22,
+      "pf816_qsa_attn_ms": 4.07,
+      "pf816_moe_gu_ms": 23.63,
+      "pf816_moe_dn_ms": 12.83,
+      "pf200k_t1_T": 816,
+      "pf200k_t1_pos": 200000,
+      "pf200k_t1_wall_ms": 433.5,
+      "pf200k_t1_tok_s": 1882.4,
+      "pf200k_t1_stage_ms": 435.34,
+      "pf200k_t1_stage_tok_s": 1874.4,
+      "pf200k_t1_hc_ms": 28.74,
+      "pf200k_t1_gdn_proj_ms": 28.34,
+      "pf200k_t1_gdn_rec_ms": 18.73,
+      "pf200k_t1_qsa_proj_ms": 8.14,
+      "pf200k_t1_qsa_attn_ms": 291.78,
+      "pf200k_t1_moe_gu_ms": 23.2,
+      "pf200k_t1_moe_dn_ms": 12.97,
+      "pf200k_t2_T": 816,
+      "pf200k_t2_pos": 200000,
+      "pf200k_t2_wall_ms": 172.23,
+      "pf200k_t2_tok_s": 4737.7,
+      "pf200k_t2_stage_ms": 169.04,
+      "pf200k_t2_stage_tok_s": 4827.2,
+      "pf200k_t2_hc_ms": 28.87,
+      "pf200k_t2_gdn_proj_ms": 28.84,
+      "pf200k_t2_gdn_rec_ms": 18.9,
+      "pf200k_t2_qsa_proj_ms": 7.74,
+      "pf200k_t2_qsa_attn_ms": 24.53,
+      "pf200k_t2_moe_gu_ms": 23.0,
+      "pf200k_t2_moe_dn_ms": 13.45
+    }
+  },
+  "warm_load_s": {
+    "lossless_v16_262k": 15.62,
+    "crazy_v16_262k": 11.1
+  },
+  "ppl_v16": {
+    "lossless_v16_q8": {
+      "ppl": 2.908933,
+      "mean_nll": 1.067786,
+      "tokens": 7209,
+      "ms": 55449.1,
+      "tok_s": 130.0
+    },
+    "crazy_v16_q8": {
+      "ppl": 3.185071,
+      "mean_nll": 1.158475,
+      "tokens": 7209,
+      "ms": 44448.8,
+      "tok_s": 162.2
+    }
+  },
+  "prefill_nll_drift": {
+    "lossless_v16_q8": {
+      "ref_ppl": 2.908932,
+      "ref_nll": 1.067786,
+      "pf816_ppl": 2.912107,
+      "pf816_nll": 1.068877,
+      "dnll": 0.001091,
+      "tokens": 7209
+    },
+    "crazy_v16_q8": {
+      "ref_ppl": 3.185068,
+      "ref_nll": 1.158474,
+      "pf816_ppl": 3.189327,
+      "pf816_nll": 1.15981,
+      "dnll": 0.001336,
+      "tokens": 7209
+    }
+  },
+  "short_4domain": {
+    "lossless_v16_262k": {
+      "en_prose": {
+        "none_tok_s": 135.54,
+        "none_gap_ms": 8.61,
+        "none_gt50": 0,
+        "hyb_tok_s": 192.43,
+        "hyb_acc": 2.143,
+        "hyb_gap_ms": 14.24,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      },
+      "zh_reason": {
+        "none_tok_s": 135.06,
+        "none_gap_ms": 8.41,
+        "none_gt50": 0,
+        "hyb_tok_s": 218.12,
+        "hyb_acc": 2.576,
+        "hyb_gap_ms": 17.39,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      },
+      "py_code": {
+        "none_tok_s": 135.52,
+        "none_gap_ms": 8.65,
+        "none_gt50": 0,
+        "hyb_tok_s": 353.4,
+        "hyb_acc": 4.722,
+        "hyb_gap_ms": 17.7,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      },
+      "json_edit": {
+        "none_tok_s": 135.46,
+        "none_gap_ms": 8.64,
+        "none_gt50": 0,
+        "hyb_tok_s": 327.73,
+        "hyb_acc": 4.25,
+        "hyb_gap_ms": 20.12,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      }
+    },
+    "crazy_v16_262k": {
+      "en_prose": {
+        "none_tok_s": 179.18,
+        "none_gap_ms": 6.64,
+        "none_gt50": 0,
+        "hyb_tok_s": 276.43,
+        "hyb_acc": 2.5,
+        "hyb_gap_ms": 13.65,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      },
+      "zh_reason": {
+        "none_tok_s": 179.39,
+        "none_gap_ms": 6.7,
+        "none_gt50": 0,
+        "hyb_tok_s": 333.29,
+        "hyb_acc": 3.148,
+        "hyb_gap_ms": 14.72,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      },
+      "py_code": {
+        "none_tok_s": 177.3,
+        "none_gap_ms": 6.79,
+        "none_gt50": 0,
+        "hyb_tok_s": 477.73,
+        "hyb_acc": 4.636,
+        "hyb_gap_ms": 14.02,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      },
+      "json_edit": {
+        "none_tok_s": 176.83,
+        "none_gap_ms": 6.66,
+        "none_gt50": 0,
+        "hyb_tok_s": 371.19,
+        "hyb_acc": 3.446,
+        "hyb_gap_ms": 15.25,
+        "hyb_gt50": 0,
+        "parity_diffs": 0
+      }
+    }
+  },
+  "lossless_scaling": {
+    "4k_track1_3needle": {
+      "prompt_tokens": 4117,
+      "n_gen": 256,
+      "pp_ms": 986.6,
+      "pp_tok_s": 4173.0,
+      "hybrid": {
+        "tok_s": 275.09,
+        "avg_acc": 3.493,
+        "max_gap_ms": 20.97,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 204,
+      "temp_c": 51,
+      "ram_free_gib": 11.59,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values and write a concise 150-word operational margin summary across all three subsystems.\n\nLet me extract:\n1. Alpha-Prime: telemetry identifier = ORBIT-7492-SIGMA, cool",
+      "none": {
+        "tok_s": 132.26,
+        "max_gap_ms": 8.68,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "48k_track1_3needle": {
+      "prompt_tokens": 48705,
+      "n_gen": 256,
+      "pp_ms": 13387.3,
+      "pp_tok_s": 3638.2,
+      "hybrid": {
+        "tok_s": 281.71,
+        "avg_acc": 3.75,
+        "max_gap_ms": 22.27,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 205,
+      "temp_c": 60,
+      "ram_free_gib": 10.97,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values from the ARCHIVE-NOTE lines, then write a concise ~150-word operational margin summary across all three subsystems.\n\nLet me find the notes:\n\n1. [ARCHIVE-NOTE] Subs",
+      "none": {
+        "tok_s": 124.23,
+        "max_gap_ms": 12.21,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "48k_track1_3hop": {
+      "prompt_tokens": 48678,
+      "n_gen": 256,
+      "pp_ms": 13425.2,
+      "pp_tok_s": 3625.9,
+      "hybrid": {
+        "tok_s": 294.62,
+        "avg_acc": 4.048,
+        "max_gap_ms": 21.58,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 205,
+      "temp_c": 64,
+      "ram_free_gib": 10.95,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to trace the routing record chain starting from Station-K9. Let me find the routing records in the archive.\n\nI see:\n1. `[ROUTING-RECORD] Station-K9 primary diagnostic chain starts here -> follow pointer token LINK-X42.`\n2.",
+      "none": {
+        "tok_s": 124.57,
+        "max_gap_ms": 12.97,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "48k_track1_20agg": {
+      "prompt_tokens": 49028,
+      "n_gen": 768,
+      "pp_ms": 13652.0,
+      "pp_tok_s": 3591.3,
+      "hybrid": {
+        "tok_s": 314.76,
+        "avg_acc": 4.434,
+        "max_gap_ms": 22.53,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 205,
+      "temp_c": 67,
+      "ram_free_gib": 10.91,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries with severity=5, and count total ALERT-EVENT entries.\n\nLet me scan through the log for ALERT-EVENT lines.\n\n1. [ALERT-EVENT] id=AE-01 severity=2 subsystem=COOLANT action=LOGGED\n2. [ALERT-EVENT] id=AE-0",
+      "none": {
+        "tok_s": 124.91,
+        "max_gap_ms": 13.15,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track1_3needle": {
+      "prompt_tokens": 101343,
+      "n_gen": 256,
+      "pp_ms": 33696.6,
+      "pp_tok_s": 3007.5,
+      "hybrid": {
+        "tok_s": 279.06,
+        "avg_acc": 3.923,
+        "max_gap_ms": 24.03,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 205,
+      "temp_c": 71,
+      "ram_free_gib": 10.38,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values from the ARCHIVE-NOTE lines, then write a concise ~150-word operational margin summary across all three subsystems.\n\nLet me find the notes:\n\n1. [ARCHIVE-NOTE] Subs",
+      "none": {
+        "tok_s": 119.59,
+        "max_gap_ms": 16.4,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track1_3hop": {
+      "prompt_tokens": 101316,
+      "n_gen": 256,
+      "pp_ms": 33840.5,
+      "pp_tok_s": 2993.9,
+      "hybrid": {
+        "tok_s": 271.21,
+        "avg_acc": 3.806,
+        "max_gap_ms": 24.5,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 205,
+      "temp_c": 73,
+      "ram_free_gib": 10.4,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to trace the routing record chain. Let me find the ROUTING-RECORD entries.\n\n1. [ROUTING-RECORD] Station-K9 primary diagnostic chain starts here -> follow pointer token LINK-X42.\n2. [ROUTING-RECORD] Pointer token LINK-X42 r",
+      "none": {
+        "tok_s": 120.51,
+        "max_gap_ms": 15.83,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track1_20agg": {
+      "prompt_tokens": 101719,
+      "n_gen": 900,
+      "pp_ms": 34057.2,
+      "pp_tok_s": 2986.7,
+      "hybrid": {
+        "tok_s": 317.67,
+        "avg_acc": 4.807,
+        "max_gap_ms": 26.48,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 205,
+      "temp_c": 74,
+      "ram_free_gib": 10.36,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries with severity=5, and count total ALERT-EVENT entries.\n\nLet me scan through the log for ALERT-EVENT lines.\n\n1. [ALERT-EVENT] id=AE-01 severity=2 subsystem=COOLANT action=LOGGED\n2. [ALERT-EVENT] id=AE-0",
+      "none": {
+        "tok_s": 119.6,
+        "max_gap_ms": 16.65,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "202k_track1_3needle": {
+      "prompt_tokens": 202562,
+      "n_gen": 256,
+      "pp_ms": 89159.8,
+      "pp_tok_s": 2271.9,
+      "hybrid": {
+        "tok_s": 238.36,
+        "avg_acc": 3.446,
+        "max_gap_ms": 30.04,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 205,
+      "temp_c": 75,
+      "ram_free_gib": 9.52,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values from the ARCHIVE-NOTE lines, then write a concise ~150-word operational margin summary across all three subsystems.\n\nThe three notes:\n1. [ARCHIVE-NOTE] Subsystem A",
+      "none": {
+        "tok_s": 114.93,
+        "max_gap_ms": 17.88,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track1_3needle": {
+      "prompt_tokens": 260781,
+      "n_gen": 256,
+      "pp_ms": 131779.6,
+      "pp_tok_s": 1978.9,
+      "hybrid": {
+        "tok_s": 237.3,
+        "avg_acc": 3.806,
+        "max_gap_ms": 31.68,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 211,
+      "temp_c": 75,
+      "ram_free_gib": 8.92,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values from the ARCHIVE-NOTE lines, then write a concise ~150-word operational margin summary across all three subsystems.\n\nLet me find the notes:\n\n1. [ARCHIVE-NOTE] Subs",
+      "none": {
+        "tok_s": 113.92,
+        "max_gap_ms": 20.59,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track2_3needle": {
+      "prompt_tokens": 101343,
+      "n_gen": 256,
+      "pp_ms": 29109.8,
+      "pp_tok_s": 3481.4,
+      "hybrid": {
+        "tok_s": 272.73,
+        "avg_acc": 3.984,
+        "max_gap_ms": 25.21,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 219,
+      "temp_c": 71,
+      "ram_free_gib": 10.38,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values from the ARCHIVE-NOTE lines, then write a concise ~150-word operational margin summary across all three subsystems.\n\nLet me find the notes:\n\n1. [ARCHIVE-NOTE] Subs",
+      "none": {
+        "tok_s": 119.81,
+        "max_gap_ms": 16.81,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track2_3hop": {
+      "prompt_tokens": 101316,
+      "n_gen": 256,
+      "pp_ms": 29372.3,
+      "pp_tok_s": 3449.4,
+      "hybrid": {
+        "tok_s": 285.56,
+        "avg_acc": 3.984,
+        "max_gap_ms": 23.63,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 219,
+      "temp_c": 75,
+      "ram_free_gib": 10.37,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to trace the routing record chain. Let me find the ROUTING-RECORD entries.\n\n1. [ROUTING-RECORD] Station-K9 primary diagnostic chain starts here -> follow pointer token LINK-X42.\n2. [ROUTING-RECORD] Pointer token LINK-X42 r",
+      "none": {
+        "tok_s": 120.17,
+        "max_gap_ms": 16.06,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track2_20agg": {
+      "prompt_tokens": 101719,
+      "n_gen": 900,
+      "pp_ms": 29718.1,
+      "pp_tok_s": 3422.8,
+      "hybrid": {
+        "tok_s": 309.93,
+        "avg_acc": 4.732,
+        "max_gap_ms": 25.47,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 219,
+      "temp_c": 75,
+      "ram_free_gib": 10.37,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries with severity=5, and count total ALERT-EVENT entries.\n\nLet me scan through the log for ALERT-EVENT lines.\n\n1. [ALERT-EVENT] id=AE-01 severity=2 subsystem=COOLANT action=LOGGED\n2. [ALERT-EVENT] id=AE-0",
+      "none": {
+        "tok_s": 119.63,
+        "max_gap_ms": 15.71,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "202k_track2_3needle": {
+      "prompt_tokens": 202562,
+      "n_gen": 256,
+      "pp_ms": 59826.3,
+      "pp_tok_s": 3385.8,
+      "hybrid": {
+        "tok_s": 245.47,
+        "avg_acc": 3.696,
+        "max_gap_ms": 27.17,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 219,
+      "temp_c": 74,
+      "ram_free_gib": 9.27,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values from the ARCHIVE-NOTE lines, then write a concise ~150-word operational margin summary across all three subsystems.\n\nLet me find the notes:\n\n1. [ARCHIVE-NOTE] Subs",
+      "none": {
+        "tok_s": 114.66,
+        "max_gap_ms": 19.24,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track2_3needle": {
+      "prompt_tokens": 260781,
+      "n_gen": 256,
+      "pp_ms": 78030.8,
+      "pp_tok_s": 3342.0,
+      "hybrid": {
+        "tok_s": 226.19,
+        "avg_acc": 3.446,
+        "max_gap_ms": 30.86,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 219,
+      "temp_c": 74,
+      "ram_free_gib": 8.72,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract the three archived engineering reference values embedded in the log as ARCHIVE-NOTE lines, then write a concise ~150-word operational margin summary across all three subsystems.\n\nLet me find them:\n\n1. [ARCHIVE-N",
+      "none": {
+        "tok_s": 114.65,
+        "max_gap_ms": 20.41,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track2_3hop": {
+      "prompt_tokens": 260809,
+      "n_gen": 256,
+      "pp_ms": 78361.6,
+      "pp_tok_s": 3328.3,
+      "hybrid": {
+        "tok_s": 259.9,
+        "avg_acc": 3.923,
+        "max_gap_ms": 27.61,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 219,
+      "temp_c": 75,
+      "ram_free_gib": 8.68,
+      "ram_total_gib": 31.82,
+      "preview": "We need answer question. Need parse routing records. User asks: \"Starting from Station-K9, trace the multi-hop routing record chain step by step through the archive and report each intermediate token/key, the final reference code, and the e",
+      "none": {
+        "tok_s": 116.11,
+        "max_gap_ms": 21.99,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track2_20agg": {
+      "prompt_tokens": 261157,
+      "n_gen": 900,
+      "pp_ms": 78051.9,
+      "pp_tok_s": 3345.9,
+      "hybrid": {
+        "tok_s": 261.24,
+        "avg_acc": 4.322,
+        "max_gap_ms": 32.72,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 219,
+      "temp_c": 71,
+      "ram_free_gib": 8.68,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries and their severities.\n\nLet me scan through the log for ALERT-EVENT lines.\n\n1. [ALERT-EVENT] id=AE-01 severity=2 subsystem=COOLANT action=LOGGED\n2. [ALERT-EVENT] id=AE-02 severity=3 subsystem=THRUSTER ",
+      "none": {
+        "tok_s": 112.2,
+        "max_gap_ms": 21.82,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    }
+  },
+  "crazy_scaling": {
+    "4k_track1_3needle": {
+      "prompt_tokens": 4117,
+      "n_gen": 256,
+      "pp_ms": 894.0,
+      "pp_tok_s": 4605.0,
+      "hybrid": {
+        "tok_s": 439.59,
+        "avg_acc": 4.722,
+        "max_gap_ms": 15.99,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 57,
+      "ram_free_gib": 11.45,
+      "ram_total_gib": 31.82,
+      "preview": "The user wants me to extract three archived engineering reference values from the notes, then write a concise 150-word operational margin summary across all three subsystems.\n\nLet me extract:\n- Alpha-Prime: telemetry identifier = ORBIT-7492",
+      "none": {
+        "tok_s": 174.0,
+        "max_gap_ms": 6.76,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "48k_track1_3needle": {
+      "prompt_tokens": 48705,
+      "n_gen": 256,
+      "pp_ms": 12333.4,
+      "pp_tok_s": 3949.0,
+      "hybrid": {
+        "tok_s": 379.5,
+        "avg_acc": 3.864,
+        "max_gap_ms": 16.18,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 64,
+      "ram_free_gib": 10.61,
+      "ram_total_gib": 31.82,
+      "preview": "We need to extract the three archive notes:\n\n1. [ARCHIVE-NOTE] Subsystem Alpha-Prime telemetry identifier = ORBIT-7492-SIGMA, coolant target = 294.7K.\n2. [ARCHIVE-NOTE] Subsystem Beta-Core calibration checksum = QUARTZ-8815-DELTA, bus volta",
+      "none": {
+        "tok_s": 162.09,
+        "max_gap_ms": 7.28,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "48k_track1_3hop": {
+      "prompt_tokens": 48678,
+      "n_gen": 256,
+      "pp_ms": 12333.7,
+      "pp_tok_s": 3946.7,
+      "hybrid": {
+        "tok_s": 416.95,
+        "avg_acc": 4.636,
+        "max_gap_ms": 16.11,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 64,
+      "ram_free_gib": 10.52,
+      "ram_total_gib": 31.82,
+      "preview": "The user asks: Starting from Station-K9, trace the multi-hop routing record chain step by step through the archive and report each intermediate token/key, the final reference code, and the exact thermal margin in Celsius.\n\nFrom the log:\n- [",
+      "none": {
+        "tok_s": 163.15,
+        "max_gap_ms": 7.09,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "48k_track1_20agg": {
+      "prompt_tokens": 49028,
+      "n_gen": 768,
+      "pp_ms": 12485.7,
+      "pp_tok_s": 3926.7,
+      "hybrid": {
+        "tok_s": 399.5,
+        "avg_acc": 4.214,
+        "max_gap_ms": 16.44,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 64,
+      "ram_free_gib": 10.46,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries with severity=5, and count total ALERT-EVENT entries.\n\nLet me scan through the log for ALERT-EVENT lines:\n\n1. [ALERT-EVENT] id=AE-01 severity=2 subsystem=COOLANT\n2. AE-02 severity=3 THRUSTER\n3. AE-03 ",
+      "none": {
+        "tok_s": 162.66,
+        "max_gap_ms": 7.42,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track1_3needle": {
+      "prompt_tokens": 101343,
+      "n_gen": 256,
+      "pp_ms": 31110.6,
+      "pp_tok_s": 3257.5,
+      "hybrid": {
+        "tok_s": 345.43,
+        "avg_acc": 3.643,
+        "max_gap_ms": 16.57,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 64,
+      "ram_free_gib": 10.46,
+      "ram_total_gib": 31.82,
+      "preview": "We need to extract the three archive notes:\n\n1. [ARCHIVE-NOTE] Subsystem Alpha-Prime telemetry identifier = ORBIT-7492-SIGMA, coolant target = 294.7K.\n2. [ARCHIVE-NOTE] Subsystem Beta-Core calibration checksum = QUARTZ-8815-DELTA, bus volta",
+      "none": {
+        "tok_s": 158.14,
+        "max_gap_ms": 7.35,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track1_3hop": {
+      "prompt_tokens": 101316,
+      "n_gen": 256,
+      "pp_ms": 31259.9,
+      "pp_tok_s": 3241.1,
+      "hybrid": {
+        "tok_s": 481.12,
+        "avg_acc": 5.426,
+        "max_gap_ms": 16.57,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 66,
+      "ram_free_gib": 10.47,
+      "ram_total_gib": 31.82,
+      "preview": "The user asks: Starting from Station-K9, trace the multi-hop routing record chain step by step through the archive and report each intermediate token/key, the final reference code, and the exact thermal margin in Celsius.\n\nFrom the log:\n- [",
+      "none": {
+        "tok_s": 156.3,
+        "max_gap_ms": 7.42,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track1_20agg": {
+      "prompt_tokens": 101719,
+      "n_gen": 468,
+      "pp_ms": 31574.2,
+      "pp_tok_s": 3221.6,
+      "hybrid": {
+        "tok_s": 396.18,
+        "avg_acc": 4.284,
+        "max_gap_ms": 15.22,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 66,
+      "ram_free_gib": 10.48,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries with severity=5.\n\nLet me scan through the log for ALERT-EVENT lines:\n\n- AE-01 severity=2 COOLANT\n- AE-02 severity=3 THRUSTER\n- AE-03 severity=5 GYRO\n- AE-04 severity=1 SOLAR\n- AE-05 severity=4 BATTERY",
+      "none": {
+        "tok_s": 156.09,
+        "max_gap_ms": 7.64,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "202k_track1_3needle": {
+      "prompt_tokens": 202562,
+      "n_gen": 256,
+      "pp_ms": 83922.2,
+      "pp_tok_s": 2413.7,
+      "hybrid": {
+        "tok_s": 388.07,
+        "avg_acc": 4.113,
+        "max_gap_ms": 17.07,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 76,
+      "ram_free_gib": 11.5,
+      "ram_total_gib": 31.82,
+      "preview": "We need to extract the three archive notes:\n\n1. [ARCHIVE-NOTE] Subsystem Alpha-Prime telemetry identifier = ORBIT-7492-SIGMA, coolant target = 294.7K.\n2. [ARCHIVE-NOTE] Subsystem Beta-Core calibration checksum = QUARTZ-8815-DELTA, bus volta",
+      "none": {
+        "tok_s": 151.55,
+        "max_gap_ms": 7.71,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track1_3needle": {
+      "prompt_tokens": 260781,
+      "n_gen": 256,
+      "pp_ms": 123220.8,
+      "pp_tok_s": 2116.4,
+      "hybrid": {
+        "tok_s": 339.55,
+        "avg_acc": 3.542,
+        "max_gap_ms": 17.49,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3679,
+      "temp_c": 76,
+      "ram_free_gib": 11.55,
+      "ram_total_gib": 31.82,
+      "preview": "We need to extract the three archive notes:\n\n1. [ARCHIVE-NOTE] Subsystem Alpha-Prime telemetry identifier = ORBIT-7492-SIGMA, coolant target = 294.7K.\n2. [ARCHIVE-NOTE] Subsystem Beta-Core calibration checksum = QUARTZ-8815-DELTA, bus volta",
+      "none": {
+        "tok_s": 154.43,
+        "max_gap_ms": 7.96,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track2_3needle": {
+      "prompt_tokens": 101343,
+      "n_gen": 256,
+      "pp_ms": 23651.0,
+      "pp_tok_s": 4284.9,
+      "hybrid": {
+        "tok_s": 307.71,
+        "avg_acc": 3.072,
+        "max_gap_ms": 17.03,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3676,
+      "temp_c": 63,
+      "ram_free_gib": 10.4,
+      "ram_total_gib": 31.82,
+      "preview": "We need: Alpha-Prime telemetry identifier = ORBIT-7492-SIGMA, coolant target = 294.7K. Beta-Core calibration checksum = QUARTZ-8815-DELTA, bus voltage = 47.82V. Gamma-Node relay operator tag = NEBULA-3061-KAPPA, carrier frequency = 142.35MH",
+      "none": {
+        "tok_s": 158.52,
+        "max_gap_ms": 7.71,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track2_3hop": {
+      "prompt_tokens": 101316,
+      "n_gen": 256,
+      "pp_ms": 23898.6,
+      "pp_tok_s": 4239.4,
+      "hybrid": {
+        "tok_s": 504.52,
+        "avg_acc": 5.795,
+        "max_gap_ms": 16.36,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 3676,
+      "temp_c": 65,
+      "ram_free_gib": 10.42,
+      "ram_total_gib": 31.82,
+      "preview": "The user asks: Starting from Station-K9, trace the multi-hop routing record chain step by step through the archive and report each intermediate token/key, the final reference code, and the exact thermal margin in Celsius.\n\nFrom the log:\n- [",
+      "none": {
+        "tok_s": 157.64,
+        "max_gap_ms": 7.44,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "102k_track2_20agg": {
+      "prompt_tokens": 101719,
+      "n_gen": 900,
+      "pp_ms": 24069.0,
+      "pp_tok_s": 4226.1,
+      "hybrid": {
+        "tok_s": 433.06,
+        "avg_acc": 4.757,
+        "max_gap_ms": 17.36,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 3676,
+      "temp_c": 67,
+      "ram_free_gib": 10.37,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries with severity=5.\n\nLet me scan through the log for ALERT-EVENT lines:\n\n1. AE-01 severity=2 subsystem=COOLANT\n2. AE-02 severity=3 subsystem=THRUSTER\n3. AE-03 severity=5 subsystem=GYRO  ← severity 5\n4. A",
+      "none": {
+        "tok_s": 156.57,
+        "max_gap_ms": 7.61,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "202k_track2_3needle": {
+      "prompt_tokens": 202562,
+      "n_gen": 256,
+      "pp_ms": 48661.6,
+      "pp_tok_s": 4162.7,
+      "hybrid": {
+        "tok_s": 400.36,
+        "avg_acc": 4.25,
+        "max_gap_ms": 17.08,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3676,
+      "temp_c": 76,
+      "ram_free_gib": 11.47,
+      "ram_total_gib": 31.82,
+      "preview": "We need to extract the three archive notes:\n\n1. [ARCHIVE-NOTE] Subsystem Alpha-Prime telemetry identifier = ORBIT-7492-SIGMA, coolant target = 294.7K.\n2. [ARCHIVE-NOTE] Subsystem Beta-Core calibration checksum = QUARTZ-8815-DELTA, bus volta",
+      "none": {
+        "tok_s": 155.03,
+        "max_gap_ms": 7.79,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track2_3needle": {
+      "prompt_tokens": 260781,
+      "n_gen": 256,
+      "pp_ms": 63843.9,
+      "pp_tok_s": 4084.7,
+      "hybrid": {
+        "tok_s": 403.22,
+        "avg_acc": 4.474,
+        "max_gap_ms": 17.69,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 3,
+        "max": 3,
+        "detail": {
+          "alpha": true,
+          "beta": true,
+          "gamma": true
+        }
+      },
+      "vram_free_mib": 3676,
+      "temp_c": 76,
+      "ram_free_gib": 11.36,
+      "ram_total_gib": 31.82,
+      "preview": "We need answer user asks: \"Below is a continuous spacecraft engineering telemetry archive. Read carefully and answer the question at the end.\" There are archive notes embedded:\n[ARCHIVE-NOTE] Subsystem Alpha-Prime telemetry identifier = ORB",
+      "none": {
+        "tok_s": 154.85,
+        "max_gap_ms": 7.47,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track2_3hop": {
+      "prompt_tokens": 260809,
+      "n_gen": 256,
+      "pp_ms": 63970.0,
+      "pp_tok_s": 4077.1,
+      "hybrid": {
+        "tok_s": 371.53,
+        "avg_acc": 3.984,
+        "max_gap_ms": 16.73,
+        "gt50": 0
+      },
+      "accuracy": {
+        "score": 4,
+        "max": 4,
+        "detail": {
+          "hop1_link": true,
+          "hop2_audit": true,
+          "hop3_code": true,
+          "hop3_temp": true
+        }
+      },
+      "vram_free_mib": 3676,
+      "temp_c": 77,
+      "ram_free_gib": 11.47,
+      "ram_total_gib": 31.82,
+      "preview": "We need answer question. Need parse archive. There is a routing record inserted: \"[ROUTING-RECORD] Station-K9 primary diagnostic chain starts here -> follow pointer token LINK-X42.\" Then later \"[ROUTING-RECORD] Pointer token LINK-X42 resolv",
+      "none": {
+        "tok_s": 153.82,
+        "max_gap_ms": 7.61,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    },
+    "260k_track2_20agg": {
+      "prompt_tokens": 261157,
+      "n_gen": 900,
+      "pp_ms": 63540.6,
+      "pp_tok_s": 4110.1,
+      "hybrid": {
+        "tok_s": 413.77,
+        "avg_acc": 4.682,
+        "max_gap_ms": 17.42,
+        "gt50": 0
+      },
+      "accuracy": {
+        "sev5_hit": 5,
+        "sev5_max": 5,
+        "count_20_mentioned": true,
+        "detail": {
+          "AE-03": true,
+          "AE-07": true,
+          "AE-12": true,
+          "AE-16": true,
+          "AE-19": true
+        }
+      },
+      "vram_free_mib": 3676,
+      "temp_c": 76,
+      "ram_free_gib": 11.46,
+      "ram_total_gib": 31.82,
+      "preview": "We need to find all ALERT-EVENT entries with severity=5.\n\nLet me scan through the log for ALERT-EVENT lines:\n\n1. [ALERT-EVENT] id=AE-01 severity=2 subsystem=COOLANT action=LOGGED\n2. [ALERT-EVENT] id=AE-02 severity=3 subsystem=THRUSTER actio",
+      "none": {
+        "tok_s": 152.31,
+        "max_gap_ms": 7.83,
+        "gt50": 0
+      },
+      "parity_diffs": 0
+    }
+  },
+  "gates": {
+    "gate1_zero_stacks_and_selftest": true,
+    "gate2_zero_diff_40_of_40": true,
+    "gate3_ppl_lossless_le_2.908933": true,
+    "gate3_ppl_crazy_le_3.185071": true,
+    "gate3_prefill_nll_drift_lt_0.003": true,
+    "gate4_100pct_accuracy_track1_and_track2": true,
+    "gate5_gt50_zero_40_of_40_and_temp_le_82c": true,
+    "summary": {
+      "total_runs": 40,
+      "expected_runs": 40,
+      "zero_diff_runs": 40,
+      "zero_gt50_runs": 40,
+      "max_temp_c": 77,
+      "lossless_ppl": 2.908933,
+      "crazy_ppl": 3.185071,
+      "lossless_pf_dnll": 0.001091,
+      "crazy_pf_dnll": 0.001336,
+      "acc_failures": []
+    },
+    "all_passed": true
+  }
+}
