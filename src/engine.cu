@@ -1837,7 +1837,9 @@ bool Qwen4Sm75Engine::ensure_graph_ver_seg(int T, std::string& err) {
     graph_ver_seg_tried_[T] = true;
     size_t vf0 = 0, vt0 = 0;
     cudaMemGetInfo(&vf0, &vt0);
-    const size_t min_free = d_pf_slab_ ? (96ULL << 20) : (180ULL << 20);
+    const size_t min_free = (T >= 12)
+        ? (d_pf_slab_ ? (160ULL << 20) : (320ULL << 20))
+        : (d_pf_slab_ ? (96ULL << 20)  : (180ULL << 20));
     if (vf0 < min_free) {
         std::fprintf(stderr, "[qwen4-sm75] Skipping 11-seg T=%d Tiered Verify Graphs (only %.0f MiB free)\n", T, vf0 / 1048576.0);
         return false;
@@ -2104,6 +2106,13 @@ bool Qwen4Sm75Engine::ensure_graph_pf_seg(bool need_taps, std::string& err) {
     if (graph_pf_seg_ready_[idx]) return true;
     if (graph_pf_seg_tried_[idx]) return false;
     graph_pf_seg_tried_[idx] = true;
+    size_t vf0 = 0, vt0 = 0;
+    cudaMemGetInfo(&vf0, &vt0);
+    if (vf0 < (144ULL << 20)) {
+        std::fprintf(stderr, "[qwen4-sm75] Skipping 11-seg Tiered Prefill-%d CUDA Graphs (taps=%d, only %.0f MiB free -> avoiding WDDM paging)\n",
+                     pf_cap_T_, idx, vf0 / 1048576.0);
+        return false;
+    }
     size_t tot_nodes = 0;
     for (int seg = 0; seg <= N_QSA; ++seg) {
         CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture pf_seg");
