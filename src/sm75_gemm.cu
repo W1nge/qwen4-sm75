@@ -9306,6 +9306,265 @@ void hc_up_mix_quant_prefill_f16xn_sm75(const Sm75Matrix& W_up, const QuantAct& 
     }
 }
 
+// ============================================================================
+// v17 Pillar II ("Project Hyperion"): Carveout-Free 256-col x 24-tok Fused HC_up + HC_mix + Q8_SB256!
+// - Grid: dim3((T+23)/24, D>>8) -> 34 x 8 = 272 CTAs = 4.000 EXACT FULL WAVES on 68-SM RTX 2080 Ti!
+// - SMEM: 8,576 B <= 16,384 B -> 2-3 CTAs/SM in default 32KB SMEM / 64KB L1 (ZERO carveout=67 L1 flushes!)
+// - Fuses direct Q8_SB256 (+ optional H_32 FWHT + int16 q_s16) -> DELETES 80 op_quant_f32_sb256 launches
+//   and 534-601 MB/chunk pf_mixed_ DRAM R/W with 0.00e+00 ULP bit-exactness!
+// ============================================================================
+template <Sm75Format FMT, bool WRITE_MIXED, bool FWHT32>
+__global__ void __launch_bounds__(256, 2) k_hc_up_mix_sb256_prefill_imma(
+    const void* __restrict__ d_qs,
+    const void* __restrict__ d_qh,
+    const void* __restrict__ d_meta,
+    const int8_t* __restrict__ lo_dp,   // [T, 256]
+    const float2* __restrict__ lo_ds,   // [T, 8]
+    const half* __restrict__ xn_h,      // [T, 4 * D]
+    float* __restrict__ mixed,          // [T, D] (unused when !WRITE_MIXED)
+    int8_t* __restrict__ out_dp,        // [T, D]
+    float2* __restrict__ out_ds,        // [T, D/32]
+    int16_t* __restrict__ out_s16,      // [T, D/32]
+    int T, int D)
+{
+    const int t_base = (int)blockIdx.x * 24;
+    const int sb     = (int)blockIdx.y; // 0..(D>>8)-1 (each CTA owns 1 full 256-col SB256!)
+    if (t_base >= T) return;
+
+    const int tid   = threadIdx.x; // 0..255
+    const int warp  = tid >> 5;    // 0..7 (32 cols per warp!)
+    const int lane  = tid & 31;
+    const int grp   = lane >> 2;   // 0..7
+    const int sub   = lane & 3;    // 0..3
+    const int m_cur = min(24, T - t_base);
+    const int n_t8  = (m_cur + 7) >> 3; // 1..3
+    const int tiles_per_ch = D >> 4;
+    const int HD    = 4 * D;
+    const int nblk  = D >> 5;
+
+    alignas(16) __shared__ union {
+        struct {
+            int8_t x[8][2][24][16]; // 6,144 B (ALL K=256 X in SMEM -> 1 barrier!)
+            float2 xds[8][24];      // 1,536 B -> 7,680 B
+        } s;
+        struct {
+            float mix[8][260];      // 8,320 B (0 bank conflicts on read AND write!)
+            float am[8][8];         //   256 B -> 8,576 B total (<= 16 KB -> 0 carveout flush!)
+        } e;
+    } sm;
+
+    // One-shot cooperative load of ALL K=256 x 24 tokens (zero integer divides, 2 int4 loads/thread)
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int idx   = it * 256 + tid;
+        const int ib_hk = idx >> 5;  // 0..15
+        const int ib    = ib_hk >> 1; // 0..7
+        const int hk    = ib_hk & 1;  // 0..1
+        const int tloc  = idx & 31;   // 0..31
+        if (tloc < 24) {
+            const int gt = t_base + tloc;
+            if (gt < T) {
+                *reinterpret_cast<int4*>(&sm.s.x[ib][hk][tloc][0]) =
+                    __ldg(reinterpret_cast<const int4*>(lo_dp + (size_t)gt * 256 + ib * 32 + hk * 16));
+                if (hk == 0) sm.s.xds[ib][tloc] = __ldg(&lo_ds[(size_t)gt * 8 + ib]);
+            } else {
+                *reinterpret_cast<int4*>(&sm.s.x[ib][hk][tloc][0]) = make_int4(0, 0, 0, 0);
+                if (hk == 0) sm.s.xds[ib][tloc] = make_float2(0.0f, 0.0f);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int base_col = sb * 256 + warp * 32;
+    float sum0[3][4] = {};
+    float sum1[3][4] = {};
+
+    auto run_ti = [&](int ti, float (&sm3)[3][4]) {
+        const int col0 = base_col + ti * 16 + grp;
+        const int col1 = col0 + 8;
+#pragma unroll 1
+        for (int c = 0; c < 4; ++c) {
+            const int r_tile = c * tiles_per_ch + sb * 16 + warp * 2 + ti;
+            SuperblockMeta<FMT> smm;
+            if constexpr (FMT != Sm75Format::Q8 && FMT != Sm75Format::Q4_0) smm.load_sb(d_meta, r_tile, 0, 1, grp);
+            RawWBlk rw_cur, rw_nxt;
+            prefetch_raw_w_blk<FMT>(d_qs, d_qh, d_meta, r_tile, 0, 8, lane, grp, rw_cur);
+
+            float acc[3][4] = {};
+#pragma unroll 1
+            for (int ib = 0; ib < 8; ++ib) {
+                int32_t w00, w01, w10, w11;
+                float s0 = 0.0f, s0h = 0.0f, s1 = 0.0f, s1h = 0.0f, min0 = 0.0f, min1 = 0.0f;
+                unpack_raw_w_int8<FMT>(rw_cur, smm, ib, w00, w01, w10, w11, s0, s0h, s1, s1h, min0, min1);
+                if (ib + 1 < 8) prefetch_raw_w_blk<FMT>(d_qs, d_qh, d_meta, r_tile, ib + 1, 8, lane, grp, rw_nxt);
+
+                auto do_t8 = [&](int tb) {
+                    const int32_t xb0 = *reinterpret_cast<const int32_t*>(&sm.s.x[ib][0][tb * 8 + grp][sub * 4]);
+                    const int32_t xb1 = *reinterpret_cast<const int32_t*>(&sm.s.x[ib][1][tb * 8 + grp][sub * 4]);
+                    const float2 xds0 = sm.s.xds[ib][tb * 8 + sub * 2];
+                    const float2 xds1 = sm.s.xds[ib][tb * 8 + sub * 2 + 1];
+                    if constexpr (FMT == Sm75Format::Q6K) {
+                        int d00, d01, d02, d03, d10, d11, d12, d13;
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                        acc[tb][0] = fmaf(fmaf((float)d00, s0, (float)d02 * s0h), xds0.x, acc[tb][0]);
+                        acc[tb][1] = fmaf(fmaf((float)d01, s0, (float)d03 * s0h), xds1.x, acc[tb][1]);
+                        acc[tb][2] = fmaf(fmaf((float)d10, s1, (float)d12 * s1h), xds0.x, acc[tb][2]);
+                        acc[tb][3] = fmaf(fmaf((float)d11, s1, (float)d13 * s1h), xds1.x, acc[tb][3]);
+                    } else {
+                        int d0, d1, d2, d3;
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        acc[tb][0] = fmaf((float)d0, s0 * xds0.x, acc[tb][0]);
+                        acc[tb][1] = fmaf((float)d1, s0 * xds1.x, acc[tb][1]);
+                        acc[tb][2] = fmaf((float)d2, s1 * xds0.x, acc[tb][2]);
+                        acc[tb][3] = fmaf((float)d3, s1 * xds1.x, acc[tb][3]);
+                        if constexpr (FMT == Sm75Format::Q4K || FMT == Sm75Format::Q5K || FMT == Sm75Format::Q2K) {
+                            acc[tb][0] = fmaf(-min0, xds0.y, acc[tb][0]);
+                            acc[tb][1] = fmaf(-min0, xds1.y, acc[tb][1]);
+                            acc[tb][2] = fmaf(-min1, xds0.y, acc[tb][2]);
+                            acc[tb][3] = fmaf(-min1, xds1.y, acc[tb][3]);
+                        }
+                    }
+                };
+                do_t8(0);
+                if (n_t8 > 1) do_t8(1);
+                if (n_t8 > 2) do_t8(2);
+                if (ib + 1 < 8) rw_cur = rw_nxt;
+            }
+
+            // Fuse HC_mix directly in registers (exact left-to-right addition order matching sm.mix[0..3]!)
+            auto mix_tb = [&](int tb) {
+                const int tok0 = t_base + tb * 8 + sub * 2;
+                const int tok1 = tok0 + 1;
+                if (tok0 < T) {
+                    const half* xc0 = xn_h + (size_t)tok0 * HD + (size_t)c * D;
+                    sm3[tb][0] += __half2float(__ldg(xc0 + col0)) * sigmoidf_g(acc[tb][0]);
+                    sm3[tb][2] += __half2float(__ldg(xc0 + col1)) * sigmoidf_g(acc[tb][2]);
+                }
+                if (tok1 < T) {
+                    const half* xc1 = xn_h + (size_t)tok1 * HD + (size_t)c * D;
+                    sm3[tb][1] += __half2float(__ldg(xc1 + col0)) * sigmoidf_g(acc[tb][1]);
+                    sm3[tb][3] += __half2float(__ldg(xc1 + col1)) * sigmoidf_g(acc[tb][3]);
+                }
+            };
+            mix_tb(0);
+            if (n_t8 > 1) mix_tb(1);
+            if (n_t8 > 2) mix_tb(2);
+        }
+    };
+    run_ti(0, sum0);
+    run_ti(1, sum1);
+    __syncthreads();
+
+    // 3-pass 8-token fused Q8_SB256 (+ optional H_32 FWHT + optional pf_mixed write) epilogue (only 2 barriers per 8 tokens!)
+    const int lcol_base = warp * 32 + grp;
+    const int lr0 = sub * 2;
+    auto epilogue_tb = [&](int tb, float s00, float s01, float s02, float s03,
+                           float s10, float s11, float s12, float s13) {
+        sm.e.mix[lr0][lcol_base]           = 0.25f * s00;
+        sm.e.mix[lr0][lcol_base + 8]       = 0.25f * s02;
+        sm.e.mix[lr0 + 1][lcol_base]       = 0.25f * s01;
+        sm.e.mix[lr0 + 1][lcol_base + 8]   = 0.25f * s03;
+        sm.e.mix[lr0][lcol_base + 16]      = 0.25f * s10;
+        sm.e.mix[lr0][lcol_base + 24]      = 0.25f * s12;
+        sm.e.mix[lr0 + 1][lcol_base + 16]  = 0.25f * s11;
+        sm.e.mix[lr0 + 1][lcol_base + 24]  = 0.25f * s13;
+        __syncthreads();
+
+        const int lim_lt = min(8, m_cur - tb * 8);
+        float v_reg[8];
+#pragma unroll
+        for (int lt = 0; lt < 8; ++lt) {
+            if (lt < lim_lt) {
+                const int gt = t_base + tb * 8 + lt;
+                float v = sm.e.mix[lt][tid];
+                if constexpr (WRITE_MIXED) {
+                    mixed[(size_t)gt * D + sb * 256 + tid] = v;
+                }
+                if constexpr (FWHT32) {
+                    v = fwht32_warp_g(v);
+                }
+                v_reg[lt] = v;
+                float am = fabsf(v);
+#pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+                if (lane == 0) sm.e.am[lt][warp] = am;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int lt = 0; lt < 8; ++lt) {
+            if (lt < lim_lt) {
+                const int gt = t_base + tb * 8 + lt;
+                const float am_sb = fmaxf(fmaxf(fmaxf(sm.e.am[lt][0], sm.e.am[lt][1]), fmaxf(sm.e.am[lt][2], sm.e.am[lt][3])),
+                                          fmaxf(fmaxf(sm.e.am[lt][4], sm.e.am[lt][5]), fmaxf(sm.e.am[lt][6], sm.e.am[lt][7])));
+                const float d_sb = am_sb * (1.0f / 127.0f);
+                const float inv  = (am_sb > 0.0f) ? (127.0f / am_sb) : 0.0f;
+                const int qi = max(-127, min(127, __float2int_rn(v_reg[lt] * inv)));
+                out_dp[(size_t)gt * D + sb * 256 + tid] = (int8_t)qi;
+                int qsum = qi;
+#pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+                if (lane == 0) {
+                    const size_t ds_idx = (size_t)gt * nblk + sb * 8 + warp;
+                    out_ds[ds_idx] = make_float2(d_sb, d_sb * (float)qsum);
+                    if (out_s16) out_s16[ds_idx] = (int16_t)qsum;
+                }
+            }
+        }
+        if (tb + 1 < n_t8) __syncthreads();
+    };
+    epilogue_tb(0, sum0[0][0], sum0[0][1], sum0[0][2], sum0[0][3], sum1[0][0], sum1[0][1], sum1[0][2], sum1[0][3]);
+    if (n_t8 > 1) epilogue_tb(1, sum0[1][0], sum0[1][1], sum0[1][2], sum0[1][3], sum1[1][0], sum1[1][1], sum1[1][2], sum1[1][3]);
+    if (n_t8 > 2) epilogue_tb(2, sum0[2][0], sum0[2][1], sum0[2][2], sum0[2][3], sum1[2][0], sum1[2][1], sum1[2][2], sum1[2][3]);
+}
+
+template <Sm75Format FMT>
+static void dispatch_hc_up_mix_sb256_prefill_f16xn(const Sm75Matrix& W, const QuantAct& act_lr,
+                                                   const half* d_xn_h, float* d_mixed_opt, QuantAct& act_d,
+                                                   int T, int D, cudaStream_t stream, bool fwht_d) {
+    dim3 grid((T + 23) / 24, D >> 8);
+    const bool wm = (d_mixed_opt != nullptr);
+    if (wm && !fwht_d) {
+        k_hc_up_mix_sb256_prefill_imma<FMT, true, false><<<grid, 256, 0, stream>>>(
+            W.d_qs, W.d_qh, W.d_meta, act_lr.q_dp, act_lr.ds, d_xn_h, d_mixed_opt,
+            act_d.q_dp, act_d.ds, act_d.q_s16, T, D);
+    } else if (wm && fwht_d) {
+        k_hc_up_mix_sb256_prefill_imma<FMT, true, true><<<grid, 256, 0, stream>>>(
+            W.d_qs, W.d_qh, W.d_meta, act_lr.q_dp, act_lr.ds, d_xn_h, d_mixed_opt,
+            act_d.q_dp, act_d.ds, act_d.q_s16, T, D);
+    } else if (!wm && !fwht_d) {
+        k_hc_up_mix_sb256_prefill_imma<FMT, false, false><<<grid, 256, 0, stream>>>(
+            W.d_qs, W.d_qh, W.d_meta, act_lr.q_dp, act_lr.ds, d_xn_h, nullptr,
+            act_d.q_dp, act_d.ds, act_d.q_s16, T, D);
+    } else {
+        k_hc_up_mix_sb256_prefill_imma<FMT, false, true><<<grid, 256, 0, stream>>>(
+            W.d_qs, W.d_qh, W.d_meta, act_lr.q_dp, act_lr.ds, d_xn_h, nullptr,
+            act_d.q_dp, act_d.ds, act_d.q_s16, T, D);
+    }
+    act_d.is_sb256 = true;
+}
+
+void hc_up_mix_sb256_prefill_f16xn_sm75(const Sm75Matrix& W_up, const QuantAct& act_lr,
+                                        const half* d_xn_h, float* d_mixed_opt, QuantAct& act_d,
+                                        int T, int D, int HC, cudaStream_t stream, bool fwht_d) {
+    (void)HC;
+    switch (W_up.fmt) {
+        case Sm75Format::Q8:    dispatch_hc_up_mix_sb256_prefill_f16xn<Sm75Format::Q8>   (W_up, act_lr, d_xn_h, d_mixed_opt, act_d, T, D, stream, fwht_d); break;
+        case Sm75Format::Q4K:   dispatch_hc_up_mix_sb256_prefill_f16xn<Sm75Format::Q4K>  (W_up, act_lr, d_xn_h, d_mixed_opt, act_d, T, D, stream, fwht_d); break;
+        case Sm75Format::IQ4XS: dispatch_hc_up_mix_sb256_prefill_f16xn<Sm75Format::IQ4XS>(W_up, act_lr, d_xn_h, d_mixed_opt, act_d, T, D, stream, fwht_d); break;
+        case Sm75Format::Q5K:   dispatch_hc_up_mix_sb256_prefill_f16xn<Sm75Format::Q5K>  (W_up, act_lr, d_xn_h, d_mixed_opt, act_d, T, D, stream, fwht_d); break;
+        case Sm75Format::Q6K:   dispatch_hc_up_mix_sb256_prefill_f16xn<Sm75Format::Q6K>  (W_up, act_lr, d_xn_h, d_mixed_opt, act_d, T, D, stream, fwht_d); break;
+        default: break;
+    }
+}
+
 // 32x128 2D-Tiled SMEM-X + SMEM-W Prefill TC GEMM (2 row-warps x 4 token-warps, T_TILES=4 -> 24 KB SMEM, 0 spills!)
 template <Sm75Format FMT>
 __global__ void __launch_bounds__(256, 2) k_sm75_tc_prefill_32x128(

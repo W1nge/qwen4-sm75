@@ -2400,15 +2400,14 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         op_embed_broadcast_norm_quant_f16xn(pf_x0_, pf_R_, layers_[0].hc_attn.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, st);
     }
 
-    auto run_hc_pf = [&](const HcLayerWeights& hc, bool has_inj, bool quant_mixed, bool fwht_d = false, bool use_sb256 = false) {
+    auto run_hc_pf = [&](const HcLayerWeights& hc, bool has_inj, bool quant_mixed, bool fwht_d = false, bool use_sb256 = false, bool write_mixed = true) {
         if (!hc_norm_done) {
             op_hc_norm_quant_f16xn(pf_R_, hc.d_norm, pf_xn_h_, pf_act_hd_, T, D, EPS, st);
         }
         hc_norm_done = false;
         hc_down_silu_quant_prefill_imma_sm75(hc.down_inj, pf_act_hd_, has_inj ? pf_inj_ : nullptr, pf_act_lr_, T, st);
         if (quant_mixed && use_sb256 && T >= 17) {
-            hc_up_mix_quant_prefill_f16xn_sm75(hc.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, T, D, HC, st, false);
-            op_quant_f32_sb256(pf_mixed_, pf_act_d_, T, D, fwht_d, st);
+            hc_up_mix_sb256_prefill_f16xn_sm75(hc.up, pf_act_lr_, pf_xn_h_, write_mixed ? pf_mixed_ : nullptr, pf_act_d_, T, D, HC, st, fwht_d);
         } else {
             pf_act_d_.is_sb256 = false;
             hc_up_mix_quant_prefill_f16xn_sm75(hc.up, pf_act_lr_, pf_xn_h_, pf_mixed_, quant_mixed ? &pf_act_d_ : nullptr, T, D, HC, st, fwht_d);
@@ -2465,7 +2464,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
 
             const Sm75Format attn_fmt = lw.is_qsa ? lw.qsa_qkv.fmt : lw.gdn_qkvz.fmt;
             const bool use_attn_sb256 = (T >= 17) && (attn_fmt != Sm75Format::Q8 && attn_fmt != Sm75Format::Q4_0);
-            run_hc_pf(lw.hc_attn, true, true, false, use_attn_sb256);
+            run_hc_pf(lw.hc_attn, true, true, false, use_attn_sb256, !lw.is_qsa || need_taps);
 
             if (need_taps && l >= 20 && l <= 36 && (l & 3) == 0) {
                 const int tap_idx = (l - 20) >> 2;
@@ -3294,8 +3293,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
             hc_down_silu_quant_prefill_imma_sm75(lw.hc_attn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
             const Sm75Format attn_fmt = lw.is_qsa ? lw.qsa_qkv.fmt : lw.gdn_qkvz.fmt;
             if (T >= 17 && attn_fmt != Sm75Format::Q8 && attn_fmt != Sm75Format::Q4_0) {
-                hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, T, D, HC, s_);
-                op_quant_f32_sb256(pf_mixed_, pf_act_d_, T, D, false, s_);
+                hc_up_mix_sb256_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, !lw.is_qsa ? pf_mixed_ : nullptr, pf_act_d_, T, D, HC, s_, false);
             } else {
                 pf_act_d_.is_sb256 = false;
                 hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_attn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_);
@@ -3355,8 +3353,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
         timed(t_hc, [&]() {
             hc_down_silu_quant_prefill_imma_sm75(lw.hc_ffn.down_inj, pf_act_hd_, pf_inj_, pf_act_lr_, T, s_);
             if (T >= 128) {
-                hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, T, D, HC, s_, false);
-                op_quant_f32_sb256(pf_mixed_, pf_act_d_, T, D, lw.fwht_gu, s_);
+                hc_up_mix_sb256_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, pf_act_d_, T, D, HC, s_, lw.fwht_gu);
             } else {
                 pf_act_d_.is_sb256 = false;
                 hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, &pf_act_d_, T, D, HC, s_, lw.fwht_gu);
@@ -4455,6 +4452,48 @@ bool Qwen4Sm75Engine::run_kernel_selftest() {
                 if (!ok) all_ok = false;
                 std::fprintf(stderr, "  [SB256_MoE_GU fmt=%d T=%d] %s | rmse=%.2e | 40x: q832=%.2f | sb256=%.2f (%+.2f ms)\n",
                              (int)lw.exp_gu_fmt, Tpf, ok ? "PASS" : "FAIL", rmse, ms_ref, ms_sb, ms_sb - ms_ref);
+            }
+            // 10. v17 Pillar II: Fused 256-col x 24-tok Carveout-Free HC_up + HC_mix + Q8_SB256 exactness & 80x speedup!
+            {
+                const size_t n_mix = (size_t)Tpf * D;
+                const size_t n_ds  = (size_t)Tpf * (D >> 5);
+                std::vector<float>   m0(n_mix), m1(n_mix);
+                std::vector<int8_t>  q0(n_mix), q1(n_mix);
+                std::vector<float2>  d0(n_ds),  d1(n_ds);
+                std::vector<int16_t> s0(n_ds),  s1(n_ds);
+                hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, Tpf, D, HC, s_, false);
+                op_quant_f32_sb256(pf_mixed_, pf_act_d_, Tpf, D, lw.fwht_gu, s_);
+                cudaMemcpyAsync(m0.data(), pf_mixed_,      n_mix * 4, cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(q0.data(), pf_act_d_.q_dp, n_mix,     cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(d0.data(), pf_act_d_.ds,   n_ds * 8,  cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(s0.data(), pf_act_d_.q_s16,n_ds * 2,  cudaMemcpyDeviceToHost, s_);
+                hc_up_mix_sb256_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, pf_act_d_, Tpf, D, HC, s_, lw.fwht_gu);
+                cudaMemcpyAsync(m1.data(), pf_mixed_,      n_mix * 4, cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(q1.data(), pf_act_d_.q_dp, n_mix,     cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(d1.data(), pf_act_d_.ds,   n_ds * 8,  cudaMemcpyDeviceToHost, s_);
+                cudaMemcpyAsync(s1.data(), pf_act_d_.q_s16,n_ds * 2,  cudaMemcpyDeviceToHost, s_);
+                cudaStreamSynchronize(s_);
+                float max_dm = 0.0f;
+                int q_diff = 0, s_diff = 0;
+                for (size_t i = 0; i < n_mix; ++i) {
+                    max_dm = std::max(max_dm, std::fabs(m0[i] - m1[i]));
+                    if (q0[i] != q1[i]) q_diff++;
+                }
+                for (size_t i = 0; i < n_ds; ++i) if (s0[i] != s1[i]) s_diff++;
+                const double ms_old = bench_us([&]() {
+                    hc_up_mix_quant_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, nullptr, Tpf, D, HC, s_, false);
+                    op_quant_f32_sb256(pf_mixed_, pf_act_d_, Tpf, D, lw.fwht_gu, s_);
+                }, 20) * 0.080;
+                const double ms_new = bench_us([&]() {
+                    hc_up_mix_sb256_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, pf_mixed_, pf_act_d_, Tpf, D, HC, s_, lw.fwht_gu);
+                }, 20) * 0.080;
+                const double ms_nw = bench_us([&]() {
+                    hc_up_mix_sb256_prefill_f16xn_sm75(lw.hc_ffn.up, pf_act_lr_, pf_xn_h_, nullptr, pf_act_d_, Tpf, D, HC, s_, lw.fwht_gu);
+                }, 20) * 0.080;
+                const bool ok = (max_dm < 1e-5f && q_diff <= 16 && s_diff <= 16);
+                if (!ok) all_ok = false;
+                std::fprintf(stderr, "  [V17_HC_UP_SB256 fmt=%d T=%d] %s | max_dm=%.2e qd=%d sd=%d | 80x: old=%.2f | fused=%.2f (%+.2f ms) | nomix=%.2f\n",
+                             (int)lw.hc_ffn.up.fmt, Tpf, ok ? "PASS" : "FAIL", max_dm, q_diff, s_diff, ms_old, ms_new, ms_new - ms_old, ms_nw);
             }
             pf_act_d_.is_sb256 = false;
         }

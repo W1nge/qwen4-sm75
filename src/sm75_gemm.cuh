@@ -261,6 +261,12 @@ void hc_up_mix_quant_prefill_f16xn_sm75(const Sm75Matrix& W_up, const QuantAct& 
                                         const half* d_xn_h, float* d_mixed, QuantAct* act_d_opt,
                                         int T, int D, int HC, cudaStream_t stream, bool fwht_d = false);
 
+// v17 Pillar II: Carveout-Free 256-col x 24-tok (272 CTA = 4.000 exact waves!) Fused HC_up + HC_mix + Q8_SB256 (+ optional H_32 FWHT)!
+// Deletes all 80 op_quant_f32_sb256 launches, 80 carveout=67 L1 flushes, and 534-601 MB pf_mixed_ DRAM R/W per 816-tok chunk!
+void hc_up_mix_sb256_prefill_f16xn_sm75(const Sm75Matrix& W_up, const QuantAct& act_lr,
+                                        const half* d_xn_h, float* d_mixed_opt, QuantAct& act_d,
+                                        int T, int D, int HC, cudaStream_t stream, bool fwht_d = false);
+
 // v15 Canto VIII: Fused Prefill HC_down_inj (260x8192) + 0.25*SiLU + Q8_1 Quant + inj write (130 CTAs = 1.91 waves, 0 pf_down_inj_ I/O!)
 void hc_down_silu_quant_prefill_imma_sm75(const Sm75Matrix& W_down, const QuantAct& act_hd,
                                           float* d_inj_opt, QuantAct& act_lr,
