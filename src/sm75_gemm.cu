@@ -6782,13 +6782,14 @@ void df2_gu_swiglu_quant_q4_0(const Sm75Matrix& W_gu, const QuantAct& act_in,
                               QuantAct& act_out, int I, cudaStream_t stream) {
     k_df2_gu_swiglu_quant_q4_0<<<I >> 5, 128, 0, stream>>>(
         W_gu.d_qs, W_gu.d_meta, act_in.q_tc, act_in.ds,
-        act_out.q_dp, act_out.q_tc, act_out.ds, I, W_gu.K);
+        nullptr, act_out.q_tc, act_out.ds, I, W_gu.K);
 }
 
 // df2_mat_q4_0_t8 / sk2 / conv_res wrappers are defined right below their kernels at EOF.
 
 void df2_lm_topk16_sm75(const Sm75Matrix& W_lm, const QuantAct& act,
                         float* d_cval, int32_t* d_cidx, int n_blocks, cudaStream_t stream) {
+    // 8,120 B SMEM -> 8,192 B aligned x 4 CTAs/SM = 32,768 B exact (fits default 32KB SMEM/64KB L1 with ZERO carveout flush!)
     if (W_lm.fmt == Sm75Format::IQ2S) {
         k_df2_lm_topk16_tc<Sm75Format::IQ2S><<<n_blocks, 256, 0, stream>>>(
             W_lm.d_qs, W_lm.d_qh, W_lm.d_meta, act.q_tc, act.ds, d_cval, d_cidx, W_lm.M, W_lm.K);

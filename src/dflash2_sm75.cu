@@ -30,7 +30,7 @@ struct Df2AllocCursor {
 };
 
 constexpr int kDf2AttnChunks = 32;
-constexpr int kDf2TopBlocks  = 204; // 3 x 68 SMs = exact 3.000 balanced waves (NC=3264 -> -20% topk_merge!)
+constexpr int kDf2TopBlocks  = 272; // 4 x 68 SMs = exact 4.000 waves = 100% SM occupancy (32 warps/SM) on TU102!
 constexpr int kCoreVocabBase = 151936;
 constexpr int kCoreSpecStart = 248040;
 constexpr int kCoreSpecCount = 64;
@@ -65,7 +65,7 @@ __device__ __forceinline__ void df2_warp_quantize_32(
     for (int off = 16; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
 
     if (lane == 0) ds[(size_t)t * nblk + b] = make_float2(d, d * (float)qsum);
-    q_dp[(size_t)t * K + b * 32 + lane] = q8;
+    if (q_dp) q_dp[(size_t)t * K + b * 32 + lane] = q8;
 
     if (write_tc) {
         uint32_t b0 = (uint32_t)(uint8_t)q8;
@@ -944,12 +944,34 @@ __global__ void __launch_bounds__(256) k_df2_topk_merge(
     }
 }
 
-__device__ __forceinline__ float df2_q4row_at(const uint8_t* row, int i) {
+__device__ __forceinline__ float df2_q4row_at(const uint8_t* __restrict__ row, int i) {
     const uint8_t* blk = row + (size_t)(i >> 5) * 18;
-    const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+    const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk))));
     const int j = i & 31;
-    const int byte = blk[2 + (j & 15)];
+    const int byte = (int)__ldg(blk + 2 + (j & 15));
     return (float)((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
+}
+
+__device__ __forceinline__ float df2_q4row_dot8(const uint8_t* __restrict__ row, int lane, const float* __restrict__ vp) {
+    const int blk_idx = lane >> 2;
+    const int sub4    = lane & 3;
+    const uint8_t* blk = row + (size_t)blk_idx * 18;
+    const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk))));
+    const int off = (sub4 & 1) ? 8 : 0;
+    const bool is_hi = (sub4 >= 2);
+    const float* v = vp + lane * 8;
+    float dot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint16_t u16 = __ldg(reinterpret_cast<const uint16_t*>(blk + 2 + off + k * 2));
+        const int b0 = (int)(u16 & 0xFFu);
+        const int b1 = (int)(u16 >> 8);
+        const int q0 = (is_hi ? (b0 >> 4) : (b0 & 15)) - 8;
+        const int q1 = (is_hi ? (b1 >> 4) : (b1 & 15)) - 8;
+        dot = fmaf((float)q0, v[k * 2 + 0], dot);
+        dot = fmaf((float)q1, v[k * 2 + 1], dot);
+    }
+    return dot * d;
 }
 
 template <bool Q4>
@@ -958,7 +980,7 @@ __global__ void __launch_bounds__(256, 1) k_df2_select(
     const uint8_t* __restrict__ pred_cb, const uint8_t* __restrict__ succ_cb,
     int rank, int rows, const int32_t* __restrict__ anchor_tok,
     int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
-    float* __restrict__ out_sel_sc = nullptr)
+    float* __restrict__ out_sel_sc = nullptr, float* __restrict__ hp_cache = nullptr)
 {
     __shared__ float vp[256];
     __shared__ float sc[16];
@@ -973,30 +995,29 @@ __global__ void __launch_bounds__(256, 1) k_df2_select(
     const size_t hp_slice = (size_t)rows * rank;
     auto eval_step = [&](int i, int ptok) {
         const size_t hpoff = (size_t)i * rank + tid;
-        float hpv = hp[hpoff];
-        for (int sk = 1; sk < sk_hp; ++sk) hpv += hp[(size_t)sk * hp_slice + hpoff];
+        float hpv = __ldg(hp + hpoff);
+        for (int sk = 1; sk < sk_hp; ++sk) hpv += __ldg(hp + (size_t)sk * hp_slice + hpoff);
+        if (hp_cache && sk_hp > 1) hp_cache[hpoff] = hpv;
         if constexpr (Q4) {
             vp[tid] = df2_q4row_at(pred_cb + (size_t)ptok * row_bytes_q4, tid) * hpv;
         } else {
-            uint16_t h = reinterpret_cast<const uint16_t*>(pred_cb)[(size_t)ptok * rank + tid];
+            uint16_t h = __ldg(reinterpret_cast<const uint16_t*>(pred_cb) + (size_t)ptok * rank + tid);
             vp[tid] = __uint_as_float((uint32_t)h << 16) * hpv;
         }
         __syncthreads();
 
         for (int j = w * 2; j < w * 2 + 2; ++j) {
-            const int t = tok[i * 16 + j];
+            const int t = __ldg(tok + i * 16 + j);
             float acc = 0.0f;
             if constexpr (Q4) {
-                const uint8_t* row = succ_cb + (size_t)t * row_bytes_q4;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) acc = fmaf(df2_q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+                acc = df2_q4row_dot8(succ_cb + (size_t)t * row_bytes_q4, lane, vp);
             } else {
                 const uint16_t* row = reinterpret_cast<const uint16_t*>(succ_cb) + (size_t)t * rank + lane * 8;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) acc = fmaf(__uint_as_float((uint32_t)row[e] << 16), vp[lane * 8 + e], acc);
+                for (int e = 0; e < 8; ++e) acc = fmaf(__uint_as_float((uint32_t)__ldg(row + e) << 16), vp[lane * 8 + e], acc);
             }
             acc = df2_warp_sum(acc);
-            if (lane == 0) sc[j] = unary[i * 16 + j] + acc;
+            if (lane == 0) sc[j] = __ldg(unary + i * 16 + j) + acc;
         }
         __syncthreads();
     };
@@ -1148,30 +1169,28 @@ __global__ void __launch_bounds__(256) k_df2_select_cont(
         if (step_i >= rows) break;
         const int ptok = sm_prev;
         const size_t hpoff = (size_t)step_i * rank + tid;
-        float hpv = hp[hpoff];
-        for (int sk = 1; sk < sk_hp; ++sk) hpv += hp[(size_t)sk * hp_slice + hpoff];
+        float hpv = __ldg(hp + hpoff);
+        for (int sk = 1; sk < sk_hp; ++sk) hpv += __ldg(hp + (size_t)sk * hp_slice + hpoff);
         if constexpr (Q4) {
             vp[tid] = df2_q4row_at(pred_cb + (size_t)ptok * row_bytes_q4, tid) * hpv;
         } else {
-            uint16_t h = reinterpret_cast<const uint16_t*>(pred_cb)[(size_t)ptok * rank + tid];
+            uint16_t h = __ldg(reinterpret_cast<const uint16_t*>(pred_cb) + (size_t)ptok * rank + tid);
             vp[tid] = __uint_as_float((uint32_t)h << 16) * hpv;
         }
         __syncthreads();
 
         for (int j = w * 2; j < w * 2 + 2; ++j) {
-            const int t = tok[step_i * 16 + j];
+            const int t = __ldg(tok + step_i * 16 + j);
             float acc = 0.0f;
             if constexpr (Q4) {
-                const uint8_t* row = succ_cb + (size_t)t * row_bytes_q4;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) acc = fmaf(df2_q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+                acc = df2_q4row_dot8(succ_cb + (size_t)t * row_bytes_q4, lane, vp);
             } else {
                 const uint16_t* row = reinterpret_cast<const uint16_t*>(succ_cb) + (size_t)t * rank + lane * 8;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) acc = fmaf(__uint_as_float((uint32_t)row[e] << 16), vp[lane * 8 + e], acc);
+                for (int e = 0; e < 8; ++e) acc = fmaf(__uint_as_float((uint32_t)__ldg(row + e) << 16), vp[lane * 8 + e], acc);
             }
             acc = df2_warp_sum(acc);
-            if (lane == 0) sc[j] = unary[step_i * 16 + j] + acc;
+            if (lane == 0) sc[j] = __ldg(unary + step_i * 16 + j) + acc;
         }
         __syncthreads();
 
@@ -1608,7 +1627,7 @@ bool Dflash2Sm75::record_context_ops(const float* d_taps_packed, int n_ctx, cuda
     int sk_fc = sm75_matmul_splitk(fc_w_, qa_tap_, nullptr, d_fcy_, n_ctx, d_split_, st);
     k_df2_rms_quant<<<n_ctx, 256, 0, st>>>(
         (sk_fc > 1) ? d_split_ : d_fcy_, d_hidden_norm_, nullptr,
-        qa_ctx_.q_dp, qa_ctx_.q_tc, qa_ctx_.ds,
+        (n_ctx >= 4) ? nullptr : qa_ctx_.q_dp, qa_ctx_.q_tc, qa_ctx_.ds,
         n_ctx, N_, eps_, (n_ctx >= 4), sk_fc);
 
     int sk_kv = 1;
@@ -1633,7 +1652,7 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
     // Build [anchor_emb, 7 x mask_emb] -> d_h, apply layer 0 input_layernorm -> d_xn & qa_blk
     k_df2_init_block_rms_quant<<<kRows, 256, 0, st>>>(
         d_anchor_emb_, d_mask_emb_, layers_[0].d_in_ln, d_h_, d_xn_,
-        qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, eps_);
+        nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, eps_);
 
     auto mat_dyn_t8 = [&](const Sm75Matrix& W, const QuantAct& act, float* d_y, float* d_spl) -> int {
         if (W.fmt == Sm75Format::Q4_0) {
@@ -1649,7 +1668,7 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
         const float* dyn_a = (sk_akp > 1) ? d_split_dyn_ : d_dyn_;
         k_df2_conv_quant<<<dim3((N_ >> 5) / 8, kRows), 256, 0, st>>>(
             d_xn_, dyn_a, 512, sk_akp, lw.d_base_a, N_, group_,
-            qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, kRows);
+            nullptr, qa_blk_.q_tc, qa_blk_.ds, kRows);
         if (lw.qkv.fmt == Sm75Format::Q4_0) df2_mat_q4_0_t8(lw.qkv, qa_blk_, d_qkv_, st);
         else sm75_matmul(lw.qkv, qa_blk_, nullptr, d_qkv_, kRows, d_split_, st);
 
@@ -1660,26 +1679,26 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
             d_qn_, d_kring_[l], d_vring_[l], d_kblk_, d_vblk_,
             d_ring_tag_, d_meta_, d_part_, kRing, window_, NH_, NKV_);
         k_df2_attn_merge_quant<<<dim3(kRows, NH_ / 2), 64, 0, st>>>(
-            d_part_, qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, NH_);
+            d_part_, nullptr, qa_blk_.q_tc, qa_blk_.ds, NH_);
         if (lw.o_proj.fmt == Sm75Format::Q4_0) {
             df2_mat_conv_res_q4_0_t8(lw.o_proj, qa_blk_, dyn_a, 256, 512, sk_akp,
                                      lw.d_base_a + 2 * N_, d_h_, d_ss_part_, group_, st);
             k_df2_rms_quant_hiocc<<<dim3(N_ / 256, kRows), 256, 0, st>>>(
                 d_h_, d_ss_part_, lw.d_post_ln, d_xn_,
-                qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, 0);
+                nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, 0);
         } else {
             int sk_o = sm75_matmul_splitk(lw.o_proj, qa_blk_, nullptr, d_o_, kRows, d_split_, st);
             k_df2_conv_rms_quant<<<kRows, 256, 0, st>>>(
                 (sk_o > 1) ? d_split_ : d_o_, sk_o, dyn_a, 256, 512, sk_akp, lw.d_base_a + 2 * N_, d_h_,
                 lw.d_post_ln, d_xn_,
-                qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, group_, eps_, 1);
+                nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, group_, eps_, 1);
         }
 
         int sk_mkp = mat_dyn_t8(lw.mkp, qa_blk_, d_dyn_, d_split_dyn_);
         const float* dyn_m = (sk_mkp > 1) ? d_split_dyn_ : d_dyn_;
         k_df2_conv_quant<<<dim3((N_ >> 5) / 8, kRows), 256, 0, st>>>(
             d_xn_, dyn_m, 512, sk_mkp, lw.d_base_m, N_, group_,
-            qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, kRows);
+            nullptr, qa_blk_.q_tc, qa_blk_.ds, kRows);
         df2_gu_swiglu_quant_q4_0(lw.gu, qa_blk_, qa_i_, I_, st);
 
         const float* next_ln = (l + 1 < L_) ? layers_[l + 1].d_in_ln : d_final_norm_;
@@ -1691,13 +1710,13 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
             const int nrows  = (l + 1 < L_) ? kRows : kDrafts;
             k_df2_rms_quant_hiocc<<<dim3(N_ / 256, nrows), 256, 0, st>>>(
                 d_h_, d_ss_part_, next_ln, next_out,
-                qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, rshift);
+                nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, rshift);
         } else {
             int sk_dn = sm75_matmul_splitk(lw.down, qa_i_, nullptr, d_mlp_, kRows, d_split_, st);
             k_df2_conv_rms_quant<<<kRows, 256, 0, st>>>(
                 (sk_dn > 1) ? d_split_ : d_mlp_, sk_dn, dyn_m, 256, 512, sk_mkp, lw.d_base_m + 2 * N_, d_h_,
                 next_ln, next_out,
-                qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, group_, eps_, (l + 1 < L_) ? 1 : 2);
+                nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, group_, eps_, (l + 1 < L_) ? 1 : 2);
         }
     }
 
@@ -1709,16 +1728,16 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
     if (cb_is_q4_) {
         k_df2_select<true><<<1, 256, 0, st>>>(
             hp_src, sk_sel, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_,
-            rank_, kDrafts, d_meta_ + 2, d_out_tok_, d_out_prob_, d_sel_sc_);
+            rank_, kDrafts, d_meta_ + 2, d_out_tok_, d_out_prob_, d_sel_sc_, d_hsel_);
         k_df2_select_cont<true><<<8, 256, 0, st>>>(
-            hp_src, sk_sel, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_,
+            d_hsel_, 1, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_,
             rank_, kDrafts, d_out_tok_, d_out_prob_);
     } else {
         k_df2_select<false><<<1, 256, 0, st>>>(
             hp_src, sk_sel, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_,
-            rank_, kDrafts, d_meta_ + 2, d_out_tok_, d_out_prob_, d_sel_sc_);
+            rank_, kDrafts, d_meta_ + 2, d_out_tok_, d_out_prob_, d_sel_sc_, d_hsel_);
         k_df2_select_cont<false><<<8, 256, 0, st>>>(
-            hp_src, sk_sel, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_,
+            d_hsel_, 1, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_,
             rank_, kDrafts, d_out_tok_, d_out_prob_);
     }
     return true;
@@ -1852,35 +1871,35 @@ void Dflash2Sm75::profile_stages(const float* d_taps_packed, int n_ctx, int anch
     };
     double t_ctx = (n_ctx > 0) ? ev_ms([&]() { record_context_ops(d_taps_packed, n_ctx, s_); }) : 0.0;
     double t_init = ev_ms([&]() {
-        k_df2_init_block_rms_quant<<<kRows, 256, 0, s_>>>(d_anchor_emb_, d_mask_emb_, layers_[0].d_in_ln, d_h_, d_xn_, qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, eps_);
+        k_df2_init_block_rms_quant<<<kRows, 256, 0, s_>>>(d_anchor_emb_, d_mask_emb_, layers_[0].d_in_ln, d_h_, d_xn_, nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, eps_);
     });
     double t_akp_conv = 0, t_qkv = 0, t_attn = 0, t_o_conv = 0, t_mkp_conv = 0, t_gu_sw = 0, t_dn_conv = 0;
     const LayerW& lw = layers_[0];
     int sk_akp = 1, sk_o = 1, sk_mkp = 1, sk_dn = 1;
     t_akp_conv = ev_ms([&]() {
         df2_mat_q4_0_t8_sk2(lw.akp, qa_blk_, d_split_dyn_, s_);
-        k_df2_conv_quant<<<dim3((N_ >> 5) / 8, kRows), 256, 0, s_>>>(d_xn_, d_split_dyn_, 512, 2, lw.d_base_a, N_, group_, qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, kRows);
+        k_df2_conv_quant<<<dim3((N_ >> 5) / 8, kRows), 256, 0, s_>>>(d_xn_, d_split_dyn_, 512, 2, lw.d_base_a, N_, group_, nullptr, qa_blk_.q_tc, qa_blk_.ds, kRows);
     }) * L_;
     t_qkv = ev_ms([&]() { df2_mat_q4_0_t8(lw.qkv, qa_blk_, d_qkv_, s_); }) * L_;
     t_attn = ev_ms([&]() {
         k_df2_norm_rope_qkv_blk<<<dim3(kRows, NH_ + NKV_), 128, 0, s_>>>(d_qkv_, lw.d_q_norm, lw.d_k_norm, d_meta_, d_rope_inv_, d_qn_, d_kblk_, d_vblk_, NH_, NKV_, eps_);
         k_df2_attn_split<<<dim3(NKV_, kDf2AttnChunks), 128, 0, s_>>>(d_qn_, d_kring_[0], d_vring_[0], d_kblk_, d_vblk_, d_ring_tag_, d_meta_, d_part_, kRing, window_, NH_, NKV_);
-        k_df2_attn_merge_quant<<<dim3(kRows, NH_ / 2), 64, 0, s_>>>(d_part_, qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, NH_);
+        k_df2_attn_merge_quant<<<dim3(kRows, NH_ / 2), 64, 0, s_>>>(d_part_, nullptr, qa_blk_.q_tc, qa_blk_.ds, NH_);
     }) * L_;
     t_o_conv = ev_ms([&]() {
         df2_mat_conv_res_q4_0_t8(lw.o_proj, qa_blk_, d_split_dyn_, 256, 512, 2, lw.d_base_a + 2 * N_, d_h_, d_ss_part_, group_, s_);
-        k_df2_rms_quant_hiocc<<<dim3(N_ / 256, kRows), 256, 0, s_>>>(d_h_, d_ss_part_, lw.d_post_ln, d_xn_, qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, 0);
+        k_df2_rms_quant_hiocc<<<dim3(N_ / 256, kRows), 256, 0, s_>>>(d_h_, d_ss_part_, lw.d_post_ln, d_xn_, nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, 0);
     }) * L_;
     t_mkp_conv = ev_ms([&]() {
         df2_mat_q4_0_t8_sk2(lw.mkp, qa_blk_, d_split_dyn_, s_);
-        k_df2_conv_quant<<<dim3((N_ >> 5) / 8, kRows), 256, 0, s_>>>(d_xn_, d_split_dyn_, 512, 2, lw.d_base_m, N_, group_, qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, kRows);
+        k_df2_conv_quant<<<dim3((N_ >> 5) / 8, kRows), 256, 0, s_>>>(d_xn_, d_split_dyn_, 512, 2, lw.d_base_m, N_, group_, nullptr, qa_blk_.q_tc, qa_blk_.ds, kRows);
     }) * L_;
     t_gu_sw = ev_ms([&]() {
         df2_gu_swiglu_quant_q4_0(lw.gu, qa_blk_, qa_i_, I_, s_);
     }) * L_;
     t_dn_conv = ev_ms([&]() {
         df2_mat_conv_res_q4_0_t8(lw.down, qa_i_, d_split_dyn_, 256, 512, 2, lw.d_base_m + 2 * N_, d_h_, d_ss_part_, group_, s_);
-        k_df2_rms_quant_hiocc<<<dim3(N_ / 256, kRows), 256, 0, s_>>>(d_h_, d_ss_part_, layers_[1].d_in_ln, d_xn_, qa_blk_.q_dp, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, 0);
+        k_df2_rms_quant_hiocc<<<dim3(N_ / 256, kRows), 256, 0, s_>>>(d_h_, d_ss_part_, layers_[1].d_in_ln, d_xn_, nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, 0);
     }) * L_;
     double t_lm = ev_ms([&]() {
         df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, kDf2TopBlocks, s_);
@@ -1892,8 +1911,8 @@ void Dflash2Sm75::profile_stages(const float* d_taps_packed, int n_ctx, int anch
     double t_sel = ev_ms([&]() {
         int sk_sel = sm75_matmul_splitk(sel_proj_w_, qa_blk_, nullptr, d_hsel_, kDrafts, d_split_, s_);
         const float* hp_s = (sk_sel > 1) ? d_split_ : d_hsel_;
-        k_df2_select<true><<<1, 256, 0, s_>>>(hp_s, sk_sel, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_, rank_, kDrafts, d_meta_ + 2, d_out_tok_, d_out_prob_);
-        k_df2_select_cont<true><<<8, 256, 0, s_>>>(hp_s, sk_sel, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_, rank_, kDrafts, d_out_tok_, d_out_prob_);
+        k_df2_select<true><<<1, 256, 0, s_>>>(hp_s, sk_sel, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_, rank_, kDrafts, d_meta_ + 2, d_out_tok_, d_out_prob_, nullptr, d_hsel_);
+        k_df2_select_cont<true><<<8, 256, 0, s_>>>(d_hsel_, 1, d_top_val_, d_top_tok_, d_pred_cb_, d_succ_cb_, rank_, kDrafts, d_out_tok_, d_out_prob_);
     });
     ensure_graph(n_ctx, d_taps_packed);
     double t_graph_gpu = ev_ms([&]() { cudaGraphLaunch(graphs_[n_ctx], s_); });

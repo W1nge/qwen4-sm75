@@ -470,16 +470,16 @@ static bool run_generation(
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
 
-    // Online MoE-cost-aware expected-throughput adaptive T* state (exact SM75 V14 Odyssey silicon curve incl. T=8->9 m8n8k16 tile step!)
+    // Online MoE-cost-aware expected-throughput adaptive T* state (exact SM75 V15 Ithaca silicon curve incl. 512t Router T=5..16!)
     double ema_draft = 0.90;
     double ema_ver[17] = {
-        0.0, 6.82, 8.51, 8.95, 9.45, 9.95, 10.45, 11.00, 11.55,
-        12.95, 13.30, 13.65, 13.98, 14.30, 14.62, 14.92, 15.20
+        0.0, 6.68, 8.38, 8.85, 9.40, 9.82, 10.22, 10.65, 11.15,
+        12.40, 12.70, 13.00, 13.28, 13.55, 13.80, 14.02, 14.24
     };
     if (speed_tier >= 2) {
         const double cv[17] = {
-            0.0, 5.16, 6.40, 6.72, 6.95, 7.45, 7.98, 8.32, 8.60,
-            10.50, 10.82, 11.18, 11.53, 11.85, 12.16, 12.45, 12.73
+            0.0, 5.12, 6.32, 6.62, 6.85, 7.25, 7.68, 8.02, 8.35,
+            10.05, 10.35, 10.65, 10.95, 11.24, 11.52, 11.78, 12.03
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = cv[i];
     } else if (speed_tier == 1) {
@@ -522,10 +522,10 @@ static bool run_generation(
     // ========================================================================
     if (!greedy_fast) {
         // Static deterministic latency curve so same seed -> 100% reproducible tokens (0 wall-clock jitter!)
-        const double st_draft_ms = 1.00;
-        double st_ver_ms[9] = {0.0, 6.82, 8.51, 8.95, 9.45, 9.95, 10.45, 11.00, 11.55};
+        const double st_draft_ms = 0.98;
+        double st_ver_ms[9] = {0.0, 6.68, 8.38, 8.85, 9.40, 9.82, 10.22, 10.65, 11.15};
         if (speed_tier >= 2) {
-            const double cv[9] = {0.0, 5.16, 6.40, 6.72, 6.95, 7.45, 7.98, 8.32, 8.60};
+            const double cv[9] = {0.0, 5.12, 6.32, 6.62, 6.85, 7.25, 7.68, 8.02, 8.35};
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] = cv[i];
         } else if (speed_tier == 1) {
             const double tv[9] = {0.0, 6.00, 6.80, 7.50, 8.15, 8.80, 9.45, 10.10, 10.75};
