@@ -470,16 +470,16 @@ static bool run_generation(
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
 
-    // Online MoE-cost-aware expected-throughput adaptive T* state (calibrated to measured SM75 V14 Odyssey curve!)
+    // Online MoE-cost-aware expected-throughput adaptive T* state (exact SM75 V14 Odyssey silicon curve incl. T=8->9 m8n8k16 tile step!)
     double ema_draft = 0.90;
     double ema_ver[17] = {
-        0.0, 6.82, 7.82, 8.80, 9.79, 10.45, 11.10, 11.74, 12.38,
-        12.95, 13.52, 14.08, 14.62, 15.16, 15.70, 16.22, 16.72
+        0.0, 6.82, 8.51, 8.95, 9.45, 9.95, 10.45, 11.00, 11.55,
+        12.95, 13.30, 13.65, 13.98, 14.30, 14.62, 14.92, 15.20
     };
     if (speed_tier >= 2) {
         const double cv[17] = {
-            0.0, 5.18, 5.74, 6.30, 6.86, 7.29, 7.71, 8.13, 8.55,
-            9.00, 9.45, 9.90, 10.34, 10.78, 11.22, 11.65, 12.08
+            0.0, 5.16, 6.40, 6.72, 6.95, 7.45, 7.98, 8.32, 8.60,
+            10.50, 10.82, 11.18, 11.53, 11.85, 12.16, 12.45, 12.73
         };
         for (int i = 1; i <= 16; ++i) ema_ver[i] = cv[i];
     } else if (speed_tier == 1) {
@@ -522,10 +522,10 @@ static bool run_generation(
     // ========================================================================
     if (!greedy_fast) {
         // Static deterministic latency curve so same seed -> 100% reproducible tokens (0 wall-clock jitter!)
-        const double st_draft_ms = 1.15;
-        double st_ver_ms[9] = {0.0, 7.25, 8.25, 9.18, 10.05, 10.72, 11.38, 12.02, 12.65};
+        const double st_draft_ms = 1.00;
+        double st_ver_ms[9] = {0.0, 6.82, 8.51, 8.95, 9.45, 9.95, 10.45, 11.00, 11.55};
         if (speed_tier >= 2) {
-            const double cv[9] = {0.0, 5.65, 6.30, 6.90, 7.45, 7.95, 8.45, 8.95, 9.45};
+            const double cv[9] = {0.0, 5.16, 6.40, 6.72, 6.95, 7.45, 7.98, 8.32, 8.60};
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] = cv[i];
         } else if (speed_tier == 1) {
             const double tv[9] = {0.0, 6.00, 6.80, 7.50, 8.15, 8.80, 9.45, 10.10, 10.75};
@@ -1615,8 +1615,8 @@ int main(int argc, char** argv) {
             }
             if (!im_cand.empty()) {
                 cfg.moe_imatrix = im_cand;
-                cfg.moe_qmode   = 4; // v8 Zenith champion: H_32 FWHT + L0..3,36..39 4-bit + mid-32 Top-15% IQ3S / 85% IQ2S!
-                cfg.hot_frac    = 0.15f;
+                cfg.moe_qmode   = 4; // Odyssey Canto V champion: H_32 FWHT + L0..3,36..39 4-bit + mid-32 Top-40% IQ3S / 60% IQ2S!
+                cfg.hot_frac    = 0.40f;
             } else {
                 cfg.moe_qmode   = 1;
                 std::fprintf(stderr, "[qwen4-sm75] NOTE: qwen4_v7.imat not found; falling back to FWHT IQ3_S MoE (run bench/calibrate_v7.py to unlock v8 Hot/Cold FWHT-IQ2_S MoE!)\n");
