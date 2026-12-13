@@ -9940,7 +9940,7 @@ __global__ void __launch_bounds__(256, 2) k_sm75_tc_prefill_32x64(
     }
 }
 
-template <Sm75Format FMT, bool T_FAST>
+template <Sm75Format FMT, bool T_FAST, int NT8 = 8>
 __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
     const void* __restrict__ d_qs, const void* __restrict__ d_qh, const void* __restrict__ d_meta,
     const int8_t* __restrict__ X_dp, const float2* __restrict__ X_ds, float* __restrict__ Y,
@@ -9964,9 +9964,16 @@ static void dispatch_prefill_tc(const Sm75Matrix& W, const QuantAct& act, float*
                 return;
             }
         }
-        // Odyssey Canto II-B + Ithaca Canto VIII: Zero-smW Direct IMMA.8816.S32 (215.2 TOPS, 0 FP16 matmul error!) for ALL T>=17!
-        dim3 grid((T + 63) / 64, (W.M_pad + 127) / 128);
-        k_sm75_imma_prefill_128x64<FMT, true><<<grid, 256, 0, stream>>>(W.d_qs, W.d_qh, W.d_meta, act.q_dp, act.ds, d_y, W.M, W.K, T);
+        // v17 Pillar III-B: Exact-Wave 128x48 (NT8=6: 816/48=17 -> 17*16=272 CTAs = EXACT 2.000 full waves on 68 SMs, 0-ULP!)
+        const bool use_t48 = (T % 48 == 0) || (T <= 48) || (((T + 47) / 48) * 3 < ((T + 63) / 64) * 4);
+        if (use_t48) {
+            dim3 grid((T + 47) / 48, (W.M_pad + 127) / 128);
+            k_sm75_imma_prefill_128x64<FMT, true, 6><<<grid, 256, 0, stream>>>(W.d_qs, W.d_qh, W.d_meta, act.q_dp, act.ds, d_y, W.M, W.K, T);
+        } else {
+            // Odyssey Canto II-B + Ithaca Canto VIII: Zero-smW Direct IMMA.8816.S32 (215.2 TOPS, 0 FP16 matmul error!) for ALL T>=17!
+            dim3 grid((T + 63) / 64, (W.M_pad + 127) / 128);
+            k_sm75_imma_prefill_128x64<FMT, true, 8><<<grid, 256, 0, stream>>>(W.d_qs, W.d_qh, W.d_meta, act.q_dp, act.ds, d_y, W.M, W.K, T);
+        }
     } else {
         dim3 grid((W.M_pad + 31) / 32, (T + 63) / 64);
         k_sm75_hmma_prefill<FMT, 32><<<grid, 256, 0, stream>>>(W.d_qs, W.d_qh, W.d_meta, act.q_dp, act.ds, d_y, W.M, W.K, T);
@@ -10001,7 +10008,7 @@ void sm75_prefill_matmul(const Sm75Matrix& W, const QuantAct& act, const float* 
 // Odyssey Canto II-B: Zero-smW Direct IMMA.8816.S32 (215.2 TOPS!) 128x64 Dense Prefill GEMM!
 // - ZERO smW, ZERO W/X FP16 conversion, ZERO FP16 accum error (exact DP4A FP32 math!), 16.9 KB SMEM (48 KB L1!)
 // - T_FAST=true: grid=(T/64, M/128) keeps 4 W-tiles (~588 KB) + X (2.23 MB) 100% L2-resident (1x DRAM W read!)
-template <Sm75Format FMT, bool T_FAST>
+template <Sm75Format FMT, bool T_FAST, int NT8>
 __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
     const void* __restrict__ d_qs,
     const void* __restrict__ d_qh,
@@ -10011,10 +10018,11 @@ __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
     float* __restrict__ Y,
     int M, int K, int T)
 {
+    constexpr int T_TILE = NT8 * 8;
     const int m_blk = T_FAST ? (int)blockIdx.y : (int)blockIdx.x;
     const int t_blk = T_FAST ? (int)blockIdx.x : (int)blockIdx.y;
     const int m0    = m_blk * 128;
-    const int t0    = t_blk * 64;
+    const int t0    = t_blk * T_TILE;
     if (m0 >= M || t0 >= T) return;
 
     const int tid      = threadIdx.x;
@@ -10028,21 +10036,21 @@ __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
     const int r_tile   = m_blk * 8 + warp;
     const bool valid_row = (r_tile < n_rtiles);
 
-    const int m_cur  = min(64, T - t0);
+    const int m_cur  = min(T_TILE, T - t0);
     const int m_pad  = (m_cur + 7) & ~7;
     const int n_t8   = (m_cur + 7) >> 3;
-    const int x_tloc = tid >> 1; // 0..63 for tid < 128
+    const int x_tloc = tid >> 1; // 0..T_TILE-1 for tid < 2*T_TILE
     const int x_hk   = tid & 1;  // 0 or 1
     const int x_gt   = t0 + x_tloc;
-    const bool load_x = (tid < 128 && x_tloc < m_cur);
+    const bool load_x = (tid < 2 * T_TILE && x_tloc < m_cur);
 
     // v16 Pillar III-A: 8,448 B SMEM (<= 16,384 B) -> 2 CTAs/SM in default 32 KB SMEM / 64 KB L1 (0 carveout flush!)
     alignas(16) __shared__ union {
         struct {
-            int8_t x[2][2][64][16]; // 4,096 B (ZERO bank conflicts, 16B aligned!)
-            float2 xds[2][64];      // 1,024 B -> ONLY 5,120 B K-loop SMEM!
+            int8_t x[2][2][T_TILE][16]; // <= 4,096 B (ZERO bank conflicts, 16B aligned!)
+            float2 xds[2][T_TILE];      // <= 1,024 B -> ONLY <= 5,120 B K-loop SMEM!
         } s;
-        float out[16][132];         // 8,448 B (4 passes of 16 toks x 128 cols -> coalesced float4!)
+        float out[16][132];         // 8,448 B (passes of 16 toks x 128 cols -> coalesced float4!)
     } sm;
 
     SuperblockMeta<FMT> smm;
@@ -10065,7 +10073,7 @@ __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
         if (load_x) {
             *reinterpret_cast<int4*>(&sm.s.x[buf][x_hk][x_tloc][0]) = rx;
             if (x_hk == 0) sm.s.xds[buf][x_tloc] = rxds;
-        } else if (tid < 128 && x_tloc < m_pad) {
+        } else if (tid < 2 * T_TILE && x_tloc < m_pad) {
             *reinterpret_cast<int4*>(&sm.s.x[buf][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
             if (x_hk == 0) sm.s.xds[buf][x_tloc] = make_float2(0.0f, 0.0f);
         }
@@ -10075,7 +10083,7 @@ __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
     commit_x_smem(0);
     __syncthreads();
 
-    float c[8][4] = {};
+    float c[NT8][4] = {};
 
     for (int b = 0; b < nblk; ++b) {
         const int cur = b & 1;
@@ -10133,8 +10141,10 @@ __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
             if (n_t8 > 3) do_t8(3);
             if (n_t8 > 4) do_t8(4);
             if (n_t8 > 5) do_t8(5);
-            if (n_t8 > 6) do_t8(6);
-            if (n_t8 > 7) do_t8(7);
+            if constexpr (NT8 > 6) {
+                if (n_t8 > 6) do_t8(6);
+                if (n_t8 > 7) do_t8(7);
+            }
         }
 
         if (nb < nblk) {
