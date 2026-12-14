@@ -2,6 +2,7 @@
 #include "qwen4_ops.cuh"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +51,12 @@ void TieredKvManager::destroy() {
     }
     if (ev_flush_) { cudaEventDestroy(ev_flush_); ev_flush_ = nullptr; }
     if (ev_flush_done_) { cudaEventDestroy(ev_flush_done_); ev_flush_done_ = nullptr; }
+    if (ev_resolve_done_) { cudaEventDestroy(ev_resolve_done_); ev_resolve_done_ = nullptr; }
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        if (ev_flush_layer_[qi]) { cudaEventDestroy(ev_flush_layer_[qi]); ev_flush_layer_[qi] = nullptr; }
+        flush_layer_armed_[qi] = false;
+        flush_layer_lo_[qi] = kMaxBlocks;
+    }
     if (h_req_blks_)     { cudaFreeHost(h_req_blks_);     h_req_blks_ = nullptr; }
     if (h_req_n_)        { cudaFreeHost(h_req_n_);        h_req_n_ = nullptr; }
     if (h_slot_blks_)    { cudaFreeHost(h_slot_blks_);    h_slot_blks_ = nullptr; }
@@ -111,6 +118,16 @@ bool TieredKvManager::init(int max_ctx, int pool_blks, size_t max_pinned_bytes,
     if (ce != cudaSuccess) { err = "tiered_kv ev_flush"; destroy(); return false; }
     ce = cudaEventCreateWithFlags(&ev_flush_done_, cudaEventDisableTiming);
     if (ce != cudaSuccess) { err = "tiered_kv ev_flush_done"; destroy(); return false; }
+    ce = cudaEventCreateWithFlags(&ev_resolve_done_, cudaEventDisableTiming);
+    if (ce != cudaSuccess) { err = "tiered_kv ev_resolve_done"; destroy(); return false; }
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        ce = cudaEventCreateWithFlags(&ev_flush_layer_[qi], cudaEventDisableTiming);
+        if (ce != cudaSuccess) { err = "tiered_kv ev_flush_layer"; destroy(); return false; }
+        flush_layer_armed_[qi] = false;
+        flush_layer_lo_[qi] = kMaxBlocks;
+    }
+    const char* env_st = std::getenv("QWEN4_TIERED_STATS");
+    perf_stats_on_ = (env_st && env_st[0] != '\0' && env_st[0] != '0');
 
     constexpr size_t kListElems = (size_t)kNLayers * kNKV * 512;
     const size_t kMapBytes = (size_t)kNLayers * (size_t)max_blks_ * sizeof(int16_t);
@@ -133,8 +150,32 @@ bool TieredKvManager::init(int max_ctx, int pool_blks, size_t max_pinned_bytes,
 
     tick_ = 1;
     stat_hits_ = stat_misses_ = stat_dma_bytes_ = 0;
+    reset_perf_stats();
     ready_ = true;
     return true;
+}
+
+void TieredKvManager::reset_perf_stats() {
+    stat_hits_ = stat_misses_ = stat_dma_bytes_ = 0;
+    stat_resolve_calls_ = stat_zero_miss_calls_ = stat_flush_syncs_ = 0;
+    stat_sync_st_ms_ = stat_sync_dma_ms_ = stat_lru_ms_ = stat_pack_h2d_ms_ = stat_alloc_ms_ = 0.0;
+}
+
+void TieredKvManager::log_perf_stats(const char* tag) const {
+    if (!perf_stats_on_) return;
+    const uint64_t tot = stat_hits_ + stat_misses_;
+    const double miss_pct = (tot > 0) ? (100.0 * (double)stat_misses_ / (double)tot) : 0.0;
+    std::fprintf(stderr,
+                 "[tiered-stats %s] calls=%llu (0-miss=%llu) | hits=%llu misses=%llu (miss=%.2f%%) | dma=%.2f GiB | flush_syncs=%llu | sync_st=%.1fms sync_dma=%.1fms lru=%.1fms pack_h2d=%.1fms alloc=%.1fms\n",
+                 tag ? tag : "",
+                 (unsigned long long)stat_resolve_calls_,
+                 (unsigned long long)stat_zero_miss_calls_,
+                 (unsigned long long)stat_hits_,
+                 (unsigned long long)stat_misses_,
+                 miss_pct,
+                 (double)stat_dma_bytes_ / 1073741824.0,
+                 (unsigned long long)stat_flush_syncs_,
+                 stat_sync_st_ms_, stat_sync_dma_ms_, stat_lru_ms_, stat_pack_h2d_ms_, stat_alloc_ms_);
 }
 
 void TieredKvManager::reset_sequence() {
@@ -143,6 +184,11 @@ void TieredKvManager::reset_sequence() {
     invalidate_lru();
     cudaStreamSynchronize(s_dma_);
     flush_pending_ = false;
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        flush_layer_armed_[qi] = false;
+        flush_layer_lo_[qi] = kMaxBlocks;
+    }
+    reset_perf_stats();
 }
 
 void TieredKvManager::invalidate_lru_layer(int qi) {
@@ -164,6 +210,7 @@ TieredKvManager::HostChunk* TieredKvManager::ensure_chunk(int qi, int c_idx) {
     if (qi < 0 || qi >= kNLayers || c_idx < 0 || c_idx >= kMaxChunks) return nullptr;
     HostChunk& hc = chunks_[qi][c_idx];
     if (hc.ptr) return &hc;
+    auto ta0 = perf_stats_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (pinned_bytes_ + kChunkBytes <= max_pinned_bytes_) {
         void* p = nullptr;
@@ -173,6 +220,7 @@ TieredKvManager::HostChunk* TieredKvManager::ensure_chunk(int qi, int c_idx) {
             pinned_bytes_ += kChunkBytes;
             host_ram_bytes_ += kChunkBytes;
             n_chunks_alloc_++;
+            if (perf_stats_on_) stat_alloc_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
             return &hc;
         }
         // Clear any sticky CUDA OOM error before falling back cleanly to pageable RAM!
@@ -184,6 +232,7 @@ TieredKvManager::HostChunk* TieredKvManager::ensure_chunk(int qi, int c_idx) {
     hc.pinned = false;
     host_ram_bytes_ += kChunkBytes;
     n_chunks_alloc_++;
+    if (perf_stats_on_) stat_alloc_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
     if (!logged_pageable_fallback_) {
         logged_pageable_fallback_ = true;
         std::fprintf(stderr, "[tiered-kv] NOTE: chunk (%d,%d) fell back to pageable RAM (pinned=%.2f GiB / cap=%.2f GiB, chunks=%d)\n",
@@ -244,13 +293,27 @@ void TieredKvManager::wait_flush_done_on_compute(cudaStream_t compute_stream) {
     cudaStreamWaitEvent(compute_stream, ev_flush_done_, 0);
 }
 
-bool TieredKvManager::flush_layer_blocks_d2h(int qi, int b_start, int b_end, cudaStream_t compute_stream) {
+void TieredKvManager::record_flush_layer_on_dma(int qi) {
+    if (qi >= 0 && qi < kNLayers && ev_flush_layer_[qi]) {
+        cudaEventRecord(ev_flush_layer_[qi], s_dma_);
+        flush_layer_armed_[qi] = true;
+    }
+    cudaEventRecord(ev_flush_done_, s_dma_);
+}
+
+void TieredKvManager::wait_flush_layer_on_compute(int qi, cudaStream_t compute_stream) {
+    if (qi >= 0 && qi < kNLayers && flush_layer_armed_[qi] && ev_flush_layer_[qi]) {
+        cudaStreamWaitEvent(compute_stream, ev_flush_layer_[qi], 0);
+    }
+}
+
+bool TieredKvManager::flush_layer_blocks_d2h(int qi, int b_start, int b_end, cudaStream_t compute_stream, bool sync_compute) {
     if (!ready_ || qi < 0 || qi >= kNLayers || b_end <= b_start) return true;
     b_start = std::max(0, b_start);
     b_end   = std::min(max_blks_, b_end);
     if (b_end <= b_start) return true;
 
-    wait_compute_on_dma(compute_stream);
+    if (sync_compute && compute_stream) wait_compute_on_dma(compute_stream);
     const uint8_t* dk = static_cast<const uint8_t*>(d_qsa_k_[qi]);
     const uint8_t* dv = static_cast<const uint8_t*>(d_qsa_v_[qi]);
     // v12 Phase 2: Coalesce contiguous (chunk, local_slot) runs -> 4..8 DMAs/layer instead of 64!
@@ -279,6 +342,9 @@ bool TieredKvManager::flush_layer_blocks_d2h(int qi, int b_start, int b_end, cud
         cudaMemcpyAsync(hc->ptr + kOffVMeta + h_meta_off, dv + gpu_meta_off, meta_bytes, cudaMemcpyDeviceToHost, s_dma_);
         stat_dma_bytes_ += 2 * (qs_bytes + meta_bytes);
         b += n;
+    }
+    if (!flush_layer_armed_[qi] || b_start < flush_layer_lo_[qi]) {
+        flush_layer_lo_[qi] = b_start;
     }
     flush_pending_ = true;
     return true;
@@ -314,6 +380,12 @@ bool TieredKvManager::flush_blocks_d2h(int b_start, int b_end, cudaStream_t comp
             cudaMemcpyAsync(hc->ptr + kOffVMeta + h_meta_off, dv + gpu_meta_off, kMetaBlkBytes, cudaMemcpyDeviceToHost, s_dma_);
             stat_dma_bytes_ += 2 * (kQsBlkBytes + kMetaBlkBytes);
         }
+    }
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        if (!flush_layer_armed_[qi] || b_start < flush_layer_lo_[qi]) {
+            flush_layer_lo_[qi] = b_start;
+        }
+        record_flush_layer_on_dma(qi);
     }
     // Wait on s_dma_ only when we might overwrite these ring slots later; caller can overlap or sync before ring wrap!
     return true;
@@ -454,17 +526,14 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
 
     // 1. Copy THIS layer's Quest logical block lists [2][512] + counts [2] -> pinned host (skipped if already synced!)
     if (!req_already_copied) {
+        auto ts0 = perf_stats_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         cudaMemcpyAsync(h_rn, d_req_n_blks_qi,   (size_t)kNKV * sizeof(int32_t),       cudaMemcpyDeviceToHost, compute_stream);
         cudaMemcpyAsync(h_rb, d_req_blk_list_qi, (size_t)kNKV * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream);
         cudaStreamSynchronize(compute_stream);
+        if (perf_stats_on_) stat_sync_st_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
     }
 
-    // Ensure any previous D2H flush is finished before reading back missed blocks!
-    if (flush_pending_ || qi == 0) {
-        cudaStreamSynchronize(s_dma_);
-        flush_pending_ = false;
-    }
-
+    auto tl0 = perf_stats_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint64_t page_pin_tick = ++tick_;
     int32_t* req_h[2];
     int n_h[2];
@@ -484,6 +553,7 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
     }
 
     // Pass A: Pin all distant blocks ALREADY cached in GPU LRU so Pass B NEVER evicts a block needed by this layer!
+    int max_miss_blk = -1;
     for (int kvh = 0; kvh < kNKV; ++kvh) {
         const int32_t* bl = req_h[kvh];
         const int n = n_h[kvh];
@@ -492,13 +562,32 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
             if (b < kSinkBlks || b >= local_lo) continue;
             const int16_t s = slot_of_blk_[qi][b];
             if (s >= kDistStart) lru_tick_[qi][s] = page_pin_tick;
+            else if (b > max_miss_blk) max_miss_blk = b;
         }
     }
 
+    // v18 Pillar III-A: O(pool_blks) single-pass unpinned victim collector (30x faster than O(misses * pool_blks)!)
     int page_hits = 0, page_misses = 0;
     struct MissPair { int vic; int blk; };
     MissPair misses[768];
     int n_miss_pairs = 0;
+    struct UnpSlot { uint64_t tick; int slot; };
+    UnpSlot unp[1024];
+    int n_unp = 0;
+    int unp_idx = 0;
+    if (max_miss_blk >= 0) {
+        const int cap_unp = std::min(pool_blks_ - kDistStart, 1024);
+        for (int c = 0; c < cap_unp; ++c) {
+            const int cand = kDistStart + c;
+            const uint64_t t = lru_tick_[qi][cand];
+            if (t < page_pin_tick) unp[n_unp++] = {t, cand};
+        }
+        // Sort unpinned slots by oldest tick (<= 640 elems -> ~2 us, exact LRU order!)
+        std::sort(unp, unp + n_unp, [](const UnpSlot& a, const UnpSlot& b) {
+            return (a.tick != b.tick) ? (a.tick < b.tick) : (a.slot < b.slot);
+        });
+    }
+
     // Pass B: Resolve every block to its GPU Pool slot & record misses for coalesced burst H2D DMA!
     for (int kvh = 0; kvh < kNKV; ++kvh) {
         const int32_t* bl = req_h[kvh];
@@ -522,17 +611,7 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
                 sl_out[i] = s;
                 page_hits++;
             } else {
-                int vic = -1;
-                uint64_t best_t = UINT64_MAX;
-                for (int cand = kDistStart; cand < pool_blks_; ++cand) {
-                    const uint64_t t = lru_tick_[qi][cand];
-                    if (t < page_pin_tick && t < best_t) {
-                        best_t = t;
-                        vic = cand;
-                        if (t == 0) break;
-                    }
-                }
-                if (vic < 0) vic = kDistStart;
+                const int vic = (unp_idx < n_unp) ? unp[unp_idx++].slot : kDistStart;
                 const int old_b = blk_of_slot_[qi][vic];
                 if (old_b >= 0 && old_b < kMaxBlocks && slot_of_blk_[qi][old_b] == vic) {
                     slot_of_blk_[qi][old_b] = -1;
@@ -546,19 +625,42 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
             }
         }
     }
+    if (perf_stats_on_) stat_lru_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
 
-    // Coalesce miss transfers: if caller supplies a temporary GPU staging buffer (`d_gpu_stage`), pack ALL
-    // misses (even fragmented LRU victims!) into ONE single contiguous H2D DMA + 12us GPU scatter kernel!
+    // v18 Pillar III-A: Zero-Bubble Per-Layer D2H Sync Guard!
+    // ONLY sync ev_flush_layer_[qi] if a requested missed block was in-flight in THAT layer's D2H flush!
+    if (n_miss_pairs > 0 && flush_layer_armed_[qi]) {
+        if (cudaEventQuery(ev_flush_layer_[qi]) == cudaSuccess) {
+            flush_layer_armed_[qi] = false;
+            flush_layer_lo_[qi] = kMaxBlocks;
+        } else if (max_miss_blk >= flush_layer_lo_[qi]) {
+            auto td0 = perf_stats_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            cudaEventSynchronize(ev_flush_layer_[qi]);
+            flush_layer_armed_[qi] = false;
+            flush_layer_lo_[qi] = kMaxBlocks;
+            stat_flush_syncs_++;
+            if (perf_stats_on_) stat_sync_dma_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        }
+    }
+
+    // v18 Pillar III-B: Double-Buffered 32-Block Micro-Batch H2D + Two-Half GPU Staging!
+    // Overlaps 100% of CPU memcpy (batch k+1) with PCIe 3.0 x16 H2D + GPU Scatter (batch k)!
+    auto tp0 = perf_stats_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     constexpr size_t kBlkTotalBytes = 2 * (kQsBlkBytes + kMetaBlkBytes); // 69,632 B
-    const int gpu_batch_cap = (d_gpu_stage && gpu_stage_bytes >= kBlkTotalBytes + 2048)
-                                ? std::min(kChunkBlks - 1, (int)((gpu_stage_bytes - 2048) / kBlkTotalBytes))
-                                : 0;
-    if (n_miss_pairs > 0 && gpu_batch_cap >= 16) {
+    const size_t half_stage_bytes = (gpu_stage_bytes / 2) & ~255ULL;
+    const int half_batch_cap = (d_gpu_stage && half_stage_bytes >= kBlkTotalBytes + 2048)
+                                 ? std::min(kChunkBlks - 1, (int)((half_stage_bytes - 2048) / kBlkTotalBytes))
+                                 : 0;
+    if (n_miss_pairs > 0 && half_batch_cap >= 16) {
+        const int micro_batch = std::min(32, half_batch_cap);
         int mi = 0;
         int stage_buf = 0;
-        uint8_t* dst_stage = static_cast<uint8_t*>(d_gpu_stage);
+        uint8_t* dst_halves[2] = {
+            static_cast<uint8_t*>(d_gpu_stage),
+            static_cast<uint8_t*>(d_gpu_stage) + half_stage_bytes
+        };
         while (mi < n_miss_pairs) {
-            const int batch = std::min(gpu_batch_cap, n_miss_pairs - mi);
+            const int batch = std::min(micro_batch, n_miss_pairs - mi);
             cudaEventSynchronize(ev_dma_[stage_buf]);
             uint8_t* st = h_stage_[stage_buf];
             const size_t qs_bytes   = (size_t)batch * kQsBlkBytes;
@@ -582,6 +684,7 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
             }
             const size_t vic_off   = 2 * (qs_bytes + meta_bytes);
             const size_t tot_bytes = vic_off + (size_t)batch * sizeof(int32_t);
+            uint8_t* dst_stage = dst_halves[stage_buf];
             cudaMemcpyAsync(dst_stage, st, tot_bytes, cudaMemcpyHostToDevice, s_dma_);
             op_tiered_scatter_kv_blocks(dst_stage, reinterpret_cast<const int32_t*>(dst_stage + vic_off),
                                         batch, d_qsa_k_[qi], d_qsa_v_[qi], gpu_meta_off_, s_dma_);
@@ -654,8 +757,9 @@ bool TieredKvManager::resolve_decode_layer(int qi, int pos0,
     }
     cudaMemcpyAsync(d_slot_list_qi,   h_sb, (size_t)kNKV * 512 * sizeof(int32_t), cudaMemcpyHostToDevice, s_dma_);
     cudaMemcpyAsync(d_slot_n_blks_qi, h_sn, (size_t)kNKV * sizeof(int32_t),       cudaMemcpyHostToDevice, s_dma_);
-    record_dma_event(0);
-    wait_dma_on_compute(0, compute_stream);
+    cudaEventRecord(ev_resolve_done_, s_dma_);
+    cudaStreamWaitEvent(compute_stream, ev_resolve_done_, 0);
+    if (perf_stats_on_) stat_pack_h2d_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
 
     stat_hits_   += (uint64_t)page_hits;
     stat_misses_ += (uint64_t)page_misses;
@@ -670,8 +774,14 @@ bool TieredKvManager::finish_gpu_try_resolve(int qi, int pos0,
                                              cudaStream_t compute_stream, int local_ring_keep,
                                              void* d_gpu_stage, size_t gpu_stage_bytes,
                                              bool req_already_copied) {
+    auto ts0 = perf_stats_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     cudaStreamSynchronize(compute_stream);
+    if (perf_stats_on_) {
+        stat_sync_st_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+        stat_resolve_calls_++;
+    }
     if (*h_miss_cnt_ == 0) {
+        if (perf_stats_on_) stat_zero_miss_calls_++;
         return true; // 100% GPU L2 HIT! Zero 4KB D2H, zero CPU LRU, zero DMA, zero 4KB H2D!
     }
     return resolve_decode_layer(qi, pos0, d_req_blk_list_qi, d_req_n_blks_qi,

@@ -78,7 +78,7 @@ public:
     // Flush newly completed 64-token logical blocks [b_start .. b_end) from GPU Local Ring -> Host RAM.
     // All-10-layer version (used after decode commit) and single-layer version (used inside prefill QSA loop!).
     bool flush_blocks_d2h(int b_start, int b_end, cudaStream_t compute_stream);
-    bool flush_layer_blocks_d2h(int qi, int b_start, int b_end, cudaStream_t compute_stream);
+    bool flush_layer_blocks_d2h(int qi, int b_start, int b_end, cudaStream_t compute_stream, bool sync_compute = true);
 
     // Stage a contiguous range of up to 256 completed past logical blocks [b_start .. b_start + n_blks)
     // for a single QSA layer `qi` from Host RAM -> GPU Pool slots [dst_slot .. dst_slot + n_blks) on s_dma_!
@@ -97,6 +97,8 @@ public:
     void wait_compute_on_dma(cudaStream_t compute_stream);
     void record_flush_done_on_dma();
     void wait_flush_done_on_compute(cudaStream_t compute_stream);
+    void record_flush_layer_on_dma(int qi);
+    void wait_flush_layer_on_compute(int qi, cudaStream_t compute_stream);
 
     // Invalidate all (or one layer's) Distant LRU entries (called after prefill uses slots 36..547 as streaming staging buffers!).
     void invalidate_lru();
@@ -139,6 +141,8 @@ public:
     uint64_t stat_dma_hits() const { return stat_hits_; }
     uint64_t stat_dma_misses() const { return stat_misses_; }
     uint64_t stat_dma_bytes() const { return stat_dma_bytes_; }
+    void reset_perf_stats();
+    void log_perf_stats(const char* tag) const;
     void touch_chunks_for_profile(int n_blks);
     void prealloc_chunk_for_block(int blk);
 
@@ -170,6 +174,8 @@ private:
     cudaEvent_t  ev_comp_[2] = {};
     cudaEvent_t  ev_flush_ = nullptr;
     cudaEvent_t  ev_flush_done_ = nullptr;
+    cudaEvent_t  ev_flush_layer_[kNLayers] = {};
+    cudaEvent_t  ev_resolve_done_ = nullptr;
 
     // 2 x 17.0 MiB pinned staging bounce buffers (used only when a host chunk falls back to pageable RAM)
     uint8_t* h_stage_[2] = {};
@@ -186,6 +192,19 @@ private:
     int32_t* d_miss_cnt_     = nullptr;
     int32_t* h_miss_cnt_     = nullptr;
     bool     flush_pending_  = false;
+    bool     flush_layer_armed_[kNLayers] = {};
+    int      flush_layer_lo_[kNLayers]    = {};
+
+    // Optional diagnostics (enabled only when env QWEN4_TIERED_STATS=1)
+    bool     perf_stats_on_  = false;
+    uint64_t stat_resolve_calls_ = 0;
+    uint64_t stat_zero_miss_calls_ = 0;
+    uint64_t stat_flush_syncs_ = 0;
+    double   stat_sync_st_ms_  = 0.0;
+    double   stat_sync_dma_ms_ = 0.0;
+    double   stat_lru_ms_      = 0.0;
+    double   stat_pack_h2d_ms_ = 0.0;
+    double   stat_alloc_ms_    = 0.0;
 
     // On-demand Host-RAM chunks [10][64]
     HostChunk chunks_[kNLayers][kMaxChunks];

@@ -2197,7 +2197,7 @@ void Qwen4Sm75Engine::launch_prefill_tiered_graphed(int T, bool need_taps, cudaS
     cudaGraphLaunch(graph_pf_seg_[idx][0], st);
     for (int qi = 0; qi < N_QSA; ++qi) {
         const LayerWeights& lw = layers_[qi * 4 + 3];
-        tiered_kv_.wait_flush_done_on_compute(st);
+        tiered_kv_.wait_flush_layer_on_compute(qi, st);
         op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_,
                                    d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap,
                                    QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode, tring);
@@ -2221,16 +2221,25 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
     const int cur_blks  = tail_b1 - b_start + 1;
     const int safe_ring = std::max(0, TieredKvManager::kLocalRing - cur_blks);
 
+    const int past_blks = b_start;
+    const bool fast_track2 = (past_blks > 0) &&
+                             (tail_b1 >= TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) &&
+                             (cfg_.pf_sparse_k > 0 && !warm_lru && past_blks > cfg_.pf_sparse_k + 34) &&
+                             (tc % 24 == 0);
+
     // 1. Update VRAM Quest Min/Max envelopes + async D2H flush for any 64-token blocks completed by this sub-chunk!
+    // v18 Pillar III-A: On Track II fast path, defer D2H flush until AFTER resolve_decode_layer so s_dma_ runs
+    // H2D immediately with ZERO flush sync bubble, then runs D2H overlapped with QSA attn + next 3 GDN layers!
     if (b_end > b_start) {
         op_qsa_update_k_envelope_single_layer(d_qsa_k_[qi], d_qsa_kmin_[qi], d_qsa_kmax_[qi],
                                               b_start, b_end - b_start, pool_toks,
                                               QSA_NKV, QSA_HD, 1, st, tring);
-        tiered_kv_.flush_layer_blocks_d2h(qi, b_start, b_end, st);
-        tiered_kv_.record_flush_done_on_dma();
+        if (!fast_track2) {
+            tiered_kv_.flush_layer_blocks_d2h(qi, b_start, b_end, st);
+            tiered_kv_.record_flush_layer_on_dma(qi);
+        }
     }
 
-    const int past_blks = b_start;
     bool has_past = false;
 
     if (past_blks > 0) {
@@ -2241,7 +2250,7 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
                                        QSA_NH, QSA_NKV, QSA_HD, qsa_scr, st);
             has_past = true;
         } else if (cfg_.pf_sparse_k > 0 && !warm_lru && past_blks > cfg_.pf_sparse_k + 34) {
-            // v17 Pillar I (Track II): 640-Slot GPU Hot-LRU Miss-Only DMA + Single-Pass Unified IMMA+HMMA Prefill!
+            // v17 Pillar I / v18 Pillar III (Track II): 640-Slot GPU Hot-LRU Miss-Only DMA + Single-Pass Unified IMMA+HMMA Prefill!
             // Final chunk (warm_lru=is_last_chunk) runs 100% Exact Track I streaming FlashAttention (+0.25s) for 100% Task A/B/C recall!
             const int max_k_lru = std::max(32, (tiered_kv_.dist_cap() - 32) / 2);
             const int k_req     = std::min({cfg_.pf_sparse_k, 240, max_k_lru});
@@ -2263,6 +2272,11 @@ void Qwen4Sm75Engine::run_qsa_prefill_tiered(int qi, int sub_pos0, int tc,
                 op_qsa_prefill_attn_gate_quant(q_rot, qkv_all, d_qsa_k_[qi], d_qsa_v_[qi], pos_ptr,
                                                tc, pool_toks, QSA_NH, QSA_NKV, QSA_HD,
                                                qsa_scr, qsa_out, out_act4096, st, 1, sl_qi, sn_qi, tring);
+                if (b_end > b_start) {
+                    // finish_gpu_try_resolve already synced `st` (so KV append finished); run D2H on s_dma_ overlapped with QSA attn + 3 GDN layers!
+                    tiered_kv_.flush_layer_blocks_d2h(qi, b_start, b_end, st, /*sync_compute=*/false);
+                    tiered_kv_.record_flush_layer_on_dma(qi);
+                }
                 return;
             }
             const int loc_lo = std::max(TieredKvManager::kSinkBlks, past_blks - safe_ring);
@@ -2778,6 +2792,7 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
             }
             cudaStreamSynchronize(s_);
             cudaStreamSynchronize(tiered_kv_.dma_stream());
+            tiered_kv_.log_perf_stats("prefill");
             // v13: Pre-allocate upcoming 16K host chunk before decode so crossing a 256-blk boundary never stalls decode with 10x17MiB cudaHostAlloc (gt50=0!)
             tiered_kv_.prealloc_chunk_for_block(pos_ >> 6);
             tiered_kv_.prealloc_chunk_for_block((pos_ + 2048) >> 6);
