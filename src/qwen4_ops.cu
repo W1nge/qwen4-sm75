@@ -835,7 +835,7 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
         const float bt  = __ldg(beta + (size_t)t * h_v + head);
         float* yt = y_out + (size_t)t * y_dim + head * S;
 
-        float wss = 0.0f;
+        float wss0 = 0.0f, wss1 = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int col = col0 + j;
@@ -861,10 +861,11 @@ __global__ void __launch_bounds__(128) k_gdn_step_norm_quant(
             if (lane == 0) {
                 const float oc = o * kInvSqrt128;
                 yt[col] = oc;
-                wss = fmaf(oc, oc, wss);
+                if (j < 4) wss0 = fmaf(oc, oc, wss0);
+                else       wss1 = fmaf(oc, oc, wss1);
             }
         }
-        if (lane == 0) sm_wss[t][warp] = wss;
+        if (lane == 0) sm_wss[t][warp] = wss0 + wss1;
         if (n_piv > 0 && d_pivot_buf != nullptr) {
             const int save_slot = (t == pn0) ? 0
                                 : ((t == pn1) ? 1
@@ -7227,6 +7228,11 @@ void op_gdn_step_norm_quant(void* d_state, const float* d_qkv, const float* d_qk
     bool write_tc = (T >= 4);
     if (fp16_state) {
         k_gdn_step_norm_quant_4cb_s16<<<dim3(h_v, 4), 128, 0, s>>>(
+            d_state, d_qkv, d_qkvz, d_gate, d_beta, d_ssm_norm, d_y_out,
+            act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
+            d_tree_parent, d_pivot_buf, T, h_k, h_v, S, eps, commit_state, commit_root, write_tc);
+    } else if (T >= 8 && T <= 16) {
+        k_gdn_step_norm_quant_v2<false><<<dim3(h_v, 8), 128, 0, s>>>(
             d_state, d_qkv, d_qkvz, d_gate, d_beta, d_ssm_norm, d_y_out,
             act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
             d_tree_parent, d_pivot_buf, T, h_k, h_v, S, eps, commit_state, commit_root, write_tc);
