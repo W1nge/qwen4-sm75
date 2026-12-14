@@ -1993,7 +1993,7 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             pf_wy_.sc     = u.take<float>((size_t)GDN_HV * max_ch * 128);
             {
                 AllocCursor ua{wy_off, c.base};
-                alloc_qa_in(ua, pf_act_4096_, sub_T, 4096);
+                alloc_qa_in(ua, pf_act_4096_, sub_T, 4096, true);
                 if (ua.pos > u.pos) u.pos = ua.pos;
             }
             if (u.pos > union_end) union_end = u.pos;
@@ -2006,7 +2006,7 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             pf_qsa_out_  = nullptr; // dead float32 store skipped in k_qsa_merge_gate_quant!
             const int scr_rows = std::max(cap_T, (cap_T >= 256) ? 1024 : (cap_T * 4));
             pf_qsa_scr_  = u.take<float>((size_t)scr_rows * QSA_NH * (QSA_HD + 2));
-            alloc_qa_in(u, pf_qsa_act_4096_, cap_T, 4096);
+            alloc_qa_in(u, pf_qsa_act_4096_, cap_T, 4096, true);
             pf_qsa_block_out_ = pf_qsa_scr_; // 8 MiB <= 16.125 MiB (pf_qsa_scr_ dead after merge!)
             if (u.pos > union_end) union_end = u.pos;
         }
@@ -2071,9 +2071,12 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
                                : ((cand >= 240) ? ((segs_pre ? 128ULL : 256ULL) << 20) : ((segs_pre ? 112ULL : 192ULL) << 20)));
             for (bool al : {false, true}) {
                 if (al && cand < 512) continue;
+                const size_t eff_guard = (cand >= 512 && sub_cands[si] <= 408 && segs_pre && tiered_kv_.is_ready())
+                                             ? ((al ? 112ULL : 192ULL) << 20)
+                                             : guard;
                 AllocCursor ct;
                 layout_pf(ct, cand, al, sub_cands[si]);
-                if (vfree >= ct.pos + guard) {
+                if (vfree >= ct.pos + eff_guard) {
                     chosen_T = cand; chosen_sub_T = sub_cands[si]; chosen_alias = al; c1 = ct;
                     break;
                 }
@@ -2201,6 +2204,7 @@ void Qwen4Sm75Engine::launch_prefill_tiered_graphed(int T, bool need_taps, cudaS
         op_qsa_norm_rope_kv_append(pf_qsa_qkv_, lw.d_q_norm, lw.d_k_norm, pf_qsa_qrot_,
                                    d_qsa_k_[qi], d_qsa_v_[qi], d_pos0_, T, kv_cap,
                                    QSA_NH, QSA_NKV, QSA_HD, QSA_ROT, ROPE_THETA, EPS, st, nullptr, cfg_.kv_qmode, tring);
+        pf_qsa_act_4096_.is_sb256 = (T >= 17 && lw.qsa_out.fmt != Sm75Format::Q8 && lw.qsa_out.fmt != Sm75Format::Q4_0);
         run_qsa_prefill_tiered(qi, pos0_val, T, pf_qsa_qrot_, pf_qsa_qkv_, d_pos0_,
                                pf_qsa_scr_, pf_qsa_out_, pf_qsa_act_4096_, st, is_last_chunk, pf_prestage);
         if (qi + 1 < N_QSA) prestage_qi(qi + 1);
@@ -2510,11 +2514,13 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
                                   tc, D, GDN_HK, GDN_HV, GDN_S, EPS, true, st, nullptr,
                                   ab_pre ? (ab_pre + (size_t)t0 * (2 * GDN_HV)) : nullptr);
                 if (cfg_.wy_gdn && tc >= 32) {
+                    pf_act_4096_.is_sb256 = (lw.gdn_out.fmt != Sm75Format::Q8 && lw.gdn_out.fmt != Sm75Format::Q4_0);
                     op_gdn_wy_prefill_norm_quant(d_gdn_states_[gi], pf_gdn_qkv_, pf_gdn_qkvz_, pf_gdn_gate_, pf_gdn_beta_,
                                                  lw.d_ssm_norm, pf_gdn_y_, pf_act_4096_,
                                                  pf_wy_, pf_gdn_ss_, d_bar_state_ + 16,
                                                  tc, GDN_HK, GDN_HV, GDN_S, EPS, st, cfg_.gdn_fp16);
                 } else {
+                    pf_act_4096_.is_sb256 = false;
                     op_gdn_step_norm_quant(d_gdn_states_[gi], pf_gdn_qkv_, pf_gdn_qkvz_, pf_gdn_gate_, pf_gdn_beta_,
                                            lw.d_ssm_norm, pf_gdn_y_, pf_act_4096_,
                                            pf_gdn_ss_, d_bar_state_ + 16,
@@ -2528,6 +2534,7 @@ void Qwen4Sm75Engine::record_prefill_chunk(int T, bool need_taps, cudaStream_t s
         } else {
             // v11 Phase 1B: Full-T (up to 1024) single-pass QSA Prefill!
             int qi = lw.qsa_idx;
+            pf_qsa_act_4096_.is_sb256 = (T >= 17 && lw.qsa_out.fmt != Sm75Format::Q8 && lw.qsa_out.fmt != Sm75Format::Q4_0);
             if (!is_seg_resume_qsa) {
                 sm75_prefill_matmul(lw.qsa_qkv, pf_act_d_, nullptr, pf_qsa_qkv_, T, st);
                 if (is_seg_stop_qsa) return;
@@ -3336,8 +3343,10 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
                 timed(t_gdn_qkvz, [&]() { sm75_prefill_matmul(lw.gdn_qkvz, sub_d, nullptr, pf_gdn_qkvz_, tc, s_); });
                 timed(t_gdn_pre,  [&]() { op_gdn_preprocess(pf_gdn_qkvz_, (const half*)lw.gdn_ab.d_qs, pf_mixed_ + (size_t)t0 * D, lw.d_conv_w, lw.d_dt_bias, lw.d_ssm_a, d_gdn_convs_[gi], pf_gdn_qkv_, pf_gdn_gate_, pf_gdn_beta_, tc, D, GDN_HK, GDN_HV, GDN_S, EPS, true, s_, nullptr, ab_pre ? (ab_pre + (size_t)t0 * (2 * GDN_HV)) : nullptr); });
                 if (cfg_.wy_gdn && tc >= 32) {
+                    pf_act_4096_.is_sb256 = (lw.gdn_out.fmt != Sm75Format::Q8 && lw.gdn_out.fmt != Sm75Format::Q4_0);
                     op_gdn_wy_prefill_norm_quant(d_gdn_states_[gi], pf_gdn_qkv_, pf_gdn_qkvz_, pf_gdn_gate_, pf_gdn_beta_, lw.d_ssm_norm, pf_gdn_y_, pf_act_4096_, pf_wy_, pf_gdn_ss_, d_bar_state_ + 16, tc, GDN_HK, GDN_HV, GDN_S, EPS, s_, cfg_.gdn_fp16, t_wy_sub);
                 } else {
+                    pf_act_4096_.is_sb256 = false;
                     timed(t_gdn_rec, [&]() {
                         op_gdn_step_norm_quant(d_gdn_states_[gi], pf_gdn_qkv_, pf_gdn_qkvz_, pf_gdn_gate_, pf_gdn_beta_, lw.d_ssm_norm, pf_gdn_y_, pf_act_4096_, pf_gdn_ss_, d_bar_state_ + 16, tc, GDN_HK, GDN_HV, GDN_S, EPS, true, s_, cfg_.gdn_fp16);
                     });
@@ -3348,6 +3357,7 @@ bool Qwen4Sm75Engine::profile_prefill(int T, int sim_pos) {
             hc_norm_done = true;
         } else {
             int qi = lw.qsa_idx;
+            pf_qsa_act_4096_.is_sb256 = (T >= 17 && lw.qsa_out.fmt != Sm75Format::Q8 && lw.qsa_out.fmt != Sm75Format::Q4_0);
             timed(t_qsa_proj, [&]() { sm75_prefill_matmul(lw.qsa_qkv, pf_act_d_, nullptr, pf_qsa_qkv_, T, s_); });
             timed(t_qsa_attn, [&]() {
                 if (tiered_kv_.is_ready()) tiered_kv_.wait_flush_done_on_compute(s_);

@@ -2209,6 +2209,71 @@ __global__ void __launch_bounds__(256) k_gdn_wy_norm_quant(
     }
 }
 
+// v18 Pillar IV-B: Fused GDN WY Post-Norm + Gate + Q8_SB256 Quant (2 adjacent V-heads = 256 dims = 1 exact superblock!)
+// Unlocks 128x48 2-CTA/SM Q8_SB256 IMMA for all 30x GDN_out [2048, 4096] prefill matmuls with 0 extra passes & 0 extra VRAM!
+__global__ void __launch_bounds__(256) k_gdn_wy_norm_quant_sb256(
+    const float* __restrict__ y_in,
+    const float* __restrict__ qkvz,
+    const float* __restrict__ gamma,
+    const float* __restrict__ d_gdn_ss,
+    int8_t* __restrict__ q_dp, float2* __restrict__ ds, int16_t* __restrict__ q_s16,
+    int T, int h_k, int h_v, int S, float eps)
+{
+    const int sb     = blockIdx.x;        // 0..15 (each superblock = 2 adjacent V-heads x 128 = 256 dims)
+    const int t_base = blockIdx.y * 4;    // 4 tokens per CTA -> 1 single __syncthreads() per 4 tokens!
+    const int tid    = threadIdx.x;       // 0..255
+    const int warp   = tid >> 5;          // 0..7
+    const int lane   = tid & 31;
+    const int head   = sb * 2 + (tid >> 7);
+    const int col    = tid & 127;
+    const int C        = (2 * h_k + h_v) * S;
+    const int z_stride = C + h_v * S;
+    const int y_dim    = h_v * S;         // 4096
+    const int nblk     = y_dim >> 5;      // 128
+    const float gam    = __ldg(gamma + col);
+
+    __shared__ float sm_am[4][8];
+    float v_reg[4];
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int t = t_base + step;
+        float yv = 0.0f;
+        if (t < T) {
+            const float* ssp  = d_gdn_ss + (size_t)(head * T + t) * 2;
+            const float tot   = __ldg(ssp + 0) + __ldg(ssp + 1);
+            const float scale = rsqrtf(tot * (1.0f / 128.0f) + eps);
+            const float oc    = __ldg(y_in + (size_t)t * y_dim + head * S + col);
+            const float zz    = __ldg(qkvz + (size_t)t * z_stride + C + head * S + col);
+            yv = oc * scale * gam * sigmoidf_(zz);
+        }
+        v_reg[step] = yv;
+        float am = warp_max(fabsf(yv));
+        if (lane == 0) sm_am[step][warp] = am;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int t = t_base + step;
+        if (t < T) {
+            const float am_sb = fmaxf(fmaxf(fmaxf(sm_am[step][0], sm_am[step][1]), fmaxf(sm_am[step][2], sm_am[step][3])),
+                                      fmaxf(fmaxf(sm_am[step][4], sm_am[step][5]), fmaxf(sm_am[step][6], sm_am[step][7])));
+            const float d_sb = am_sb * (1.0f / 127.0f);
+            const float inv  = (am_sb > 0.0f) ? (127.0f / am_sb) : 0.0f;
+            const int qi     = max(-127, min(127, __float2int_rn(v_reg[step] * inv)));
+            q_dp[(size_t)t * y_dim + sb * 256 + tid] = (int8_t)qi;
+            int qsum = qi;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+            if (lane == 0) {
+                const size_t ds_idx = (size_t)t * nblk + sb * 8 + warp;
+                ds[ds_idx] = make_float2(d_sb, d_sb * (float)qsum);
+                q_s16[ds_idx] = (int16_t)qsum;
+            }
+        }
+    }
+}
+
 // Commit ALL 30 GDN layers' conv histories in ONE launch! Grid: (32, n_gdn), Block: 256
 __global__ void __launch_bounds__(256) k_gdn_commit_conv_all(
     float* const* __restrict__ conv_hists,
@@ -6469,7 +6534,8 @@ __global__ void __launch_bounds__(256) k_qsa_merge_gate_quant(
     float* __restrict__ attn_out,      // [T, 4096]
     int8_t* __restrict__ q_dp, int32_t* __restrict__ q_tc, float2* __restrict__ ds,
     int T, int n_head, int n_head_kv, int head_dim, bool write_tc,
-    const int32_t* __restrict__ d_pos0 = nullptr)
+    const int32_t* __restrict__ d_pos0 = nullptr,
+    int16_t* __restrict__ q_s16 = nullptr)
 {
     const int qh = blockIdx.x;
     const int t  = blockIdx.y;
@@ -6502,8 +6568,31 @@ __global__ void __launch_bounds__(256) k_qsa_merge_gate_quant(
     const int out_dim = n_head * head_dim; // 4096
     if (attn_out) attn_out[(size_t)t * out_dim + qh * head_dim + d] = yv;
 
-    // Quantize directly into act_4096!
-    warp_quantize_32(yv, t, qh * (head_dim >> 5) + (d >> 5), out_dim, T, q_dp, q_tc, ds, write_tc);
+    // Quantize directly into act_4096 (v18 Pillar IV-B: 1 CTA = 1 exact 256-dim superblock when q_s16 != nullptr!)
+    if (q_s16 != nullptr) {
+        __shared__ float sm_am[8];
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        float am = warp_max(fabsf(yv));
+        if (lane == 0) sm_am[warp] = am;
+        __syncthreads();
+        const float am_sb = fmaxf(fmaxf(fmaxf(sm_am[0], sm_am[1]), fmaxf(sm_am[2], sm_am[3])),
+                                  fmaxf(fmaxf(sm_am[4], sm_am[5]), fmaxf(sm_am[6], sm_am[7])));
+        const float d_sb = am_sb * (1.0f / 127.0f);
+        const float inv  = (am_sb > 0.0f) ? (127.0f / am_sb) : 0.0f;
+        const int qi     = max(-127, min(127, __float2int_rn(yv * inv)));
+        q_dp[(size_t)t * out_dim + qh * head_dim + d] = (int8_t)qi;
+        int qsum = qi;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+        if (lane == 0) {
+            const size_t ds_idx = (size_t)t * (out_dim >> 5) + qh * 8 + warp;
+            ds[ds_idx] = make_float2(d_sb, d_sb * (float)qsum);
+            q_s16[ds_idx] = (int16_t)qsum;
+        }
+    } else {
+        warp_quantize_32(yv, t, qh * (head_dim >> 5) + (d >> 5), out_dim, T, q_dp, q_tc, ds, write_tc);
+    }
 }
 
 // ============================================================================
@@ -7220,6 +7309,8 @@ void op_gdn_wy_prefill_norm_quant(void* d_state, const float* d_qkv, const float
     }
     const int n_chunks = (T + 63) / 64;
     const bool write_tc = (T >= 4 && T < 64);
+    const bool use_sb256 = act_4096.is_sb256 && (act_4096.q_s16 != nullptr) && (T >= 17) && ((h_v & 1) == 0) && (S == 128);
+    if (!use_sb256) act_4096.is_sb256 = false;
     if (sub_ms_out) {
         cudaEvent_t e0, e1, e2, e3;
         cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventCreate(&e3);
@@ -7239,9 +7330,15 @@ void op_gdn_wy_prefill_norm_quant(void* d_state, const float* d_qkv, const float
                 T, n_chunks, h_k, h_v, S, eps);
         }
         cudaEventRecord(e2, s);
-        k_gdn_wy_norm_quant<<<dim3(h_v, (T + 7) / 8), 256, 0, s>>>(
-            d_y_out, d_qkvz, d_ssm_norm, d_gdn_ss, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-            T, h_k, h_v, S, eps, write_tc);
+        if (use_sb256) {
+            k_gdn_wy_norm_quant_sb256<<<dim3(h_v >> 1, (T + 3) / 4), 256, 0, s>>>(
+                d_y_out, d_qkvz, d_ssm_norm, d_gdn_ss, act_4096.q_dp, act_4096.ds, act_4096.q_s16,
+                T, h_k, h_v, S, eps);
+        } else {
+            k_gdn_wy_norm_quant<<<dim3(h_v, (T + 7) / 8), 256, 0, s>>>(
+                d_y_out, d_qkvz, d_ssm_norm, d_gdn_ss, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+                T, h_k, h_v, S, eps, write_tc);
+        }
         cudaEventRecord(e3, s);
         cudaEventSynchronize(e3);
         float m0 = 0, m1 = 0, m2 = 0;
@@ -7265,9 +7362,15 @@ void op_gdn_wy_prefill_norm_quant(void* d_state, const float* d_qkv, const float
             d_y_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds, d_gdn_ss, d_bar_head,
             T, n_chunks, h_k, h_v, S, eps);
     }
-    k_gdn_wy_norm_quant<<<dim3(h_v, (T + 7) / 8), 256, 0, s>>>(
-        d_y_out, d_qkvz, d_ssm_norm, d_gdn_ss, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-        T, h_k, h_v, S, eps, write_tc);
+    if (use_sb256) {
+        k_gdn_wy_norm_quant_sb256<<<dim3(h_v >> 1, (T + 3) / 4), 256, 0, s>>>(
+            d_y_out, d_qkvz, d_ssm_norm, d_gdn_ss, act_4096.q_dp, act_4096.ds, act_4096.q_s16,
+            T, h_k, h_v, S, eps);
+    } else {
+        k_gdn_wy_norm_quant<<<dim3(h_v, (T + 7) / 8), 256, 0, s>>>(
+            d_y_out, d_qkvz, d_ssm_norm, d_gdn_ss, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
+            T, h_k, h_v, S, eps, write_tc);
+    }
 }
 
 void op_gdn_commit_all(float* const* d_conv_hists, float* const* d_qkvz_saved,
@@ -7586,19 +7689,21 @@ void op_qsa_prefill_tiered_merge(const float* d_attn_scratch, const float* d_qkv
                                  int n_head, int n_head_kv, int head_dim, cudaStream_t s) {
     (void)d_pos0;
     const bool write_tc = (T >= 4 && T < 64);
+    int16_t* s16_ptr = (act_4096.is_sb256 && act_4096.q_s16 != nullptr && T >= 17 && head_dim == 256) ? act_4096.q_s16 : nullptr;
+    if (!s16_ptr) act_4096.is_sb256 = false;
     const int ns = qsa_pf_nsplits_for_T(T);
     if (ns == 1) {
         k_qsa_merge_gate_quant<1><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-            T, n_head, n_head_kv, head_dim, write_tc, nullptr);
+            T, n_head, n_head_kv, head_dim, write_tc, nullptr, s16_ptr);
     } else if (ns == 2) {
         k_qsa_merge_gate_quant<2><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-            T, n_head, n_head_kv, head_dim, write_tc, nullptr);
+            T, n_head, n_head_kv, head_dim, write_tc, nullptr, s16_ptr);
     } else {
         k_qsa_merge_gate_quant<4><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-            T, n_head, n_head_kv, head_dim, write_tc, nullptr);
+            T, n_head, n_head_kv, head_dim, write_tc, nullptr, s16_ptr);
     }
 }
 
@@ -7627,6 +7732,8 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
         carveout_set = true;
     }
     const bool write_tc = (T >= 4 && T < 64);
+    int16_t* s16_ptr = (act_4096.is_sb256 && act_4096.q_s16 != nullptr && T >= 17 && head_dim == 256) ? act_4096.q_s16 : nullptr;
+    if (!s16_ptr) act_4096.is_sb256 = false;
     const int ns = qsa_pf_nsplits_for_T(T);
     dim3 g_pf16(ns, n_head_kv, (T + 15) / 16);
     if (ns == 1) {
@@ -7644,21 +7751,21 @@ void op_qsa_prefill_attn_gate_quant(const float* d_q_rot, const float* d_qkv_all
         else                                k_qsa_hmma_f16_prefill<1, 0><<<g_pf16, 512, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, 0,        d_pos0, d_attn_scratch, T, n_head, n_head_kv, head_dim);
         k_qsa_merge_gate_quant<1><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-            T, n_head, n_head_kv, head_dim, write_tc, d_pos0);
+            T, n_head, n_head_kv, head_dim, write_tc, d_pos0, s16_ptr);
     } else if (ns == 2) {
         if (kv_qmode == 1)        k_qsa_imma64_hmma_f16_prefill<2, false, 8><<<g_pf16, 256, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0, d_attn_scratch, n_head, n_head_kv, head_dim);
         else if (kv_qmode == 2)   k_qsa_hmma_f16_prefill<2, 2><<<g_pf16, 512, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_attn_scratch, T, n_head, n_head_kv, head_dim);
         else                      k_qsa_hmma_f16_prefill<2, 0><<<g_pf16, 512, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, 0,        d_pos0, d_attn_scratch, T, n_head, n_head_kv, head_dim);
         k_qsa_merge_gate_quant<2><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-            T, n_head, n_head_kv, head_dim, write_tc, d_pos0);
+            T, n_head, n_head_kv, head_dim, write_tc, d_pos0, s16_ptr);
     } else {
         if (kv_qmode == 1)        k_qsa_imma64_hmma_f16_prefill<4, false, 8><<<g_pf16, 256, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, 0, T, 0, 0, 0, 0, d_attn_scratch, n_head, n_head_kv, head_dim);
         else if (kv_qmode == 2)   k_qsa_hmma_f16_prefill<4, 2><<<g_pf16, 512, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, meta_off, d_pos0, d_attn_scratch, T, n_head, n_head_kv, head_dim);
         else                      k_qsa_hmma_f16_prefill<4, 0><<<g_pf16, 512, 0, s>>>(d_q_rot, d_k_cache, d_v_cache, 0,        d_pos0, d_attn_scratch, T, n_head, n_head_kv, head_dim);
         k_qsa_merge_gate_quant<4><<<dim3(n_head, T), head_dim, 0, s>>>(
             d_attn_scratch, d_qkv_all, d_attn_out, act_4096.q_dp, act_4096.q_tc, act_4096.ds,
-            T, n_head, n_head_kv, head_dim, write_tc, d_pos0);
+            T, n_head, n_head_kv, head_dim, write_tc, d_pos0, s16_ptr);
     }
 }
 
