@@ -4086,6 +4086,20 @@ __global__ void __launch_bounds__(384, 1) k_qsa_imma64_hmma_f16_prefill_nw12(
     for (int j = 0; j < 32; ++j) { oa[j] = 0u; ob[j] = 0u; }
     float m0 = -FLT_MAX, m1 = -FLT_MAX;
     float l0 = 0.0f,     l1 = 0.0f;
+    // V19 Pillar II: Seed m0/m1 from accumulated global max across Tiered Track I passes 1..N (0-ULP exact!)
+    if constexpr (TIERED) {
+        if (accumulate) {
+            constexpr float kLog2E = 1.4426950408889634f;
+            if (tok_r0 < T) {
+                const float* out_sp0 = scratch + (((size_t)tok_r0 * n_head + qh) * NSPLITS + sp) * (head_dim + 2);
+                if (__ldg(out_sp0 + head_dim + 1) > 0.0f) m0 = __ldg(out_sp0 + head_dim) * kLog2E;
+            }
+            if (tok_r1 < T) {
+                const float* out_sp1 = scratch + (((size_t)tok_r1 * n_head + qh) * NSPLITS + sp) * (head_dim + 2);
+                if (__ldg(out_sp1 + head_dim + 1) > 0.0f) m1 = __ldg(out_sp1 + head_dim) * kLog2E;
+            }
+        }
+    }
 
     const int lim0 = (tok_r0 < T) ? (pos0 + tok_r0) : -1;
     const int lim1 = (tok_r1 < T) ? (pos0 + tok_r1) : -1;

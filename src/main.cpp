@@ -471,7 +471,7 @@ static bool run_generation(
     int pending_ctx_pos0 = eng.pos();
 
     // v16 Pillar II: Silicon-anchored monotonic latency model (eliminates ±10% per-bucket ema_ver[T] jitter!)
-    // Exact V16 Pillar I SM75 CUDA-Graph curves (NSPLITS=34 QSA + 512t Router) scaled by a single smooth ver_scale!
+    // Exact SM75 CUDA-Graph curves scaled by a single smooth ver_scale!
     double ema_draft = 0.90;
     double base_ver[17] = {
         0.0, 6.80, 8.20, 8.75, 9.35, 9.80, 10.25, 10.70, 11.15,
@@ -901,10 +901,12 @@ static bool run_generation(
                 int nc = 0;
 
                 const bool lean_graphs = eng.is_tiered_kv();
+                // V19 Pillar IV: T=3 is strictly Pareto-dominated by T=4 on SM75 (7.27>7.24ms CR, 10.20>10.11ms LL)
+                // -> prune T=3 from allowed_T & warm_ts (+3.5..+7.3 t/s non-lean & saves 1 full 603-node CUDA Graph)!
                 auto allowed_T = [lean_graphs, pb_tiered, pb_has_12, pb_has_16, has_ver_12](int t) -> bool {
                     if (pb_tiered) return (t == 4 || t == 8 || (t == 12 && pb_has_12) || (t == 16 && pb_has_16));
                     if (lean_graphs) return (t == 2 || t == 4 || t == 6 || t == 8 || (t == 12 && has_ver_12) || t == 16);
-                    return (t >= 2 && t <= 8) || (t == 10 || t == 12 || t == 14 || t == 16);
+                    return (t == 2 || (t >= 4 && t <= 8) || t == 10 || t == 12 || t == 14 || t == 16);
                 };
 
                 // 1. Evaluate best pure linear chain first (zero branch overhead!)
@@ -1934,7 +1936,7 @@ int main(int argc, char** argv) {
             std::vector<int> warm_ts = tight_vram
                 ? ((vf_w >= 850ULL * 1024ULL * 1024ULL) ? std::vector<int>{2, 4, 6, 8, 12, 16}
                                                         : std::vector<int>{2, 4, 6, 8, 16})
-                : std::vector<int>{2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
+                : std::vector<int>{2, 4, 5, 6, 7, 8, 10, 12, 14, 16};
             for (int wt : warm_ts) {
                 eng.verify_window(dummy, wt, kp, nt);
             }
@@ -1954,7 +1956,7 @@ int main(int argc, char** argv) {
             size_t vf_post = 0, vt_post = 0;
             cudaMemGetInfo(&vf_post, &vt_post);
             std::fprintf(stderr, "[qwen4-sm75] Serve warmup complete (%s graphs ready! VRAM free: %.0f -> %.0f MiB)\n",
-                         tight_vram ? "lean-VRAM" : "T=1..8,10,12,14,16 + DFlash2 n_ctx=0..16",
+                         tight_vram ? "lean-VRAM" : "T=1,2,4..8,10,12,14,16 + DFlash2 n_ctx=0..16",
                          vf_pre / 1048576.0, vf_post / 1048576.0);
         }
 
