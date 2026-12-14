@@ -2072,7 +2072,7 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             for (bool al : {false, true}) {
                 if (al && cand < 512) continue;
                 const size_t eff_guard = (cand >= 512 && sub_cands[si] <= 408 && segs_pre && tiered_kv_.is_ready())
-                                             ? ((al ? 112ULL : 192ULL) << 20)
+                                             ? ((al ? 112ULL : 128ULL) << 20)
                                              : guard;
                 AllocCursor ct;
                 layout_pf(ct, cand, al, sub_cands[si]);
