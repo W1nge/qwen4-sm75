@@ -2098,10 +2098,12 @@ __global__ void __launch_bounds__(256) k_moe_build_groups(
     int32_t* __restrict__ n_tiles = nullptr,
     int32_t* __restrict__ tile_g = nullptr,
     int32_t* __restrict__ tile_toff = nullptr,
-    int max_tiles = 0)
+    int max_tiles = 0,
+    int32_t* __restrict__ n_tiles48 = nullptr,
+    int32_t* __restrict__ tile_g48 = nullptr,
+    int32_t* __restrict__ tile_toff48 = nullptr)
 {
-    // Odyssey Canto II-B + v16 Pillar III-B: Heavy-First Bitonic Sort + Split-T (T_tile=64) Work-Queue (<1.2 us)!
-    // Heavy experts (m=65..220) split into parallel 64-tok CTAs launched contiguously for 100% L2 weight hit!
+    // Odyssey Canto II-B + v16 Pillar III-B + v18 Pillar II-A: Heavy-First Bitonic Sort + Split-T (64 & 48) Work-Queues (<1.2 us)!
     __shared__ int cnt[256];
     __shared__ uint32_t skey[256];
     __shared__ int gid[256];
@@ -2109,6 +2111,7 @@ __global__ void __launch_bounds__(256) k_moe_build_groups(
     __shared__ int w_act[8];
     __shared__ int w_off[8];
     __shared__ int w_tile[8];
+    __shared__ int w_tile48[8];
 
     const int e    = threadIdx.x;
     const int warp = e >> 5;
@@ -2146,39 +2149,45 @@ __global__ void __launch_bounds__(256) k_moe_build_groups(
     const uint32_t my_k = skey[e];
     const int c   = (int)(my_k >> 8);
     const int exp = 255 - (int)(my_k & 0xFFu);
-    const int a   = (c > 0) ? 1 : 0;
-    const int nt  = (c + 63) >> 6;
-    int wa = a, wc = c, wt = nt;
+    const int a    = (c > 0) ? 1 : 0;
+    const int nt   = (c + 63) >> 6;
+    const int nt48 = (c > 0) ? ((c + 47) / 48) : 0;
+    int wa = a, wc = c, wt = nt, wt48 = nt48;
 #pragma unroll
     for (int d = 1; d < 32; d <<= 1) {
-        int pa = __shfl_up_sync(0xFFFFFFFFu, wa, d);
-        int pc = __shfl_up_sync(0xFFFFFFFFu, wc, d);
-        int pt = __shfl_up_sync(0xFFFFFFFFu, wt, d);
-        if (lane >= d) { wa += pa; wc += pc; wt += pt; }
+        int pa   = __shfl_up_sync(0xFFFFFFFFu, wa, d);
+        int pc   = __shfl_up_sync(0xFFFFFFFFu, wc, d);
+        int pt   = __shfl_up_sync(0xFFFFFFFFu, wt, d);
+        int pt48 = __shfl_up_sync(0xFFFFFFFFu, wt48, d);
+        if (lane >= d) { wa += pa; wc += pc; wt += pt; wt48 += pt48; }
     }
-    if (lane == 31) { w_act[warp] = wa; w_off[warp] = wc; w_tile[warp] = wt; }
+    if (lane == 31) { w_act[warp] = wa; w_off[warp] = wc; w_tile[warp] = wt; w_tile48[warp] = wt48; }
     __syncthreads();
 
     if (warp == 0) {
-        int ba = (lane < 8) ? w_act[lane] : 0;
-        int bc = (lane < 8) ? w_off[lane] : 0;
-        int bt = (lane < 8) ? w_tile[lane] : 0;
+        int ba   = (lane < 8) ? w_act[lane]    : 0;
+        int bc   = (lane < 8) ? w_off[lane]    : 0;
+        int bt   = (lane < 8) ? w_tile[lane]   : 0;
+        int bt48 = (lane < 8) ? w_tile48[lane] : 0;
 #pragma unroll
         for (int d = 1; d < 8; d <<= 1) {
-            int pa = __shfl_up_sync(0xFFFFFFFFu, ba, d);
-            int pc = __shfl_up_sync(0xFFFFFFFFu, bc, d);
-            int pt = __shfl_up_sync(0xFFFFFFFFu, bt, d);
-            if (lane >= d) { ba += pa; bc += pc; bt += pt; }
+            int pa   = __shfl_up_sync(0xFFFFFFFFu, ba, d);
+            int pc   = __shfl_up_sync(0xFFFFFFFFu, bc, d);
+            int pt   = __shfl_up_sync(0xFFFFFFFFu, bt, d);
+            int pt48 = __shfl_up_sync(0xFFFFFFFFu, bt48, d);
+            if (lane >= d) { ba += pa; bc += pc; bt += pt; bt48 += pt48; }
         }
-        if (lane < 8) { w_act[lane] = ba; w_off[lane] = bc; w_tile[lane] = bt; }
+        if (lane < 8) { w_act[lane] = ba; w_off[lane] = bc; w_tile[lane] = bt; w_tile48[lane] = bt48; }
     }
     __syncthreads();
 
-    const int base_a = (warp > 0) ? w_act[warp - 1] : 0;
-    const int base_c = (warp > 0) ? w_off[warp - 1] : 0;
-    const int base_t = (warp > 0) ? w_tile[warp - 1] : 0;
-    const int p_off  = base_c + wc - c;
-    const int t_idx0 = base_t + wt - nt;
+    const int base_a   = (warp > 0) ? w_act[warp - 1]    : 0;
+    const int base_c   = (warp > 0) ? w_off[warp - 1]    : 0;
+    const int base_t   = (warp > 0) ? w_tile[warp - 1]   : 0;
+    const int base_t48 = (warp > 0) ? w_tile48[warp - 1] : 0;
+    const int p_off    = base_c + wc - c;
+    const int t_idx0   = base_t + wt - nt;
+    const int t48_idx0 = base_t48 + wt48 - nt48;
     if (a) {
         gid[exp]     = e;
         uniq_exp[e]  = exp;
@@ -2194,12 +2203,22 @@ __global__ void __launch_bounds__(256) k_moe_build_groups(
                 }
             }
         }
+        if (n_tiles48 && tile_g48 && tile_toff48) {
+            for (int ti = 0; ti < nt48; ++ti) {
+                const int q = t48_idx0 + ti;
+                if (q < max_tiles) {
+                    tile_g48[q]    = e;
+                    tile_toff48[q] = ti * 48;
+                }
+            }
+        }
     }
     if (e == 255) {
         int total_u = base_a + wa;
         grp_start[total_u] = base_c + wc;
         *n_unique = total_u;
-        if (n_tiles) *n_tiles = min(base_t + wt, max_tiles);
+        if (n_tiles)   *n_tiles   = min(base_t + wt, max_tiles);
+        if (n_tiles48) *n_tiles48 = min(base_t48 + wt48, max_tiles);
     }
     __syncthreads();
 
@@ -6832,7 +6851,8 @@ void df2_lm_topk16_sm75(const Sm75Matrix& W_lm, const QuantAct& act,
 void moe_build_groups(const int32_t* d_topk_ids, int T, int top_k, MoeGroupPlan& plan, cudaStream_t stream) {
     k_moe_build_groups<<<1, 256, 0, stream>>>(
         d_topk_ids, T, top_k, plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count,
-        plan.pair_tok, plan.pair_slot, plan.n_tiles, plan.tile_g, plan.tile_toff, plan.max_tiles);
+        plan.pair_tok, plan.pair_slot, plan.n_tiles, plan.tile_g, plan.tile_toff, plan.max_tiles,
+        plan.n_tiles48, plan.tile_g48, plan.tile_toff48);
 }
 
 void moe_t1_gu_iq4xs(const uint8_t* d_layer_gu_slab, size_t exp_gu_stride,
@@ -11586,22 +11606,23 @@ __global__ void __launch_bounds__(256, 2) k_moe_grouped_gu_imma_prefill_128r(
 }
 
 // ============================================================================
-// v16 Pillar III-C: Q8_SB256 + INT32 IMAD 128-Row MoE_GU Prefill (T_tile=32, 8.3 KB SMEM, 0 spills!)
+// v18 Pillar II-A: T_tile=48 (NT8=6, 2-CTA/SM <=128 regs, 1-Pass Split-T48!) Q8_SB256 MoE_GU Prefill
+// Preserves full 16 warps/SM (2 CTAs/SM!) barrier hiding while cutting weight reads & dequant by 1.4-1.5x!
 // ============================================================================
-template <Sm75Format LF>
+template <Sm75Format LF, int XQ_CAP>
 __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
     const void* __restrict__ d_qs, const void* __restrict__ d_meta,
     const int8_t* __restrict__ X_dp, const float2* __restrict__ X_ds, const int16_t* __restrict__ X_s16,
     const int* __restrict__ sm_toks,
-    int8_t (&smX)[2][2][32][16], float (&smXd)[2][32], int16_t (&smXq)[2][32][8],
+    int8_t (&smX)[2][2][48][16], float (&smXd)[2][48], int16_t (&smXq)[2][XQ_CAP][8],
     int K, int m_cur, int ld_rt, int nblk, int nsb,
     int tid, int grp, int sub, int lane,
-    float (&c)[4][4])
+    float (&c)[6][4])
 {
     constexpr bool HAS_MIN = (LF == Sm75Format::Q2K || LF == Sm75Format::Q4K || LF == Sm75Format::Q5K);
-    const int x_tloc  = tid >> 1; // 0..31 for tid < 64
+    const int x_tloc  = tid >> 1; // 0..47 for tid < 96
     const int x_hk    = tid & 1;  // 0 or 1
-    const int sb_tloc = tid - 64; // 0..31 for tid in [64..95]
+    const int sb_tloc = tid - 96; // 0..47 for tid in [96..143]
     const int m_pad   = (m_cur + 7) & ~7;
     const int n_t8    = (m_cur + 7) >> 3;
 
@@ -11611,8 +11632,8 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
     int4  rx  = {};
     float rxd = 0.0f;
     int4  rxq = {};
-    const int x_gt  = (tid < 64 && x_tloc < m_cur) ? sm_toks[x_tloc] : -1;
-    const int sb_gt = (tid >= 64 && tid < 96 && sb_tloc < m_cur) ? sm_toks[sb_tloc] : -1;
+    const int x_gt  = (tid < 96 && x_tloc < m_cur) ? sm_toks[x_tloc] : -1;
+    const int sb_gt = (tid >= 96 && tid < 144 && sb_tloc < m_cur) ? sm_toks[sb_tloc] : -1;
 
     auto issue_ldg_x = [&](int b, RawWBlk& rw_dst) {
         prefetch_raw_w_blk<LF>(d_qs, nullptr, d_meta, ld_rt, b, nblk, lane, grp, rw_dst);
@@ -11627,7 +11648,7 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
     auto commit_x = [&](int buf) {
         if (x_gt >= 0) {
             *reinterpret_cast<int4*>(&smX[buf][x_hk][x_tloc][0]) = rx;
-        } else if (tid < 64 && x_tloc < m_pad) {
+        } else if (tid < 96 && x_tloc < m_pad) {
             *reinterpret_cast<int4*>(&smX[buf][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
         }
     };
@@ -11635,7 +11656,7 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
         if (sb_gt >= 0) {
             smXd[sbuf][sb_tloc] = rxd;
             if constexpr (HAS_MIN) *reinterpret_cast<int4*>(&smXq[sbuf][sb_tloc][0]) = rxq;
-        } else if (tid >= 64 && tid < 96 && sb_tloc < m_pad) {
+        } else if (tid >= 96 && tid < 144 && sb_tloc < m_pad) {
             smXd[sbuf][sb_tloc] = 0.0f;
             if constexpr (HAS_MIN) *reinterpret_cast<int4*>(&smXq[sbuf][sb_tloc][0]) = make_int4(0, 0, 0, 0);
         }
@@ -11649,7 +11670,7 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
 
     for (int sb = 0; sb < nsb; ++sb) {
         const int sbuf = sb & 1;
-        int acc[4][4] = {};
+        int acc[6][4] = {};
 #pragma unroll 1
         for (int ib = 0; ib < 8; ++ib) {
             const int b   = sb * 8 + ib;
@@ -11683,6 +11704,8 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
             if (n_t8 > 1) do_t8(1);
             if (n_t8 > 2) do_t8(2);
             if (n_t8 > 3) do_t8(3);
+            if (n_t8 > 4) do_t8(4);
+            if (n_t8 > 5) do_t8(5);
 
             if (nb < nblk) {
                 rw_cur = rw_nxt;
@@ -11692,7 +11715,7 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
             }
         }
 #pragma unroll
-        for (int tb = 0; tb < 4; ++tb) {
+        for (int tb = 0; tb < 6; ++tb) {
             if (tb < n_t8) {
                 const int t_a = tb * 8 + sub * 2;
                 const int t_b = t_a + 1;
@@ -11742,7 +11765,7 @@ __global__ void __launch_bounds__(256, 2) k_moe_grouped_gu_imma_prefill_128r_sb2
         if (q >= *n_tiles) return;
         g = tile_g[q];
         t_start = tile_toff[q];
-        t_end = min(t_start + 64, grp_count[g]);
+        t_end = min(t_start + 48, grp_count[g]);
     } else {
         g = (int)blockIdx.y;
         if (g >= *n_unique) return;
@@ -11752,14 +11775,15 @@ __global__ void __launch_bounds__(256, 2) k_moe_grouped_gu_imma_prefill_128r_sb2
     const int exp_id = uniq_exp[g];
     if (exp_id < 0 || t_start >= t_end) return;
 
-    __shared__ int sm_toks[32];
+    constexpr int XQ_CAP = (FMT_E == Sm75Format::Q2K || FMT_E == Sm75Format::Q4K || FMT_E == Sm75Format::Q5K) ? 48 : 1;
+    __shared__ int sm_toks[48];
     alignas(16) __shared__ union {
         struct {
-            int8_t  x[2][2][32][16]; // 2,048 B
-            float   xd[2][32];       //   256 B
-            int16_t xq[2][32][8];    // 1,024 B -> 3,328 B
+            int8_t  x[2][2][48][16];    // 3,072 B
+            float   xd[2][48];          //   384 B
+            int16_t xq[2][XQ_CAP][8];   // 1,536 B (Q2K) or 32 B (IQ3/IQ2/IQ4XS)
         } s;
-        float gu[2][16][64];         // 8,192 B -> 8,320 B total SMEM!
+        float gu[2][16][64];            // 8,192 B -> 8,384 B total SMEM (2 CTAs/SM + 64 KB L1!)
     } sm;
 
     const int p0 = grp_start[g];
@@ -11782,20 +11806,20 @@ __global__ void __launch_bounds__(256, 2) k_moe_grouped_gu_imma_prefill_128r_sb2
     const int nblk  = K >> 5;
     const int nsb   = nblk >> 3;
 
-    for (int t_off = t_start; t_off < t_end; t_off += 32) {
-        const int m_cur = min(32, t_end - t_off);
+    for (int t_off = t_start; t_off < t_end; t_off += 48) {
+        const int m_cur = min(48, t_end - t_off);
         if (tid < m_cur) sm_toks[tid] = pair_tok[p0 + t_off + tid];
         __syncthreads();
 
-        float c[4][4] = {};
+        float c[6][4] = {};
         if constexpr (FMT_E == Sm75Format::MIXED_IQ3_IQ2) {
-            if (is_iq2) moe_gu_imma_128r_sb256_loop<Sm75Format::IQ2S>(d_qs, d_meta, X_dp, X_ds, X_s16, sm_toks, sm.s.x, sm.s.xd, sm.s.xq, K, m_cur, ld_rt, nblk, nsb, tid, grp, sub, lane, c);
-            else        moe_gu_imma_128r_sb256_loop<Sm75Format::IQ3S>(d_qs, d_meta, X_dp, X_ds, X_s16, sm_toks, sm.s.x, sm.s.xd, sm.s.xq, K, m_cur, ld_rt, nblk, nsb, tid, grp, sub, lane, c);
+            if (is_iq2) moe_gu_imma_128r_sb256_loop<Sm75Format::IQ2S, XQ_CAP>(d_qs, d_meta, X_dp, X_ds, X_s16, sm_toks, sm.s.x, sm.s.xd, sm.s.xq, K, m_cur, ld_rt, nblk, nsb, tid, grp, sub, lane, c);
+            else        moe_gu_imma_128r_sb256_loop<Sm75Format::IQ3S, XQ_CAP>(d_qs, d_meta, X_dp, X_ds, X_s16, sm_toks, sm.s.x, sm.s.xd, sm.s.xq, K, m_cur, ld_rt, nblk, nsb, tid, grp, sub, lane, c);
         } else {
-            moe_gu_imma_128r_sb256_loop<FMT_E>(d_qs, d_meta, X_dp, X_ds, X_s16, sm_toks, sm.s.x, sm.s.xd, sm.s.xq, K, m_cur, ld_rt, nblk, nsb, tid, grp, sub, lane, c);
+            moe_gu_imma_128r_sb256_loop<FMT_E, XQ_CAP>(d_qs, d_meta, X_dp, X_ds, X_s16, sm_toks, sm.s.x, sm.s.xd, sm.s.xq, K, m_cur, ld_rt, nblk, nsb, tid, grp, sub, lane, c);
         }
 
-        for (int ht = 0; ht < 2; ++ht) {
+        for (int ht = 0; ht < 3; ++ht) {
             const int h_base = ht * 16;
             const int h_m    = min(16, m_cur - h_base);
             if (h_m <= 0) break;
@@ -11834,7 +11858,7 @@ __global__ void __launch_bounds__(256, 2) k_moe_grouped_gu_imma_prefill_128r_sb2
                 dn_x_dp[(size_t)p * I + g_blk * 32 + lane] = (int8_t)qi;
             }
         }
-        if (t_off + 32 < t_end) __syncthreads();
+        if (t_off + 48 < t_end) __syncthreads();
     }
 }
 
@@ -12100,31 +12124,37 @@ void moe_grouped_gu_swiglu_quant_prefill(const uint8_t* d_layer_gu_slab, size_t 
         const int32_t* tt_p = use_tiles ? plan.tile_toff : nullptr;
         const bool use_sb256 = act_x.is_sb256 && (exp_fmt != Sm75Format::Q2K || act_x.q_s16 != nullptr);
         if (use_sb256) {
+            const bool use_t48 = (plan.n_tiles48 != nullptr && plan.tile_g48 != nullptr && plan.tile_toff48 != nullptr && plan.max_tiles > 0);
+            const int grid_y48 = use_t48 ? std::min(plan.max_tiles, max_groups + ((T * 8 + 47) / 48)) : max_groups;
+            dim3 grid48(I >> 6, grid_y48);
+            const int32_t* nt48_p = use_t48 ? plan.n_tiles48   : nullptr;
+            const int32_t* tg48_p = use_t48 ? plan.tile_g48    : nullptr;
+            const int32_t* tt48_p = use_t48 ? plan.tile_toff48 : nullptr;
             if (exp_fmt == Sm75Format::MIXED_IQ3_IQ2) {
-                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::MIXED_IQ3_IQ2><<<grid128, 256, 0, stream>>>(
+                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::MIXED_IQ3_IQ2><<<grid48, 256, 0, stream>>>(
                     d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds, act_x.q_s16,
                     plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
-                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, d_exp_fmt, meta_off_iq2, fw, nt_p, tg_p, tt_p);
+                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, d_exp_fmt, meta_off_iq2, fw, nt48_p, tg48_p, tt48_p);
             } else if (exp_fmt == Sm75Format::IQ2S) {
-                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::IQ2S><<<grid128, 256, 0, stream>>>(
+                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::IQ2S><<<grid48, 256, 0, stream>>>(
                     d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds, act_x.q_s16,
                     plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
-                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt_p, tg_p, tt_p);
+                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt48_p, tg48_p, tt48_p);
             } else if (exp_fmt == Sm75Format::IQ3S) {
-                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::IQ3S><<<grid128, 256, 0, stream>>>(
+                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::IQ3S><<<grid48, 256, 0, stream>>>(
                     d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds, act_x.q_s16,
                     plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
-                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt_p, tg_p, tt_p);
+                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt48_p, tg48_p, tt48_p);
             } else if (exp_fmt == Sm75Format::Q2K) {
-                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::Q2K><<<grid128, 256, 0, stream>>>(
+                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::Q2K><<<grid48, 256, 0, stream>>>(
                     d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds, act_x.q_s16,
                     plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
-                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt_p, tg_p, tt_p);
+                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt48_p, tg48_p, tt48_p);
             } else {
-                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::IQ4XS><<<grid128, 256, 0, stream>>>(
+                k_moe_grouped_gu_imma_prefill_128r_sb256<Sm75Format::IQ4XS><<<grid48, 256, 0, stream>>>(
                     d_layer_gu_slab, exp_gu_stride, meta_off, act_x.q_dp, act_x.ds, act_x.q_s16,
                     plan.n_unique, plan.uniq_exp, plan.grp_start, plan.grp_count, plan.pair_tok,
-                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt_p, tg_p, tt_p);
+                    plan.dn_x_dp, plan.dn_x_ds, I, D, d_exp_off, nullptr, 0, fw, nt48_p, tg48_p, tt48_p);
             }
             return;
         }

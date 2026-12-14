@@ -156,10 +156,13 @@ struct MoeGroupPlan {
     int32_t* grp_count   = nullptr;
     int32_t* pair_tok    = nullptr;
     int32_t* pair_slot   = nullptr;
-    // v16 Pillar III-B: Split-T (T_tile=64) Heavy-First work-queue for parallel heavy-expert prefill!
+    // v16 Pillar III-B + v18 Pillar II-A: Split-T work-queues (64-tok for MoE_DN, 48-tok for 2-CTA/SM SB256 MoE_GU!)
     int32_t* n_tiles     = nullptr;
     int32_t* tile_g      = nullptr;
     int32_t* tile_toff   = nullptr;
+    int32_t* n_tiles48   = nullptr;
+    int32_t* tile_g48    = nullptr;
+    int32_t* tile_toff48 = nullptr;
     int      max_tiles   = 0;
     int32_t* gu_x_tc     = nullptr;
     float2*  gu_x_ds     = nullptr;

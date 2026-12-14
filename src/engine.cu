@@ -2025,10 +2025,13 @@ bool Qwen4Sm75Engine::ensure_prefill_slab() {
             pf_moe_plan_.grp_count = u.take<int32_t>(N_EXP);
             pf_moe_plan_.pair_tok  = u.take<int32_t>(max_p);
             pf_moe_plan_.pair_slot = u.take<int32_t>(max_p);
-            pf_moe_plan_.max_tiles = 512;
-            pf_moe_plan_.n_tiles   = u.take<int32_t>(1);
-            pf_moe_plan_.tile_g    = u.take<int32_t>(pf_moe_plan_.max_tiles);
-            pf_moe_plan_.tile_toff = u.take<int32_t>(pf_moe_plan_.max_tiles);
+            pf_moe_plan_.max_tiles   = 512;
+            pf_moe_plan_.n_tiles     = u.take<int32_t>(1);
+            pf_moe_plan_.tile_g      = u.take<int32_t>(pf_moe_plan_.max_tiles);
+            pf_moe_plan_.tile_toff   = u.take<int32_t>(pf_moe_plan_.max_tiles);
+            pf_moe_plan_.n_tiles48   = u.take<int32_t>(1);
+            pf_moe_plan_.tile_g48    = u.take<int32_t>(pf_moe_plan_.max_tiles);
+            pf_moe_plan_.tile_toff48 = u.take<int32_t>(pf_moe_plan_.max_tiles);
             pf_moe_plan_.dn_x_dp   = u.take<int8_t>((size_t)max_p * I_MOE);
             pf_moe_plan_.dn_x_ds   = u.take<float2>((size_t)max_p * (I_MOE / 32));
             if (!cpu_moe_.ready()) {
