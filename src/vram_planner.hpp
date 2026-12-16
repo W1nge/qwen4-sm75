@@ -263,18 +263,25 @@ inline bool apply_vram_planner(EngineConfig& cfg,
                 cfg.cold_exp_ram_pct = std::clamp(need_pct, 15, 75);
             }
         }
-        // Host-RAM guard for 16 GB RAM hosts under heavy cold offload: use mmap PLE to avoid paging
-        if (cfg.cold_exp_ram_pct >= 50 && !cfg.user_set_ple_ram &&
-            rep.host_tot_gb > 0.1 && rep.host_tot_gb < 28.0) {
+        // Host-RAM guard (16-32 GB hosts under heavy cold offload): switch PLE to mmap so CPU cold experts NEVER pagefile-thrash!
+    }
+
+    // Unified Host-RAM OOM / pagefile-thrash guard across 12 GB & 16 GB hybrid-cold tiers
+    if (cfg.cold_exp_ram_pct > 0 && !cfg.user_set_ple_ram && cfg.ple_in_ram) {
+        const double cold_ram_gb = (cfg.cold_exp_ram_pct / 100.0) * (cfg.moe_qmode == 0 ? 16.8 : 12.0);
+        const double need_with_ple_gb = 10.73 + cold_ram_gb + 4.0; // PLE + cold experts + embed/WDDM/OS headroom
+        const bool tight_avail = (rep.host_avail_gb > 0.1 && need_with_ple_gb > rep.host_avail_gb);
+        const bool tight_tot   = (rep.host_tot_gb   > 0.1 && need_with_ple_gb > rep.host_tot_gb * 0.80);
+        if (tight_avail || tight_tot) {
             cfg.ple_in_ram = false;
         }
     }
 
     std::fprintf(stderr,
-                 "[vram-planner] Tier=%s | PTX=%s | VRAM=%.2f GiB free (cap=%s, host=%.1f GiB) -> %s cold_ram=%d%% kv=%s ctx=%d\n",
-                 rep.tier.c_str(), rep.ptx_path.c_str(), vf, cap_buf, rep.host_tot_gb,
+                 "[vram-planner] Tier=%s | PTX=%s | VRAM=%.2f GiB free (cap=%s, host=%.1f/%.1f GiB) -> %s cold_ram=%d%% kv=%s ctx=%d ple=%s\n",
+                 rep.tier.c_str(), rep.ptx_path.c_str(), vf, cap_buf, rep.host_avail_gb, rep.host_tot_gb,
                  detail::moe_mode_short(cfg), cfg.cold_exp_ram_pct,
-                 detail::kv_mode_str(cfg.kv_qmode), cfg.max_ctx);
+                 detail::kv_mode_str(cfg.kv_qmode), cfg.max_ctx, cfg.ple_in_ram ? "ram" : "mmap");
     return true;
 }
 
