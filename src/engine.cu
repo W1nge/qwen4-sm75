@@ -244,12 +244,10 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
         } else if (sm_count == 108) {
             cfg_.prefill_chunk = 1296;  // GA100 (A100 / PG199): 54x24 = 27x48 -> exact 1.000 wave on 108 SMs!
         } else if (sm_count >= 128) {
-            cfg_.prefill_chunk = 1536;  // AD102 (RTX 4090 / 5090): 64x24 = 32x48 -> exact 1.000 wave on 128 SMs!
-        } else if (sm_count >= 80) {
-            // Multiple of 48 closest to (sm_count / 2) * 24 (e.g., 82 SMs RTX 3090 -> 960 = 40x24 = 20x48!)
-            cfg_.prefill_chunk = std::clamp(((sm_count * 12) / 48) * 48, 480, PREFILL_T);
+            cfg_.prefill_chunk = 1536;  // AD102/GB202 (RTX 4090 / H100 / 5090): 64x24 = 32x48 -> exact 1.000 wave!
         } else {
-            cfg_.prefill_chunk = 816;
+            // V20 Pillar II: Universal 48-tok aligned wave chunk across 28..127 SMs (e.g., 28->384, 46->528, 82->960!)
+            cfg_.prefill_chunk = std::clamp(((sm_count * 12) / 48) * 48, 384, PREFILL_T);
         }
     }
     std::fprintf(stderr, "[qwen4-sm75] GPU: %s (sm_%d%d, %d SMs, L2=%.1f MiB, auto prefill_chunk=%d)\n",
@@ -1260,7 +1258,8 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
         d_hc_ss_part_ = c.take<float>((size_t)MAX_T * HC * (D >> 4));
         d_qsa_qkv_  = c.take<float>((size_t)MAX_T * 9216);
         d_qsa_qrot_ = c.take<float>((size_t)MAX_T * 4096);
-        d_qsa_scr_  = c.take<float>((size_t)MAX_T * QSA_NH * 136 * (QSA_HD + 2));
+        const int qsa_max_sp = std::max(136, sm_count);
+        d_qsa_scr_  = c.take<float>((size_t)MAX_T * QSA_NH * qsa_max_sp * (QSA_HD + 2));
         d_qsa_out_  = c.take<float>((size_t)MAX_T * 4096);
         d_block_out_= c.take<float>((size_t)MAX_T * D);
         d_rlogits_  = c.take<float>((size_t)MAX_T * (N_EXP + 1));

@@ -2061,7 +2061,7 @@ int dispatch_format_matmul(const Sm75Matrix& W, const QuantAct& act, float* d_y,
     int SK = 1;
     if (d_split_buf && blocks_m < (2 * sm) && nblk >= 16) {
         int units = (FMT == Sm75Format::Q8 || FMT == Sm75Format::Q4_0) ? nblk : (nblk >> 3);
-        int target_blocks = small_m ? (4 * sm) : ((sm <= 68) ? 256 : (4 * sm));
+        int target_blocks = small_m ? (4 * sm) : ((sm == 68) ? 256 : (4 * sm));
         int max_sk = small_m ? 16 : 8;
         // Match fused T=1..3 HC kernel's SK=32 (1 superblock/slice) for 100% bit-exact T=1..16 parity AND 2x SM fill!
         if (W.M <= 260 && W.K == 8192) { target_blocks = 544; max_sk = 32; }
@@ -7297,7 +7297,7 @@ void dispatch_hc_mega_v2(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
     int8_t*  q_dp = act_d_opt ? act_d_opt->q_dp : nullptr;
     int32_t* q_tc = act_d_opt ? act_d_opt->q_tc : nullptr;
     float2*  ds   = act_d_opt ? act_d_opt->ds   : nullptr;
-    if (g_gpu_sm_count >= 100) {
+    if (g_gpu_sm_count >= 68) {
         static bool s_hc136_chk = false;
         static bool s_hc136_ok  = false;
         if (!s_hc136_chk) {
@@ -8427,7 +8427,7 @@ void router_topk_v2_hmma_sm75(const Sm75Matrix& W_router_sh, const float* d_mixe
                               float* d_rlogits, int32_t* d_topk_ids, float* d_topk_w, float* d_sh_gate,
                               MoeGroupPlan& plan, float* d_split, int32_t* d_bar_cnt,
                               int T, int n_exp, int top_k, cudaStream_t stream, float drop_w) {
-    if (g_gpu_sm_count >= 100) {
+    if (g_gpu_sm_count >= 76) {
         static bool s_rtr136_c = false;
         if (!s_rtr136_c) {
             cudaFuncSetAttribute(k_router_topk_hmma_v2_512<1, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);

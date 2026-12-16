@@ -31,8 +31,8 @@ struct Df2AllocCursor {
 };
 
 constexpr int kDf2AttnChunks = 32;
-constexpr int kDf2TopBlocks  = 272; // 4 x 68 SMs = exact 4.000 waves = 100% SM occupancy (32 warps/SM) on TU102!
-constexpr int kDf2TopBlocksA = 432; // 4 x 108 SMs = exact 4.000 waves on GA100 (A100 / PG199)!
+constexpr int kDf2TopBlocks  = 272; // 4 x 68 SMs = exact 4.000 waves on TU102 (RTX 2080 Ti)
+constexpr int kDf2TopBlocksMax = 680; // up to 4 x 170 SMs (RTX 5090)!
 static int g_df2_top_blocks  = kDf2TopBlocks;
 constexpr int kCoreVocabBase = 151936;
 constexpr int kCoreSpecStart = 248040;
@@ -899,14 +899,15 @@ __global__ void __launch_bounds__(256) k_df2_topk_part(
     }
 }
 
-template <int NBLK = kDf2TopBlocks>
+template <int MAX_NBLK = kDf2TopBlocks>
 __global__ void __launch_bounds__(256, 2) k_df2_topk_merge(
     const float* __restrict__ cval, const int32_t* __restrict__ cidx,
     float* __restrict__ val, int32_t* __restrict__ tok,
-    int en_cnt, int cjk_start, int cjk_cnt, int spec_start)
+    int en_cnt, int cjk_start, int cjk_cnt, int spec_start, int nblk = MAX_NBLK)
 {
-    constexpr int NC = NBLK * 16;
-    constexpr int EPT = (NC + 255) / 256;
+    constexpr int MAX_NC = MAX_NBLK * 16;
+    constexpr int EPT    = (MAX_NC + 255) / 256;
+    const int nc = nblk * 16;
     __shared__ float wv[8];
     __shared__ int wi[8], wp[8];
     __shared__ int sm_win_p;
@@ -918,9 +919,9 @@ __global__ void __launch_bounds__(256, 2) k_df2_topk_merge(
 #pragma unroll
     for (int e = 0; e < EPT; ++e) {
         int i = tid + e * 256;
-        if (i < NC) {
-            sv[e] = cval[(size_t)row * NC + i];
-            si[e] = cidx[(size_t)row * NC + i];
+        if (i < nc) {
+            sv[e] = cval[(size_t)row * nc + i];
+            si[e] = cidx[(size_t)row * nc + i];
         } else {
             sv[e] = kNegInf;
             si[e] = -1;
@@ -1568,10 +1569,10 @@ bool Dflash2Sm75::init(const std::string& pack_path,
         {
             int sm_c = 68;
             cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, 0);
-            g_df2_top_blocks = (sm_c >= 100) ? kDf2TopBlocksA : kDf2TopBlocks;
+            g_df2_top_blocks = std::clamp(sm_c * 4, 112, kDf2TopBlocksMax);
         }
-        d_top_cval_ = c.take<float>((size_t)kDrafts * kDf2TopBlocksA * kTopK);
-        d_top_cidx_ = c.take<int32_t>((size_t)kDrafts * kDf2TopBlocksA * kTopK);
+        d_top_cval_ = c.take<float>((size_t)kDrafts * g_df2_top_blocks * kTopK);
+        d_top_cidx_ = c.take<int32_t>((size_t)kDrafts * g_df2_top_blocks * kTopK);
         d_top_val_  = c.take<float>((size_t)kDrafts * kTopK);
         d_top_tok_  = c.take<int32_t>((size_t)kDrafts * kTopK);
         d_sel_sc_   = c.take<float>((size_t)kDrafts * kTopK);
@@ -1752,12 +1753,18 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
 
     int sk_sel = sm75_matmul_splitk(sel_proj_w_, qa_blk_, nullptr, d_hsel_, kDrafts, d_split_, st);
     df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, g_df2_top_blocks, st);
-    if (g_df2_top_blocks == kDf2TopBlocksA) {
-        k_df2_topk_merge<kDf2TopBlocksA><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
-                                                                  draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+    if (g_df2_top_blocks <= 272) {
+        k_df2_topk_merge<272><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                       draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
+    } else if (g_df2_top_blocks <= 336) {
+        k_df2_topk_merge<336><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                       draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
+    } else if (g_df2_top_blocks <= 448) {
+        k_df2_topk_merge<448><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                       draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
     } else {
-        k_df2_topk_merge<kDf2TopBlocks><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
-                                                                 draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+        k_df2_topk_merge<kDf2TopBlocksMax><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                                    draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
     }
     const float* hp_src = (sk_sel > 1) ? d_split_ : d_hsel_;
     if (cb_is_q4_) {
@@ -1992,12 +1999,18 @@ void Dflash2Sm75::profile_stages(const float* d_taps_packed, int n_ctx, int anch
         df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, g_df2_top_blocks, s_);
     });
     double t_topk = ev_ms([&]() {
-        if (g_df2_top_blocks == kDf2TopBlocksA) {
-            k_df2_topk_merge<kDf2TopBlocksA><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
-                                                                      draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+        if (g_df2_top_blocks <= 272) {
+            k_df2_topk_merge<272><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                           draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
+        } else if (g_df2_top_blocks <= 336) {
+            k_df2_topk_merge<336><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                           draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
+        } else if (g_df2_top_blocks <= 448) {
+            k_df2_topk_merge<448><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                           draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
         } else {
-            k_df2_topk_merge<kDf2TopBlocks><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
-                                                                     draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+            k_df2_topk_merge<kDf2TopBlocksMax><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                                        draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart, g_df2_top_blocks);
         }
     });
     double t_sel = ev_ms([&]() {
