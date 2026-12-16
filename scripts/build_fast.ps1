@@ -39,7 +39,7 @@ try {
         $archTag = "fat_" + ($archList -join "_")
         $archDesc = "FATBIN ($($archList -join ',') + $ptxFallback PTX | CUDA $cudaMaj.$cudaMin)"
     } else {
-        $archList = $Arch.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+        $archList = @($Arch.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
         if ($archList.Count -eq 1) {
             $gencodeStr = "-arch=$($archList[0])"
         } else {

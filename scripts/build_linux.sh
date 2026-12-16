@@ -20,7 +20,12 @@ if [[ "$ARCH" == "auto" ]]; then
     if command -v nvidia-smi >/dev/null 2>&1; then
         CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.[:space:]')"
         if [[ -n "$CC" ]]; then
-            ARCH="sm_${CC}"
+            if [[ "$CC" -ge 100 && ( "$CUDA_MAJ" -lt 12 || ( "$CUDA_MAJ" -eq 12 && "$CUDA_MIN" -lt 8 ) ) ]]; then
+                echo "[build_linux] Note: sm_${CC} requires CUDA 12.8+ (found ${NVCC_VER}); targeting compute_89 PTX JIT" >&2
+                ARCH="sm_89"
+            else
+                ARCH="sm_${CC}"
+            fi
         else
             ARCH="sm_80"
         fi
@@ -108,7 +113,7 @@ for s in "${CU_SRCS[@]}"; do
     l="$OBJ_DIR/${b}.log"
     ALL_OBJS+=("$o")
     LOGS+=("$l")
-    "$NVCC" -O3 --use_fast_math -std=c++17 "${NVCC_THREADS[@]}" "${GENCODE_FLAGS[@]}" -Xptxas -v -diag-suppress 177,550 \
+    "$NVCC" -O3 --use_fast_math -std=c++17 ${NVCC_THREADS[@]+"${NVCC_THREADS[@]}"} "${GENCODE_FLAGS[@]}" -Xptxas -v -diag-suppress 177,550 \
         -Xcompiler "-O3 ${HOST_ARCH_FLAG} -pthread" -c "$s" -o "$o" >"$l" 2>&1 &
     PIDS+=($!)
 done
@@ -149,8 +154,8 @@ if command -v "$CUOBJDUMP" >/dev/null 2>&1; then
     fi
 fi
 
-echo "[build_linux] OK | ARCH=${ARCH} | OUT=${OUT} | NONZERO_SPILLS=${SPILLS} | NONZERO_STACKS=${STACKS}"
 if [[ "$ALLOW_SPILLS" != "1" && ( "$SPILLS" -gt 0 || "$STACKS" -gt 0 ) ]]; then
-    echo "[build_linux] ZERO-SPILL/STACK GATE FAILED! Set ALLOW_SPILLS=1 to override." >&2
+    echo "[build_linux] ZERO-SPILL/STACK GATE FAILED | ARCH=${ARCH} | OUT=${OUT} | NONZERO_SPILLS=${SPILLS} | NONZERO_STACKS=${STACKS}" >&2
     exit 2
 fi
+echo "[build_linux] OK | ARCH=${ARCH} | OUT=${OUT} | NONZERO_SPILLS=${SPILLS} | NONZERO_STACKS=${STACKS}"
