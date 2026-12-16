@@ -1,4 +1,5 @@
 #include "sm75_gemm.cuh"
+#include "arch_mma.cuh"
 #include <mma.h>
 #include <algorithm>
 #include <cstdio>
@@ -348,7 +349,11 @@ __device__ __forceinline__ void moe_dp4a_acc_loop(
     for (int sb = sb_begin; sb < s1; ++sb) {
         SuperblockMeta<LF> sm;
         sm.load_sb(d_meta, r_tile, sb, nsb, grp);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             const int b = sb * 8 + ib;
             const size_t tb = (size_t)r_tile * nblk + b;
@@ -392,7 +397,11 @@ __device__ __forceinline__ void moe_mma_gu_acc_loop(
     for (int sb = sb_begin; sb < s1; ++sb) {
         SuperblockMeta<LF> sm;
         sm.load_sb(d_meta, r_tile, sb, nsb, grp);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             const int b = sb * 8 + ib;
             const size_t tb = (size_t)r_tile * nblk + b;
@@ -408,14 +417,7 @@ __device__ __forceinline__ void moe_mma_gu_acc_loop(
                     xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                 }
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 if (t0_0 >= 0) {
                     if constexpr (LF == Sm75Format::Q2K || LF == Sm75Format::Q4K) {
                         const float2 xds0 = __ldg(X_ds + (size_t)t0_0 * nblk + b);
@@ -448,14 +450,7 @@ __device__ __forceinline__ void moe_mma_gu_acc_loop(
                         xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                     }
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     if (t0_1 >= 0) {
                         if constexpr (LF == Sm75Format::Q2K || LF == Sm75Format::Q4K) {
                             const float2 xds0 = __ldg(X_ds + (size_t)t0_1 * nblk + b);
@@ -499,7 +494,11 @@ __device__ __forceinline__ void moe_mma_dn_acc_loop(
     for (int sb = sb_begin; sb < s1; ++sb) {
         SuperblockMeta<LF> sm;
         sm.load_sb(d_meta, r_tile, sb, nsb, grp);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             const int b = sb * 8 + ib;
             const size_t tb = (size_t)r_tile * nblk + b;
@@ -515,14 +514,7 @@ __device__ __forceinline__ void moe_mma_dn_acc_loop(
                     xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                 }
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 if (j0_0 < m) {
                     if constexpr (LF == Sm75Format::Q4K || LF == Sm75Format::Q2K) {
                         const float2 xds0 = __ldg(dn_x_ds + (size_t)(p0 + j0_0) * nblk + b);
@@ -555,14 +547,7 @@ __device__ __forceinline__ void moe_mma_dn_acc_loop(
                         xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                     }
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     if (j0_1 < m) {
                         if constexpr (LF == Sm75Format::Q4K || LF == Sm75Format::Q2K) {
                             const float2 xds0 = __ldg(dn_x_ds + (size_t)(p0 + j0_1) * nblk + b);
@@ -755,28 +740,15 @@ __global__ void __launch_bounds__(WARPS_PER_BLK * 32) k_sm75_tc(
 
             if constexpr (FMT == Sm75Format::Q6K) {
                 int d00, d01, d02, d03, d10, d11, d12, d13;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                 f0_0[tt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f0_0[tt]);
                 f0_1[tt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f0_1[tt]);
                 f1_0[tt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f1_0[tt]);
                 f1_1[tt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f1_1[tt]);
             } else {
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 f0_0[tt] = fmaf((float)d0, s0_lo * xds0.x, f0_0[tt]);
                 f0_1[tt] = fmaf((float)d1, s0_lo * xds1.x, f0_1[tt]);
                 f1_0[tt] = fmaf((float)d2, s1_lo * xds0.x, f1_0[tt]);
@@ -964,7 +936,11 @@ __global__ void __launch_bounds__(256, 4) k_sm75_dp4a_k8(
 }
 
 template <Sm75Format FMT, int T_TILES>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(256, (T_TILES == 2) ? 2 : 3) k_sm75_tc_k8(
+#else
 __global__ void __launch_bounds__(256, 4) k_sm75_tc_k8(
+#endif
     const void* __restrict__ d_qs,
     const void* __restrict__ d_qh,
     const void* __restrict__ d_meta,
@@ -1001,28 +977,15 @@ __global__ void __launch_bounds__(256, 4) k_sm75_tc_k8(
             const float2 xds1 = (tok1 < T) ? __ldg(X_ds + (size_t)tok1 * nblk + b) : make_float2(0.0f, 0.0f);
             if constexpr (FMT == Sm75Format::Q6K) {
                 int d00, d01, d02, d03, d10, d11, d12, d13;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                 f0_0[tt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f0_0[tt]);
                 f0_1[tt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f0_1[tt]);
                 f1_0[tt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f1_0[tt]);
                 f1_1[tt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f1_1[tt]);
             } else {
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 f0_0[tt] = fmaf((float)d0, s0_lo * xds0.x, f0_0[tt]);
                 f0_1[tt] = fmaf((float)d1, s0_lo * xds1.x, f0_1[tt]);
                 f1_0[tt] = fmaf((float)d2, s1_lo * xds0.x, f1_0[tt]);
@@ -1304,28 +1267,15 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_quant_tc(
 
                 if constexpr (FMT == Sm75Format::Q6K) {
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     h00[tt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, h00[tt]);
                     h01[tt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, h01[tt]);
                     h10[tt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, h10[tt]);
                     h11[tt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, h11[tt]);
                 } else {
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     h00[tt] = fmaf((float)d0, s0_lo * xds0.x, h00[tt]);
                     h01[tt] = fmaf((float)d1, s0_lo * xds1.x, h01[tt]);
                     h10[tt] = fmaf((float)d2, s1_lo * xds0.x, h10[tt]);
@@ -1568,14 +1518,7 @@ __global__ void __launch_bounds__(128) k_hc_down_silu_quant_tc(
                 const float2 xds1 = (tok1 < T) ? __ldg(hd_ds + (size_t)tok1 * nblk + b) : make_float2(0.0f, 0.0f);
 
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 f00[tt] = fmaf((float)d0, s0 * xds0.x, f00[tt]);
                 f01[tt] = fmaf((float)d1, s0 * xds1.x, f01[tt]);
                 f10[tt] = fmaf((float)d2, s1 * xds0.x, f10[tt]);
@@ -1717,14 +1660,7 @@ __global__ void __launch_bounds__(512, 2) k_hc_down_silu_quant_tc_512(
             const float2 xds1 = (tok1 < T) ? __ldg(hd_ds + (size_t)tok1 * nblk + b) : make_float2(0.0f, 0.0f);
 
             int d0, d1, d2, d3;
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                         : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                         : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                         : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                         : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+            imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
             f00[tt] = fmaf((float)d0, s0 * xds0.x, f00[tt]);
             f01[tt] = fmaf((float)d1, s0 * xds1.x, f01[tt]);
             f10[tt] = fmaf((float)d2, s1 * xds0.x, f10[tt]);
@@ -2359,14 +2295,7 @@ __global__ void __launch_bounds__(64) k_moe_grouped_gu_iq4xs(
                     xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                 }
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 if (t0_0 >= 0) {
                     const float dx0 = __ldg(&X_ds[(size_t)t0_0 * nblk + b].x);
                     f00_0 = fmaf((float)d0, s0 * dx0, f00_0);
@@ -2386,14 +2315,7 @@ __global__ void __launch_bounds__(64) k_moe_grouped_gu_iq4xs(
                     xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                 }
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 if (t0_1 >= 0) {
                     const float dx0 = __ldg(&X_ds[(size_t)t0_1 * nblk + b].x);
                     f00_1 = fmaf((float)d0, s0 * dx0, f00_1);
@@ -2448,7 +2370,7 @@ __global__ void __launch_bounds__(128) k_moe_swiglu_quant(
 
 template <Sm75Format FMT_E, bool MAX8, Sm75Format FMT_SH>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__global__ void __launch_bounds__(64, (FMT_E == Sm75Format::MIXED_IQ3_IQ2) ? 8 : 16) k_moe_grouped_dn_q4k(
+__global__ void __launch_bounds__(64, 8) k_moe_grouped_dn_q4k(
 #else
 __global__ void __launch_bounds__(64, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FMT_SH == Sm75Format::Q4K) ? 8 : 16) k_moe_grouped_dn_q4k(
 #endif
@@ -2519,14 +2441,7 @@ __global__ void __launch_bounds__(64, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FMT
                             xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                         }
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         if (j0_0 < m) {
                             const float2 xds0 = __ldg(sh_x_ds + (size_t)j0_0 * nblk + b);
                             f00_0 = fmaf((float)d0, s0 * xds0.x, f00_0);
@@ -2555,14 +2470,7 @@ __global__ void __launch_bounds__(64, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FMT
                                 xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                             }
                             int d0, d1, d2, d3;
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                            imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                             if (j0_1 < m) {
                                 const float2 xds0 = __ldg(sh_x_ds + (size_t)j0_1 * nblk + b);
                                 f00_1 = fmaf((float)d0, s0 * xds0.x, f00_1);
@@ -2684,7 +2592,11 @@ __global__ void __launch_bounds__(128, MAX8 ? 4 : 2) k_moe_grouped_dn_k2(
                 SuperblockMeta<FMT_SH> sm;
                 if constexpr (FMT_SH != Sm75Format::Q8) sm.load_sb(sh_meta, r_tile, sb, nsb, grp);
                 else (void)sm;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int ib = 0; ib < 8; ++ib) {
                     const int b = sb * 8 + ib;
                     const size_t tb = (size_t)r_tile * nblk + b;
@@ -2705,10 +2617,7 @@ __global__ void __launch_bounds__(128, MAX8 ? 4 : 2) k_moe_grouped_dn_k2(
                             xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                         }
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         if (j0_0 < m) {
                             const float2 xds0 = __ldg(sh_x_ds + (size_t)j0_0 * nblk + b);
                             f00_0 = fmaf((float)d0, s0 * xds0.x, f00_0);
@@ -2737,10 +2646,7 @@ __global__ void __launch_bounds__(128, MAX8 ? 4 : 2) k_moe_grouped_dn_k2(
                                 xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                             }
                             int d0, d1, d2, d3;
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                            imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                             if (j0_1 < m) {
                                 const float2 xds0 = __ldg(sh_x_ds + (size_t)j0_1 * nblk + b);
                                 f00_1 = fmaf((float)d0, s0 * xds0.x, f00_1);
@@ -3662,14 +3568,7 @@ __global__ void __launch_bounds__(256, 1) k_hc_mega_tc(
                     const float2 xds1 = (tok1 < T) ? (DO_NORM ? __ldcg(hd_ds + (size_t)tok1 * nblk + b) : __ldg(hd_ds + (size_t)tok1 * nblk + b)) : make_float2(0.0f, 0.0f);
 
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     f00[tt] = fmaf((float)d0, s0 * xds0.x, f00[tt]);
                     f01[tt] = fmaf((float)d1, s0 * xds1.x, f01[tt]);
                     f10[tt] = fmaf((float)d2, s1 * xds0.x, f10[tt]);
@@ -3806,28 +3705,15 @@ __global__ void __launch_bounds__(256, 1) k_hc_mega_tc(
 
                 if constexpr (FMT_U == Sm75Format::Q6K) {
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     f00[tt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, dx0, f00[tt]);
                     f01[tt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, dx1, f01[tt]);
                     f10[tt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, dx0, f10[tt]);
                     f11[tt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, dx1, f11[tt]);
                 } else {
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     f00[tt] = fmaf((float)d0, s0_lo * dx0, f00[tt]);
                     f01[tt] = fmaf((float)d1, s0_lo * dx1, f01[tt]);
                     f10[tt] = fmaf((float)d2, s1_lo * dx0, f10[tt]);
@@ -4268,6 +4154,17 @@ __global__ void __launch_bounds__(512, 1) k_hc_mega_t13_512(
                         *reinterpret_cast<uint4*>(&smem.p4.mm.x[warp][wr0][wcol]) = make_uint4(0, 0, 0, 0);
                     }
                     __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+                    for (int ki = 0; ki < 32; ki += 16) {
+                        uint32_t a0, a1, a2, a3, b0, b1;
+                        uint32_t aa = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.p4.mm.w[warp][lane & 15][ki + ((lane >> 4) * 8)]));
+                        uint32_t ab = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.p4.mm.x[warp][lane & 7][ki + (((lane >> 3) & 1) * 8)]));
+                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(aa));
+                        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(ab));
+                        hmma_16x8x16_f32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+                    }
+#else
 #pragma unroll
                     for (int ki = 0; ki < 32; ki += 8) {
                         uint32_t a0, a1, b0;
@@ -4279,6 +4176,7 @@ __global__ void __launch_bounds__(512, 1) k_hc_mega_t13_512(
                                      : "=f"(c0), "=f"(c1), "=f"(c2), "=f"(c3)
                                      : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
                     }
+#endif
                     __syncwarp();
                 }
             }
@@ -4778,6 +4676,17 @@ __global__ void __launch_bounds__(512, 2) k_hc_mega_t13_136(
                     *reinterpret_cast<uint4*>(&smem.p4.mm.x[warp][wr0][wcol]) = make_uint4(0, 0, 0, 0);
                 }
                 __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+                for (int ki = 0; ki < 32; ki += 16) {
+                    uint32_t a0, a1, a2, a3, b0, b1;
+                    uint32_t aa = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.p4.mm.w[warp][lane & 15][ki + ((lane >> 4) * 8)]));
+                    uint32_t ab = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.p4.mm.x[warp][lane & 7][ki + (((lane >> 3) & 1) * 8)]));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(aa));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(ab));
+                    hmma_16x8x16_f32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+                }
+#else
 #pragma unroll
                 for (int ki = 0; ki < 32; ki += 8) {
                     uint32_t a0, a1, b0;
@@ -4789,6 +4698,7 @@ __global__ void __launch_bounds__(512, 2) k_hc_mega_t13_136(
                                  : "=f"(c0), "=f"(c1), "=f"(c2), "=f"(c3)
                                  : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
                 }
+#endif
             }
             __syncthreads();
             if (warp < 8 && pair == 0) {
@@ -5550,6 +5460,22 @@ __global__ void __launch_bounds__(256) k_router_topk_hmma_v2(
                 }
             }
             __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+            for (int ki = 0; ki < 32; ki += 16) {
+                uint32_t a0, a1, a2, a3;
+                uint32_t aa = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.mm.w[warp][lane & 15][ki + ((lane >> 4) * 8)]));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(aa));
+#pragma unroll
+                for (int tbi = 0; tbi < TB_PASS; ++tbi) {
+                    const int tb = pass * TB_PASS + tbi;
+                    uint32_t b0, b1;
+                    uint32_t ab = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.mm.x[warp][tbi * 8 + (lane & 7)][ki + (((lane >> 3) & 1) * 8)]));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(ab));
+                    hmma_16x8x16_f32(c0[tb], c1[tb], c2[tb], c3[tb], a0, a1, a2, a3, b0, b1);
+                }
+            }
+#else
 #pragma unroll
             for (int ki = 0; ki < 32; ki += 8) {
                 uint32_t a0, a1;
@@ -5566,6 +5492,7 @@ __global__ void __launch_bounds__(256) k_router_topk_hmma_v2(
                                  : "r"(a0), "r"(a1), "r"(b0), "f"(c0[tb]), "f"(c1[tb]), "f"(c2[tb]), "f"(c3[tb]));
                 }
             }
+#endif
             __syncwarp();
         }
     }
@@ -5793,6 +5720,17 @@ __global__ void __launch_bounds__(512, 1) k_router_topk_hmma_v2_512(
             }
             __syncthreads();
             if (tb * 4 < T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+                for (int ki = 0; ki < 32; ki += 16) {
+                    uint32_t a0, a1, a2, a3, b0, b1;
+                    uint32_t aa = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.mm.w[warp_k][lane & 15][ki + ((lane >> 4) * 8)]));
+                    uint32_t ab = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.mm.x[warp_k][warp_t * 8 + (lane & 7)][ki + (((lane >> 3) & 1) * 8)]));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(aa));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(ab));
+                    hmma_16x8x16_f32(c0[p], c1[p], c2[p], c3[p], a0, a1, a2, a3, b0, b1);
+                }
+#else
 #pragma unroll
                 for (int ki = 0; ki < 32; ki += 8) {
                     uint32_t a0, a1, b0;
@@ -5804,6 +5742,7 @@ __global__ void __launch_bounds__(512, 1) k_router_topk_hmma_v2_512(
                                  : "=f"(c0[p]), "=f"(c1[p]), "=f"(c2[p]), "=f"(c3[p])
                                  : "r"(a0), "r"(a1), "r"(b0), "f"(c0[p]), "f"(c1[p]), "f"(c2[p]), "f"(c3[p]));
                 }
+#endif
             }
             __syncthreads();
         }
@@ -6309,7 +6248,11 @@ __global__ void __launch_bounds__(576, 2) k_moe_t1_dn_combine_inject_k2(
                 SuperblockMeta<FMT_SH> sm;
                 if constexpr (FMT_SH != Sm75Format::Q8) sm.load_sb(sh_meta, r_tile, sb, nsb, grp);
                 else (void)sm;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int ib = 0; ib < 8; ++ib) {
                     const int b = sb * 8 + ib;
                     const size_t tb = (size_t)r_tile * nblk + b;
@@ -6444,7 +6387,7 @@ __global__ void __launch_bounds__(576, 2) k_moe_t1_dn_combine_inject_k2(
 
 template <Sm75Format FMT_E, bool MAX8, Sm75Format FMT_SH>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__global__ void __launch_bounds__(128, ((!MAX8) || (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FMT_SH == Sm75Format::Q4K)) ? 4 : 8) k_moe_grouped_gu_swiglu_quant_iq4xs(
+__global__ void __launch_bounds__(128, ((!MAX8) || (FMT_E == Sm75Format::MIXED_IQ3_IQ2)) ? 4 : 8) k_moe_grouped_gu_swiglu_quant_iq4xs(
 #else
 __global__ void __launch_bounds__(128, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FMT_SH == Sm75Format::Q4K) ? 4 : 8) k_moe_grouped_gu_swiglu_quant_iq4xs(
 #endif
@@ -6510,14 +6453,7 @@ __global__ void __launch_bounds__(128, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FM
                             xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                         }
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         if (j0_0 < m) {
                             const float2 xds0 = __ldg(X_ds + (size_t)j0_0 * nblk + b);
                             f00_0 = fmaf((float)d0, s0 * xds0.x, f00_0);
@@ -6546,14 +6482,7 @@ __global__ void __launch_bounds__(128, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FM
                                 xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                             }
                             int d0, d1, d2, d3;
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                         : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                            imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                             if (j0_1 < m) {
                                 const float2 xds0 = __ldg(X_ds + (size_t)j0_1 * nblk + b);
                                 f00_1 = fmaf((float)d0, s0 * xds0.x, f00_1);
@@ -6711,7 +6640,11 @@ __global__ void __launch_bounds__(512, 2) k_moe_t1_gu_swiglu_quant_k4(
                 SuperblockMeta<FMT_SH> sm;
                 if constexpr (FMT_SH != Sm75Format::Q8) sm.load_sb(sh_meta, r_tile, sb, nsb, grp);
                 else (void)sm;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int ib = 0; ib < 8; ++ib) {
                     const int b = sb * 8 + ib;
                     const size_t tb = (size_t)r_tile * nblk + b;
@@ -6806,7 +6739,11 @@ __global__ void __launch_bounds__(512, 2) k_moe_t1_gu_swiglu_quant_k4(
 }
 
 template <Sm75Format FMT_E, bool MAX8, Sm75Format FMT_SH>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(512, 1) k_moe_grouped_gu_swiglu_quant_k4(
+#else
 __global__ void __launch_bounds__(512, MAX8 ? 2 : 1) k_moe_grouped_gu_swiglu_quant_k4(
+#endif
     const uint8_t* __restrict__ layer_gu_slab, size_t exp_gu_stride, size_t meta_off,
     const int8_t* __restrict__ X_dp, const float2* __restrict__ X_ds,
     const int32_t* __restrict__ n_unique, const int32_t* __restrict__ uniq_exp,
@@ -6852,7 +6789,11 @@ __global__ void __launch_bounds__(512, MAX8 ? 2 : 1) k_moe_grouped_gu_swiglu_qua
                 SuperblockMeta<FMT_SH> sm;
                 if constexpr (FMT_SH != Sm75Format::Q8) sm.load_sb(sh_meta, r_tile, sb, nsb, grp);
                 else (void)sm;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int ib = 0; ib < 8; ++ib) {
                     const int b = sb * 8 + ib;
                     const size_t tb = (size_t)r_tile * nblk + b;
@@ -6873,10 +6814,7 @@ __global__ void __launch_bounds__(512, MAX8 ? 2 : 1) k_moe_grouped_gu_swiglu_qua
                             xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                         }
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         if (j0_0 < m) {
                             const float2 xds0 = __ldg(X_ds + (size_t)j0_0 * nblk + b);
                             f00_0 = fmaf((float)d0, s0 * xds0.x, f00_0);
@@ -6905,10 +6843,7 @@ __global__ void __launch_bounds__(512, MAX8 ? 2 : 1) k_moe_grouped_gu_swiglu_qua
                                 xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                             }
                             int d0, d1, d2, d3;
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                            imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                             if (j0_1 < m) {
                                 const float2 xds0 = __ldg(X_ds + (size_t)j0_1 * nblk + b);
                                 f00_1 = fmaf((float)d0, s0 * xds0.x, f00_1);
@@ -7176,28 +7111,15 @@ __global__ void __launch_bounds__(64) k_sm75_tc_argmax(
                     const float2 xds1 = (tok1 < T) ? __ldg(X_ds + (size_t)tok1 * nblk + b) : make_float2(0.0f, 0.0f);
                     if constexpr (FMT == Sm75Format::Q6K) {
                         int d00, d01, d02, d03, d10, d11, d12, d13;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                        imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                        imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                         f00[tt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f00[tt]);
                         f01[tt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f01[tt]);
                         f10[tt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f10[tt]);
                         f11[tt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f11[tt]);
                     } else {
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         f00[tt] = fmaf((float)d0, s0_lo * xds0.x, f00[tt]);
                         f01[tt] = fmaf((float)d1, s0_lo * xds1.x, f01[tt]);
                         f10[tt] = fmaf((float)d2, s1_lo * xds0.x, f10[tt]);
@@ -7733,14 +7655,8 @@ __global__ void __launch_bounds__(64) k_sm75_tc_argmax_q6kbp(
                     const float dx0 = (tok0 < T) ? __ldg(&X_ds[(size_t)tok0 * nblk + b].x) : 0.0f;
                     const float dx1 = (tok1 < T) ? __ldg(&X_ds[(size_t)tok1 * nblk + b].x) : 0.0f;
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     f00[tt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, dx0, f00[tt]);
                     f01[tt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, dx1, f01[tt]);
                     f10[tt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, dx0, f10[tt]);
@@ -7787,14 +7703,8 @@ __global__ void __launch_bounds__(64) k_sm75_tc_argmax_q6kbp(
                         const float dx0 = (tok0 < T) ? __ldg(&X_ds[(size_t)tok0 * nblk + b].x) : 0.0f;
                         const float dx1 = (tok1 < T) ? __ldg(&X_ds[(size_t)tok1 * nblk + b].x) : 0.0f;
                         int d00, d01, d02, d03, d10, d11, d12, d13;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                        imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                        imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                         f00[tt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, dx0, f00[tt]);
                         f01[tt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, dx1, f01[tt]);
                         f10[tt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, dx0, f10[tt]);
@@ -7879,7 +7789,11 @@ void dispatch_lm_argmax_q6kbp(const Sm75Matrix& W, const QuantAct& act,
 //      Runs on s_sh_ concurrently with Router + MoE GU inside CUDA Graph DAG!
 // ============================================================================
 template <Sm75Format FMT, int NT>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(128, 8) k_shexp_gu_swiglu_quant_t13(
+#else
 __global__ void __launch_bounds__(128) k_shexp_gu_swiglu_quant_t13(
+#endif
     const void* __restrict__ d_qs, const void* __restrict__ d_qh, const void* __restrict__ d_meta,
     const int8_t* __restrict__ X_dp, const float2* __restrict__ X_ds,
     int8_t* __restrict__ out_dp, int32_t* __restrict__ out_tc, float2* __restrict__ out_ds,
@@ -8016,28 +7930,15 @@ __global__ void __launch_bounds__(128) k_shexp_gu_swiglu_quant_tc(
 
                 if constexpr (FMT == Sm75Format::Q6K) {
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     f00[tt] = fmaf((float)d00 * s0 + (float)d02 * s0h, xds0.x, f00[tt]);
                     f01[tt] = fmaf((float)d01 * s0 + (float)d03 * s0h, xds1.x, f01[tt]);
                     f10[tt] = fmaf((float)d10 * s1 + (float)d12 * s1h, xds0.x, f10[tt]);
                     f11[tt] = fmaf((float)d11 * s1 + (float)d13 * s1h, xds1.x, f11[tt]);
                 } else {
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     f00[tt] = fmaf((float)d0, s0 * xds0.x, f00[tt]);
                     f01[tt] = fmaf((float)d1, s0 * xds1.x, f01[tt]);
                     f10[tt] = fmaf((float)d2, s1 * xds0.x, f10[tt]);
@@ -8123,14 +8024,7 @@ __global__ void __launch_bounds__(128) k_df2_gu_swiglu_quant_q4_0(
         const float dx1 = __ldg(&X_ds[(size_t)tok1 * nblk + b].x);
 
         int d0, d1, d2, d3;
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
         f00 = fmaf((float)d0, df.x * dx0, f00);
         f01 = fmaf((float)d1, df.x * dx1, f01);
         f10 = fmaf((float)d2, df.y * dx0, f10);
@@ -8193,14 +8087,7 @@ __global__ void __launch_bounds__(512, 2) k_df2_gu_swiglu_quant_q4_0_k4(
         const float dx1 = __ldg(&X_ds[(size_t)tok1 * nblk + b].x);
 
         int d0, d1, d2, d3;
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
         f00 = fmaf((float)d0, df.x * dx0, f00);
         f01 = fmaf((float)d1, df.x * dx1, f01);
         f10 = fmaf((float)d2, df.y * dx0, f10);
@@ -8282,28 +8169,15 @@ __global__ void SM80_LB(256, 2) k_df2_lm_topk16_tc(
 
                     if constexpr (FMT == Sm75Format::Q6K) {
                         int d00, d01, d02, d03, d10, d11, d12, d13;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                        imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                        imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                         f00 = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f00);
                         f01 = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f01);
                         f10 = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f10);
                         f11 = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f11);
                     } else {
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         f00 = fmaf((float)d0, s0_lo * xds0.x, f00);
                         f01 = fmaf((float)d1, s0_lo * xds1.x, f01);
                         f10 = fmaf((float)d2, s1_lo * xds0.x, f10);
@@ -8426,14 +8300,7 @@ __global__ void __launch_bounds__(NW * 32) k_df2_mat_q4_0_t8(
         const float dx1 = __ldg(&X_ds[(size_t)tok1 * nblk + b].x);
 
         int d0, d1, d2, d3;
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
         f00 = fmaf((float)d0, df.x * dx0, f00);
         f01 = fmaf((float)d1, df.x * dx1, f01);
         f10 = fmaf((float)d2, df.y * dx0, f10);
@@ -9092,14 +8959,7 @@ __global__ void __launch_bounds__(128) k_df2_mat_q4_0_t8_sk2(
         const float dx1 = __ldg(&X_ds[(size_t)tok1 * nblk + b].x);
 
         int d0, d1, d2, d3;
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
         f00 = fmaf((float)d0, df.x * dx0, f00);
         f01 = fmaf((float)d1, df.x * dx1, f01);
         f10 = fmaf((float)d2, df.y * dx0, f10);
@@ -9157,14 +9017,7 @@ __global__ void __launch_bounds__(NW * 32, (NW == 16) ? 2 : 1) k_df2_mat_conv_re
         const float dx1 = __ldg(&X_ds[(size_t)tok1 * nblk + b].x);
 
         int d0, d1, d2, d3;
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
         f00 = fmaf((float)d0, df.x * dx0, f00);
         f01 = fmaf((float)d1, df.x * dx1, f01);
         f10 = fmaf((float)d2, df.y * dx0, f10);
@@ -9288,7 +9141,11 @@ __global__ void __launch_bounds__(NW * 32, (NW == 16) ? 2 : 1) k_out_proj_hc_inj
         SuperblockMeta<FMT> sm;
         if constexpr (FMT != Sm75Format::Q8) sm.load_sb(d_meta, r_tile, sb, nsb, grp);
         else (void)sm;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             const int b = sb * 8 + ib;
             const size_t tb = (size_t)r_tile * nblk + b;
@@ -9373,7 +9230,11 @@ __global__ void __launch_bounds__(NW * 32, (NW == 16) ? 2 : 1) k_out_proj_hc_inj
 }
 
 template <Sm75Format FMT, int T_TILES, int NW = 8>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(NW * 32, 1) k_out_proj_hc_inject_tc(
+#else
 __global__ void __launch_bounds__(NW * 32, (NW == 16 && T_TILES == 1) ? 2 : 1) k_out_proj_hc_inject_tc(
+#endif
     const void* __restrict__ d_qs, const void* __restrict__ d_qh, const void* __restrict__ d_meta,
     const int32_t* __restrict__ X_tc, const float2* __restrict__ X_ds,
     const float* __restrict__ d_inj, float* __restrict__ d_R, float* __restrict__ d_hc_ss_part,
@@ -9397,7 +9258,11 @@ __global__ void __launch_bounds__(NW * 32, (NW == 16 && T_TILES == 1) ? 2 : 1) k
         SuperblockMeta<FMT> sm;
         if constexpr (FMT != Sm75Format::Q8) sm.load_sb(d_meta, r_tile, sb, nsb, grp);
         else (void)sm;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             const int b = sb * 8 + ib;
             const size_t tb = (size_t)r_tile * nblk + b;
@@ -9422,28 +9287,15 @@ __global__ void __launch_bounds__(NW * 32, (NW == 16 && T_TILES == 1) ? 2 : 1) k
 
                 if constexpr (FMT == Sm75Format::Q6K) {
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     f00[tt] = fmaf((float)d00 * s0 + (float)d02 * s0h, xds0.x, f00[tt]);
                     f01[tt] = fmaf((float)d01 * s0 + (float)d03 * s0h, xds1.x, f01[tt]);
                     f10[tt] = fmaf((float)d10 * s1 + (float)d12 * s1h, xds0.x, f10[tt]);
                     f11[tt] = fmaf((float)d11 * s1 + (float)d13 * s1h, xds1.x, f11[tt]);
                 } else {
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                 : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     f00[tt] = fmaf((float)d0, s0 * xds0.x, f00[tt]);
                     f01[tt] = fmaf((float)d1, s0 * xds1.x, f01[tt]);
                     f10[tt] = fmaf((float)d2, s1 * xds0.x, f10[tt]);
@@ -9481,7 +9333,11 @@ __global__ void __launch_bounds__(NW * 32, (NW == 16 && T_TILES == 1) ? 2 : 1) k
                     sum += ((sm_y[8][tin][rr]  + sm_y[9][tin][rr])  + (sm_y[10][tin][rr] + sm_y[11][tin][rr]))
                          + ((sm_y[12][tin][rr] + sm_y[13][tin][rr]) + (sm_y[14][tin][rr] + sm_y[15][tin][rr]));
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int c = 0; c < 4; ++c) {
                     const float gw = 2.0f * sigmoidf_g(__ldg(d_inj + (size_t)tok * 4 + c) * 0.25f);
                     const size_t roff = ((size_t)tok * 4 + c) * M + row;
@@ -9587,28 +9443,15 @@ __global__ void __launch_bounds__(NW * 32) k_sm75_tc_prefill(
 
             if constexpr (FMT == Sm75Format::Q6K) {
                 int d00, d01, d02, d03, d10, d11, d12, d13;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                 f0_0[lt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f0_0[lt]);
                 f0_1[lt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f0_1[lt]);
                 f1_0[lt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f1_0[lt]);
                 f1_1[lt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f1_1[lt]);
             } else {
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 f0_0[lt] = fmaf((float)d0, s0_lo * xds0.x, f0_0[lt]);
                 f0_1[lt] = fmaf((float)d1, s0_lo * xds1.x, f0_1[lt]);
                 f1_0[lt] = fmaf((float)d2, s1_lo * xds0.x, f1_0[lt]);
@@ -9822,6 +9665,23 @@ __global__ void __launch_bounds__(256) k_fp16_tc_prefill(
         const int wr0 = wy * 16 + (lane & 15);
         const int xt0 = wx * 32 + (lane & 15);
         const int xt1 = wx * 32 + 16 + (lane & 15);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+        for (int ki = 0; ki < 32; ki += 16) {
+            uint32_t a0, a1, a2, a3, b00, b10, b01, b11, b20, b30, b21, b31;
+            const int kc = ki + ((lane >> 4) * 8);
+            uint32_t aa  = static_cast<uint32_t>(__cvta_generic_to_shared(&smW[wr0][kc]));
+            uint32_t ab0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smX[xt0][kc]));
+            uint32_t ab1 = static_cast<uint32_t>(__cvta_generic_to_shared(&smX[xt1][kc]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(aa));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b00), "=r"(b10), "=r"(b01), "=r"(b11) : "r"(ab0));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b20), "=r"(b30), "=r"(b21), "=r"(b31) : "r"(ab1));
+            hmma_16x8x16_f32(c[0][0], c[0][1], c[0][2], c[0][3], a0, a1, a2, a3, b00, b01);
+            hmma_16x8x16_f32(c[1][0], c[1][1], c[1][2], c[1][3], a0, a1, a2, a3, b10, b11);
+            hmma_16x8x16_f32(c[2][0], c[2][1], c[2][2], c[2][3], a0, a1, a2, a3, b20, b21);
+            hmma_16x8x16_f32(c[3][0], c[3][1], c[3][2], c[3][3], a0, a1, a2, a3, b30, b31);
+        }
+#else
 #pragma unroll
         for (int ki = 0; ki < 32; ki += 8) {
             uint32_t a0, a1, b0, b1, b2, b3;
@@ -9844,6 +9704,7 @@ __global__ void __launch_bounds__(256) k_fp16_tc_prefill(
                          : "=f"(c[3][0]), "=f"(c[3][1]), "=f"(c[3][2]), "=f"(c[3][3])
                          : "r"(a0), "r"(a1), "r"(b3), "f"(c[3][0]), "f"(c[3][1]), "f"(c[3][2]), "f"(c[3][3]));
         }
+#endif
         __syncthreads();
     }
 
@@ -10819,28 +10680,15 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_quant_prefill_f16xn(
 
             if constexpr (FMT == Sm75Format::Q6K) {
                 int d00, d01, d02, d03, d10, d11, d12, d13;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                 f00[lt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f00[lt]);
                 f01[lt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f01[lt]);
                 f10[lt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f10[lt]);
                 f11[lt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f11[lt]);
             } else {
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 f00[lt] = fmaf((float)d0, s0_lo * xds0.x, f00[lt]);
                 f01[lt] = fmaf((float)d1, s0_lo * xds1.x, f01[lt]);
                 f10[lt] = fmaf((float)d2, s1_lo * xds0.x, f10[lt]);
@@ -10970,20 +10818,15 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_mix_quant_prefill_f16xn_imma(
             const float2 xds1 = sm.s.xds[ib][tb * 8 + sub * 2 + 1];
             if constexpr (FMT == Sm75Format::Q6K) {
                 int d00, d01, d02, d03, d10, d11, d12, d13;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                 acc[tb][0] = fmaf(fmaf((float)d00, s0, (float)d02 * s0h), xds0.x, acc[tb][0]);
                 acc[tb][1] = fmaf(fmaf((float)d01, s0, (float)d03 * s0h), xds1.x, acc[tb][1]);
                 acc[tb][2] = fmaf(fmaf((float)d10, s1, (float)d12 * s1h), xds0.x, acc[tb][2]);
                 acc[tb][3] = fmaf(fmaf((float)d11, s1, (float)d13 * s1h), xds1.x, acc[tb][3]);
             } else {
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 acc[tb][0] = fmaf((float)d0, s0 * xds0.x, acc[tb][0]);
                 acc[tb][1] = fmaf((float)d1, s0 * xds1.x, acc[tb][1]);
                 acc[tb][2] = fmaf((float)d2, s1 * xds0.x, acc[tb][2]);
@@ -11164,20 +11007,15 @@ __global__ void __launch_bounds__(256, 2) k_hc_down_silu_quant_prefill_imma(
                 const float2 xds1 = sm.s.xds[cur][sk][tb * 8 + sub * 2 + 1];
                 if constexpr (FMT == Sm75Format::Q6K) {
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     c[tb][0] = fmaf(fmaf((float)d00, s0, (float)d02 * s0h), xds0.x, c[tb][0]);
                     c[tb][1] = fmaf(fmaf((float)d01, s0, (float)d03 * s0h), xds1.x, c[tb][1]);
                     c[tb][2] = fmaf(fmaf((float)d10, s1, (float)d12 * s1h), xds0.x, c[tb][2]);
                     c[tb][3] = fmaf(fmaf((float)d11, s1, (float)d13 * s1h), xds1.x, c[tb][3]);
                 } else {
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     c[tb][0] = fmaf((float)d0, s0 * xds0.x, c[tb][0]);
                     c[tb][1] = fmaf((float)d1, s0 * xds1.x, c[tb][1]);
                     c[tb][2] = fmaf((float)d2, s1 * xds0.x, c[tb][2]);
@@ -11335,10 +11173,39 @@ __global__ void __launch_bounds__(512, 1) k_hc_down_silu_quant_prefill_128x24(
         float inj[2][24][4];              //    768 B (exact 2-way Split-K -> 0-ULP parity with 64x32!)
     } sm;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float2 rxds = make_float2(0.0f, 0.0f);
+    if (!load_x && ltid < 192 && x_tloc < m_pad) {
+        *reinterpret_cast<int4*>(&sm.s.x[0][sk][x_k][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+        *reinterpret_cast<int4*>(&sm.s.x[1][sk][x_k][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+    }
+    if (!load_ds && ltid < 96 && ds_tloc < m_pad) {
+        sm.s.xds[0][sk][ds_k][ds_tloc] = make_float2(0.0f, 0.0f);
+        sm.s.xds[1][sk][ds_k][ds_tloc] = make_float2(0.0f, 0.0f);
+    }
+    auto issue_x4 = [&](int step4, int buf) {
+        const int b0 = b_base + step4 * 4;
+        if (load_x) {
+            cp_async_cg_16b_cond(&sm.s.x[buf][sk][x_k][x_hk][x_tloc][0],
+                                 X_dp + (size_t)(t0 + x_tloc) * K + b0 * 32 + x_off16 * 16);
+        }
+        cp_async_commit();
+        if (load_ds) {
+            rxds = __ldg(&X_ds[(size_t)(t0 + ds_tloc) * nblk + (b0 + ds_k)]);
+        }
+    };
+    auto commit_x4 = [&](int buf) {
+        if (load_ds) sm.s.xds[buf][sk][ds_k][ds_tloc] = rxds;
+        cp_async_wait<0>();
+    };
+    issue_x4(0, 0);
+    commit_x4(0);
+    __syncthreads();
+#else
     int4   rx   = make_int4(0, 0, 0, 0);
     float2 rxds = make_float2(0.0f, 0.0f);
 
-    auto issue_x4 = [&](int step4) {
+    auto issue_x4 = [&](int step4, int) {
         const int b0 = b_base + step4 * 4;
         if (load_x) {
             rx = __ldg(reinterpret_cast<const int4*>(X_dp + (size_t)(t0 + x_tloc) * K + b0 * 32 + x_off16 * 16));
@@ -11360,9 +11227,10 @@ __global__ void __launch_bounds__(512, 1) k_hc_down_silu_quant_prefill_128x24(
         }
     };
 
-    issue_x4(0);
+    issue_x4(0, 0);
     commit_x4(0);
     __syncthreads();
+#endif
 
     SuperblockMeta<FMT> smm;
     SuperblockMeta<FMT> smm_i;
@@ -11375,7 +11243,7 @@ __global__ void __launch_bounds__(512, 1) k_hc_down_silu_quant_prefill_128x24(
         const int b0  = b_base + step4 * 4;
         const int sb  = b0 >> 3;
 
-        if (step4 + 1 < n_s4) issue_x4(step4 + 1);
+        if (step4 + 1 < n_s4) issue_x4(step4 + 1, nxt);
 
         if constexpr (FMT != Sm75Format::Q8 && FMT != Sm75Format::Q4_0) {
             if ((step4 & 1) == 0) smm.load_sb(d_meta, r_tile, sb, nsb, grp);
@@ -11401,20 +11269,15 @@ __global__ void __launch_bounds__(512, 1) k_hc_down_silu_quant_prefill_128x24(
                 const float2 xds1 = sm.s.xds[cur][sk][k][tb_i * 8 + sub * 2 + 1];
                 if constexpr (FMT == Sm75Format::Q6K) {
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     c[tb_i][0] = fmaf(fmaf((float)d00, s0, (float)d02 * s0h), xds0.x, c[tb_i][0]);
                     c[tb_i][1] = fmaf(fmaf((float)d01, s0, (float)d03 * s0h), xds1.x, c[tb_i][1]);
                     c[tb_i][2] = fmaf(fmaf((float)d10, s1, (float)d12 * s1h), xds0.x, c[tb_i][2]);
                     c[tb_i][3] = fmaf(fmaf((float)d11, s1, (float)d13 * s1h), xds1.x, c[tb_i][3]);
                 } else {
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     c[tb_i][0] = fmaf((float)d0, s0 * xds0.x, c[tb_i][0]);
                     c[tb_i][1] = fmaf((float)d1, s0 * xds1.x, c[tb_i][1]);
                     c[tb_i][2] = fmaf((float)d2, s1 * xds0.x, c[tb_i][2]);
@@ -11689,20 +11552,15 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_mix_sb256_prefill_imma(
                     const float2 xds1 = sm.s.xds[ib][tb * 8 + sub * 2 + 1];
                     if constexpr (FMT == Sm75Format::Q6K) {
                         int d00, d01, d02, d03, d10, d11, d12, d13;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                        imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                        imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                         acc[tb][0] = fmaf(fmaf((float)d00, s0, (float)d02 * s0h), xds0.x, acc[tb][0]);
                         acc[tb][1] = fmaf(fmaf((float)d01, s0, (float)d03 * s0h), xds1.x, acc[tb][1]);
                         acc[tb][2] = fmaf(fmaf((float)d10, s1, (float)d12 * s1h), xds0.x, acc[tb][2]);
                         acc[tb][3] = fmaf(fmaf((float)d11, s1, (float)d13 * s1h), xds1.x, acc[tb][3]);
                     } else {
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         acc[tb][0] = fmaf((float)d0, s0 * xds0.x, acc[tb][0]);
                         acc[tb][1] = fmaf((float)d1, s0 * xds1.x, acc[tb][1]);
                         acc[tb][2] = fmaf((float)d2, s1 * xds0.x, acc[tb][2]);
@@ -11929,28 +11787,15 @@ __global__ void __launch_bounds__(256, 2) k_sm75_tc_prefill_32x128(
 
             if constexpr (FMT == Sm75Format::Q6K) {
                 int d00, d01, d02, d03, d10, d11, d12, d13;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                 f0_0[lt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f0_0[lt]);
                 f0_1[lt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f0_1[lt]);
                 f1_0[lt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f1_0[lt]);
                 f1_1[lt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f1_1[lt]);
             } else {
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 f0_0[lt] = fmaf((float)d0, s0_lo * xds0.x, f0_0[lt]);
                 f0_1[lt] = fmaf((float)d1, s0_lo * xds1.x, f0_1[lt]);
                 f1_0[lt] = fmaf((float)d2, s1_lo * xds0.x, f1_0[lt]);
@@ -12113,28 +11958,15 @@ __global__ void __launch_bounds__(256, 2) k_sm75_tc_prefill_32x64(
 
             if constexpr (FMT == Sm75Format::Q6K) {
                 int d00, d01, d02, d03, d10, d11, d12, d13;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                 f0_0[lt] = fmaf((float)d00 * s0_lo + (float)d02 * s0_hi, xds0.x, f0_0[lt]);
                 f0_1[lt] = fmaf((float)d01 * s0_lo + (float)d03 * s0_hi, xds1.x, f0_1[lt]);
                 f1_0[lt] = fmaf((float)d10 * s1_lo + (float)d12 * s1_hi, xds0.x, f1_0[lt]);
                 f1_1[lt] = fmaf((float)d11 * s1_lo + (float)d13 * s1_hi, xds1.x, f1_1[lt]);
             } else {
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 f0_0[lt] = fmaf((float)d0, s0_lo * xds0.x, f0_0[lt]);
                 f0_1[lt] = fmaf((float)d1, s0_lo * xds1.x, f0_1[lt]);
                 f1_0[lt] = fmaf((float)d2, s1_lo * xds0.x, f1_0[lt]);
@@ -12393,20 +12225,15 @@ __global__ void __launch_bounds__(256, 2) k_sm75_imma_prefill_128x64(
                 const float2 xds1 = sm.s.xds[cur][tb * 8 + sub * 2 + 1];
                 if constexpr (FMT == Sm75Format::Q6K) {
                     int d00, d01, d02, d03, d10, d11, d12, d13;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                    imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                    imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                     c[tb][0] = fmaf(fmaf((float)d00, s0, (float)d02 * s0h), xds0.x, c[tb][0]);
                     c[tb][1] = fmaf(fmaf((float)d01, s0, (float)d03 * s0h), xds1.x, c[tb][1]);
                     c[tb][2] = fmaf(fmaf((float)d10, s1, (float)d12 * s1h), xds0.x, c[tb][2]);
                     c[tb][3] = fmaf(fmaf((float)d11, s1, (float)d13 * s1h), xds1.x, c[tb][3]);
                 } else {
                     int d0, d1, d2, d3;
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                    imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                     c[tb][0] = fmaf((float)d0, s0 * xds0.x, c[tb][0]);
                     c[tb][1] = fmaf((float)d1, s0 * xds1.x, c[tb][1]);
                     c[tb][2] = fmaf((float)d2, s1 * xds0.x, c[tb][2]);
@@ -12535,15 +12362,47 @@ __global__ void __launch_bounds__(256, MIN_CTA) k_sm75_imma_prefill_128xT_sb256(
     if (valid_row) smm.load_sb(d_meta, r_tile, 0, nsb, grp);
 
     RawWBlk rw_cur, rw_nxt;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float rxd = 0.0f;
+    if (!load_x && tid < 2 * T_TILE && x_tloc < m_pad) {
+        *reinterpret_cast<int4*>(&sm.s.x[0][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+        *reinterpret_cast<int4*>(&sm.s.x[1][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+    }
+    if (!load_sb && tid >= 128 && tid < 128 + T_TILE && sb_tloc < m_pad) {
+        sm.s.xd[0][sb_tloc] = 0.0f; sm.s.xd[1][sb_tloc] = 0.0f;
+        if constexpr (HAS_MIN) {
+            *reinterpret_cast<int4*>(&sm.s.xq[0][sb_tloc][0]) = make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4*>(&sm.s.xq[1][sb_tloc][0]) = make_int4(0, 0, 0, 0);
+        }
+    }
+    auto issue_ldg_x = [&](int b, int buf, RawWBlk& rw_dst) {
+        if (valid_row) prefetch_raw_w_blk<FMT>(d_qs, d_qh, d_meta, r_tile, b, nblk, lane, grp, rw_dst);
+        if (load_x) cp_async_cg_16b_cond(&sm.s.x[buf][x_hk][x_tloc][0], X_dp + (size_t)x_gt * K + b * 32 + x_hk * 16);
+    };
+    auto issue_ldg_sb = [&](int sb, int sbuf) {
+        if (load_sb) {
+            rxd = __ldg(&X_ds[(size_t)sb_gt * nblk + sb * 8].x);
+            if constexpr (HAS_MIN) cp_async_cg_16b_cond(&sm.s.xq[sbuf][sb_tloc][0], X_s16 + (size_t)sb_gt * nblk + sb * 8);
+        }
+    };
+    auto commit_x = [&](int) { cp_async_wait<0>(); };
+    auto commit_sb = [&](int sbuf) { if (load_sb) sm.s.xd[sbuf][sb_tloc] = rxd; };
+    issue_ldg_x(0, 0, rw_cur);
+    issue_ldg_sb(0, 0);
+    cp_async_commit();
+    commit_x(0);
+    commit_sb(0);
+    __syncthreads();
+#else
     int4  rx  = {};
     float rxd = 0.0f;
     int4  rxq = {};
 
-    auto issue_ldg_x = [&](int b, RawWBlk& rw_dst) {
+    auto issue_ldg_x = [&](int b, int, RawWBlk& rw_dst) {
         if (valid_row) prefetch_raw_w_blk<FMT>(d_qs, d_qh, d_meta, r_tile, b, nblk, lane, grp, rw_dst);
         if (load_x) rx = __ldg(reinterpret_cast<const int4*>(X_dp + (size_t)x_gt * K + b * 32 + x_hk * 16));
     };
-    auto issue_ldg_sb = [&](int sb) {
+    auto issue_ldg_sb = [&](int sb, int) {
         if (load_sb) {
             rxd = __ldg(&X_ds[(size_t)sb_gt * nblk + sb * 8].x);
             if constexpr (HAS_MIN) rxq = __ldg(reinterpret_cast<const int4*>(X_s16 + (size_t)sb_gt * nblk + sb * 8));
@@ -12566,11 +12425,12 @@ __global__ void __launch_bounds__(256, MIN_CTA) k_sm75_imma_prefill_128xT_sb256(
         }
     };
 
-    issue_ldg_x(0, rw_cur);
-    issue_ldg_sb(0);
+    issue_ldg_x(0, 0, rw_cur);
+    issue_ldg_sb(0, 0);
     commit_x(0);
     commit_sb(0);
     __syncthreads();
+#endif
 
     float c[NT8][4] = {};
 
@@ -12589,8 +12449,11 @@ __global__ void __launch_bounds__(256, MIN_CTA) k_sm75_imma_prefill_128xT_sb256(
             if (valid_row) unpack_raw_w_int8_isc<FMT>(rw_cur, smm, ib, w00, w01, w10, w11, sc0, sc0h, sc1, sc1h);
 
             if (nb < nblk) {
-                issue_ldg_x(nb, rw_nxt);
-                if (ib == 7) issue_ldg_sb(sb + 1);
+                issue_ldg_x(nb, nxt, rw_nxt);
+                if (ib == 7) issue_ldg_sb(sb + 1, sbuf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                cp_async_commit();
+#endif
             }
 
             if (valid_row) {
@@ -12599,20 +12462,15 @@ __global__ void __launch_bounds__(256, MIN_CTA) k_sm75_imma_prefill_128xT_sb256(
                     const int32_t xb1 = *reinterpret_cast<const int32_t*>(&sm.s.x[cur][1][tb * 8 + grp][sub * 4]);
                     if constexpr (FMT == Sm75Format::Q6K) {
                         int d00, d01, d02, d03, d10, d11, d12, d13;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d00), "=r"(d01) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d02), "=r"(d03) : "r"(w01), "r"(xb1), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d10), "=r"(d11) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d12), "=r"(d13) : "r"(w11), "r"(xb1), "r"(0), "r"(0));
+                        imma_16x8x16_s8_zero(d00, d01, d10, d11, w00, w10, xb0);
+                        imma_16x8x16_s8_zero(d02, d03, d12, d13, w01, w11, xb1);
                         acc[tb][0] += sc0 * d00 + sc0h * d02;
                         acc[tb][1] += sc0 * d01 + sc0h * d03;
                         acc[tb][2] += sc1 * d10 + sc1h * d12;
                         acc[tb][3] += sc1 * d11 + sc1h * d13;
                     } else {
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         acc[tb][0] += sc0 * d0;
                         acc[tb][1] += sc0 * d1;
                         acc[tb][2] += sc1 * d2;
@@ -12853,14 +12711,7 @@ __device__ __forceinline__ void moe_mma_dn_acc_loop_4t(
                     xb1 = __ldg(reinterpret_cast<const int32_t*>(xp + 16 + 4 * pair));
                 }
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                             : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 if (tb_off + j0 < m_cur) {
                     if constexpr (FMT_E == Sm75Format::Q4K || FMT_E == Sm75Format::Q2K) {
                         const float2 xds0 = __ldg(dn_x_ds + (size_t)(p_cur + tb_off + j0) * nblk + b);
@@ -12893,7 +12744,11 @@ __device__ __forceinline__ void moe_mma_dn_acc_loop_4t(
 }
 
 template <Sm75Format FMT_E>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(128, 4) k_moe_grouped_gu_swiglu_quant_prefill(
+#else
 __global__ void __launch_bounds__(128) k_moe_grouped_gu_swiglu_quant_prefill(
+#endif
     const uint8_t* __restrict__ layer_gu_slab, size_t exp_gu_stride, size_t meta_off,
     const int8_t* __restrict__ X_dp, const float2* __restrict__ X_ds,
     const int32_t* __restrict__ n_unique, const int32_t* __restrict__ uniq_exp,
@@ -13124,14 +12979,7 @@ __device__ __forceinline__ void moe_gu_64t_acc_loop(
                         const int32_t xb0 = sm_x[k][my_base + tb_off + grp][pair];
                         const int32_t xb1 = sm_x[k][my_base + tb_off + grp][4 + pair];
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         if (tb_off + j0 < my_m) {
                             const float2 xds0 = sm_xds[k][my_base + tb_off + j0];
                             if constexpr (LF == Sm75Format::Q2K || LF == Sm75Format::Q4K) {
@@ -13333,14 +13181,7 @@ __device__ __forceinline__ void moe_dn_64t_acc_loop(
                         const int32_t xb0 = sm_x[k][my_base + tb_off + grp][pair];
                         const int32_t xb1 = sm_x[k][my_base + tb_off + grp][4 + pair];
                         int d0, d1, d2, d3;
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
-                                     : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                        imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                         if (tb_off + j0 < my_m) {
                             const float2 xds0 = sm_xds[k][my_base + tb_off + j0];
                             if constexpr (LF == Sm75Format::Q4K || LF == Sm75Format::Q2K) {
@@ -13721,10 +13562,7 @@ __device__ __forceinline__ void moe_gu_imma_128r_loop(
             const float2 xds0 = smXds[cur][tb * 8 + sub * 2];
             const float2 xds1 = smXds[cur][tb * 8 + sub * 2 + 1];
             int d0, d1, d2, d3;
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-            asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+            imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
             c[tb][0] = fmaf((float)d0, s0 * xds0.x, c[tb][0]);
             c[tb][1] = fmaf((float)d1, s0 * xds1.x, c[tb][1]);
             c[tb][2] = fmaf((float)d2, s1 * xds0.x, c[tb][2]);
@@ -13893,17 +13731,50 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
     SuperblockMeta<LF> smm;
     smm.load_sb(d_meta, ld_rt, 0, nsb, grp);
     RawWBlk rw_cur, rw_nxt;
-    int4  rx  = {};
-    float rxd = 0.0f;
-    int4  rxq = {};
     const int x_gt  = (tid < 96 && x_tloc < m_cur) ? sm_toks[x_tloc] : -1;
     const int sb_gt = (tid >= 96 && tid < 144 && sb_tloc < m_cur) ? sm_toks[sb_tloc] : -1;
 
-    auto issue_ldg_x = [&](int b, RawWBlk& rw_dst) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float rxd = 0.0f;
+    if (x_gt < 0 && tid < 96 && x_tloc < m_pad) {
+        *reinterpret_cast<int4*>(&smX[0][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+        *reinterpret_cast<int4*>(&smX[1][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+    }
+    if (sb_gt < 0 && tid >= 96 && tid < 144 && sb_tloc < m_pad) {
+        smXd[0][sb_tloc] = 0.0f; smXd[1][sb_tloc] = 0.0f;
+        if constexpr (HAS_MIN) {
+            *reinterpret_cast<int4*>(&smXq[0][sb_tloc][0]) = make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4*>(&smXq[1][sb_tloc][0]) = make_int4(0, 0, 0, 0);
+        }
+    }
+    auto issue_ldg_x = [&](int b, int buf, RawWBlk& rw_dst) {
+        prefetch_raw_w_blk<LF>(d_qs, nullptr, d_meta, ld_rt, b, nblk, lane, grp, rw_dst);
+        if (x_gt >= 0) cp_async_cg_16b_cond(&smX[buf][x_hk][x_tloc][0], X_dp + (size_t)x_gt * K + b * 32 + x_hk * 16);
+    };
+    auto issue_ldg_sb = [&](int sb, int sbuf) {
+        if (sb_gt >= 0) {
+            rxd = __ldg(&X_ds[(size_t)sb_gt * nblk + sb * 8].x);
+            if constexpr (HAS_MIN) cp_async_cg_16b_cond(&smXq[sbuf][sb_tloc][0], X_s16 + (size_t)sb_gt * nblk + sb * 8);
+        }
+    };
+    auto commit_x = [&](int) { cp_async_wait<0>(); };
+    auto commit_sb = [&](int sbuf) { if (sb_gt >= 0) smXd[sbuf][sb_tloc] = rxd; };
+    issue_ldg_x(0, 0, rw_cur);
+    issue_ldg_sb(0, 0);
+    cp_async_commit();
+    commit_x(0);
+    commit_sb(0);
+    __syncthreads();
+#else
+    int4  rx  = {};
+    float rxd = 0.0f;
+    int4  rxq = {};
+
+    auto issue_ldg_x = [&](int b, int, RawWBlk& rw_dst) {
         prefetch_raw_w_blk<LF>(d_qs, nullptr, d_meta, ld_rt, b, nblk, lane, grp, rw_dst);
         if (x_gt >= 0) rx = __ldg(reinterpret_cast<const int4*>(X_dp + (size_t)x_gt * K + b * 32 + x_hk * 16));
     };
-    auto issue_ldg_sb = [&](int sb) {
+    auto issue_ldg_sb = [&](int sb, int) {
         if (sb_gt >= 0) {
             rxd = __ldg(&X_ds[(size_t)sb_gt * nblk + sb * 8].x);
             if constexpr (HAS_MIN) rxq = __ldg(reinterpret_cast<const int4*>(X_s16 + (size_t)sb_gt * nblk + sb * 8));
@@ -13926,11 +13797,12 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
         }
     };
 
-    issue_ldg_x(0, rw_cur);
-    issue_ldg_sb(0);
+    issue_ldg_x(0, 0, rw_cur);
+    issue_ldg_sb(0, 0);
     commit_x(0);
     commit_sb(0);
     __syncthreads();
+#endif
 
     for (int sb = 0; sb < nsb; ++sb) {
         const int sbuf = sb & 1;
@@ -13947,18 +13819,18 @@ __device__ __forceinline__ void moe_gu_imma_128r_sb256_loop(
             unpack_raw_w_int8_isc<LF>(rw_cur, smm, ib, w00, w01, w10, w11, sc0, sc0h, sc1, sc1h);
 
             if (nb < nblk) {
-                issue_ldg_x(nb, rw_nxt);
-                if (ib == 7) issue_ldg_sb(sb + 1);
+                issue_ldg_x(nb, nxt, rw_nxt);
+                if (ib == 7) issue_ldg_sb(sb + 1, sbuf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                cp_async_commit();
+#endif
             }
 
             auto do_t8 = [&](int tb) {
                 const int32_t xb0 = *reinterpret_cast<const int32_t*>(&smX[cur][0][tb * 8 + grp][sub * 4]);
                 const int32_t xb1 = *reinterpret_cast<const int32_t*>(&smX[cur][1][tb * 8 + grp][sub * 4]);
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 acc[tb][0] += sc0 * d0;
                 acc[tb][1] += sc0 * d1;
                 acc[tb][2] += sc1 * d2;
@@ -14695,10 +14567,36 @@ __device__ __forceinline__ void moe_dn_imma_128r_loop(
     SuperblockMeta<LF> smm;
     if (valid_row) smm.load_sb(d_meta, ld_rt, 0, nsb, grp);
     RawWBlk rw_cur, rw_nxt;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float2 rxds = make_float2(0.0f, 0.0f);
+    if (!load_x && tid < 128 && x_tloc < m_pad) {
+        *reinterpret_cast<int4*>(&smX[0][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+        *reinterpret_cast<int4*>(&smX[1][x_hk][x_tloc][0]) = make_int4(0, 0, 0, 0);
+        if (x_hk == 0) {
+            smXds[0][x_tloc] = make_float2(0.0f, 0.0f);
+            smXds[1][x_tloc] = make_float2(0.0f, 0.0f);
+        }
+    }
+    auto issue_ldg = [&](int b, int buf, RawWBlk& rw_dst) {
+        if (valid_row) prefetch_raw_w_blk<LF>(d_qs, nullptr, d_meta, ld_rt, b, nblk, lane, grp, rw_dst);
+        if (load_x) {
+            cp_async_cg_16b_cond(&smX[buf][x_hk][x_tloc][0], dn_x_dp + (size_t)(p_cur + x_tloc) * K + b * 32 + x_hk * 16);
+            if (x_hk == 0) rxds = __ldg(&dn_x_ds[(size_t)(p_cur + x_tloc) * nblk + b]);
+        }
+        cp_async_commit();
+    };
+    auto commit_x_smem = [&](int buf) {
+        if (load_x && x_hk == 0) smXds[buf][x_tloc] = rxds;
+        cp_async_wait<0>();
+    };
+    issue_ldg(0, 0, rw_cur);
+    commit_x_smem(0);
+    __syncthreads();
+#else
     int4 rx = {};
     float2 rxds = make_float2(0.0f, 0.0f);
 
-    auto issue_ldg = [&](int b, RawWBlk& rw_dst) {
+    auto issue_ldg = [&](int b, int, RawWBlk& rw_dst) {
         if (valid_row) prefetch_raw_w_blk<LF>(d_qs, nullptr, d_meta, ld_rt, b, nblk, lane, grp, rw_dst);
         if (load_x) {
             rx = __ldg(reinterpret_cast<const int4*>(dn_x_dp + (size_t)(p_cur + x_tloc) * K + b * 32 + x_hk * 16));
@@ -14715,9 +14613,10 @@ __device__ __forceinline__ void moe_dn_imma_128r_loop(
         }
     };
 
-    issue_ldg(0, rw_cur);
+    issue_ldg(0, 0, rw_cur);
     commit_x_smem(0);
     __syncthreads();
+#endif
 
     for (int b = 0; b < nblk; ++b) {
         const int cur = b & 1;
@@ -14730,7 +14629,7 @@ __device__ __forceinline__ void moe_dn_imma_128r_loop(
 
         if (nb < nblk) {
             if (((nb & 7) == 0) && valid_row) smm.load_sb(d_meta, ld_rt, nb >> 3, nsb, grp);
-            issue_ldg(nb, rw_nxt);
+            issue_ldg(nb, nxt, rw_nxt);
         }
 
         if (valid_row) {
@@ -14740,10 +14639,7 @@ __device__ __forceinline__ void moe_dn_imma_128r_loop(
                 const float2 xds0 = smXds[cur][tb * 8 + sub * 2];
                 const float2 xds1 = smXds[cur][tb * 8 + sub * 2 + 1];
                 int d0, d1, d2, d3;
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w00), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d0), "=r"(d1) : "r"(w01), "r"(xb1), "r"(d0), "r"(d1));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w10), "r"(xb0), "r"(0), "r"(0));
-                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n" : "=r"(d2), "=r"(d3) : "r"(w11), "r"(xb1), "r"(d2), "r"(d3));
+                imma_16x8x32_s8_zero(d0, d1, d2, d3, w00, w01, w10, w11, xb0, xb1);
                 c[tb][0] = fmaf((float)d0, s0 * xds0.x, c[tb][0]);
                 c[tb][1] = fmaf((float)d1, s0 * xds1.x, c[tb][1]);
                 c[tb][2] = fmaf((float)d2, s1 * xds0.x, c[tb][2]);

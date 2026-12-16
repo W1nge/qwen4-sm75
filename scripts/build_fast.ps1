@@ -1,11 +1,60 @@
 param(
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$Fat,
+    [string]$Arch = "sm_75",
+    [string]$Out = "qwen4-sm75.exe",
+    [switch]$NoStackCheck
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    $objDir = Join-Path $env:TEMP "qwen4_sm75_v10_obj"
+    $nvcc = "E:\strata-setup\cuda-portable\bin\nvcc.exe"
+    $cuobjdump = "E:\strata-setup\cuda-portable\bin\cuobjdump.exe"
+    if (-not (Test-Path $nvcc)) { $nvcc = "nvcc.exe" }
+    if (-not (Test-Path $cuobjdump)) { $cuobjdump = "cuobjdump.exe" }
+
+    # Detect CUDA version for dynamic Fatbin gencode generation
+    $verOut = (& $nvcc --version 2>&1) -join "`n"
+    $cudaMaj = 12; $cudaMin = 4
+    if ($verOut -match "release\s+(\d+)\.(\d+)") {
+        $cudaMaj = [int]$Matches[1]
+        $cudaMin = [int]$Matches[2]
+    }
+
+    if ($Fat -or $Arch -eq "fat") {
+        $archList = @("sm_75", "sm_80", "sm_86", "sm_89")
+        $ptxFallback = "compute_89"
+        if (($cudaMaj -gt 12) -or ($cudaMaj -eq 12 -and $cudaMin -ge 8)) {
+            $archList += @("sm_90", "sm_120")
+            $ptxFallback = "compute_120"
+        }
+        $gencodeArr = @()
+        foreach ($a in $archList) {
+            $cc = $a -replace "^sm_", ""
+            $gencodeArr += "-gencode arch=compute_$cc,code=sm_$cc"
+        }
+        $gencodeArr += "-gencode arch=$ptxFallback,code=$ptxFallback"
+        $gencodeStr = $gencodeArr -join " "
+        $archTag = "fat_" + ($archList -join "_")
+        $archDesc = "FATBIN ($($archList -join ',') + $ptxFallback PTX | CUDA $cudaMaj.$cudaMin)"
+    } else {
+        $archList = $Arch.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+        if ($archList.Count -eq 1) {
+            $gencodeStr = "-arch=$($archList[0])"
+        } else {
+            $gencodeArr = @()
+            foreach ($a in $archList) {
+                $cc = $a -replace "^sm_", ""
+                $gencodeArr += "-gencode arch=compute_$cc,code=sm_$cc"
+            }
+            $gencodeStr = $gencodeArr -join " "
+        }
+        $archTag = $archList -join "_"
+        $archDesc = "$($archList -join ',') (CUDA $cudaMaj.$cudaMin)"
+    }
+
+    $objDir = Join-Path $env:TEMP "qwen4_v20_obj_$archTag"
     if ($Clean -and (Test-Path $objDir)) { Remove-Item -Recurse -Force $objDir }
     New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 
@@ -42,56 +91,96 @@ try {
     }
 
     if ($toBuild.Count -gt 0) {
-        Write-Host "[build_fast] Compiling $($toBuild.Count) unit(s) in parallel (SM75 + AVX2 + -Xptxas -v)..."
+        Write-Host "[build_fast] Compiling $($toBuild.Count) unit(s) in parallel [$archDesc + AVX2 + -Xptxas -v]..."
         $jobs = @()
+        $nvccThreads = if ($archList.Count -gt 1) { "--threads 4" } else { "" }
         foreach ($item in $toBuild) {
             $s = $item.Src; $o = $item.Obj; $b = $item.Base
             $log = Join-Path $objDir "$b.log"
             $isCu = $s.EndsWith(".cu")
             $flags = if ($isCu) {
-                "-O3 --use_fast_math -std=c++17 -arch=sm_75 -Xptxas -v -diag-suppress 177,550 -Xcompiler /O2 -Xcompiler /arch:AVX2 -Xcompiler /utf-8 -c `"$s`" -o `"$o`""
+                "-O3 --use_fast_math -std=c++17 $nvccThreads $gencodeStr -Xptxas -v -diag-suppress 177,550 -Xcompiler /O2 -Xcompiler /arch:AVX2 -Xcompiler /utf-8 -c `"$s`" -o `"$o`""
             } else {
                 "-O3 -std=c++17 -Xcompiler /O2 -Xcompiler /arch:AVX2 -Xcompiler /utf-8 -c `"$s`" -o `"$o`""
             }
-            $cmdLine = "call C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && E:\strata-setup\cuda-portable\bin\nvcc.exe $flags"
+            $cmdLine = "call C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && `"$nvcc`" $flags"
             $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "$cmdLine > `"$log`" 2>&1" -PassThru -NoNewWindow
             $null = $p.Handle
             $jobs += @{ Proc = $p; Src = $s; Log = $log; IsCu = $isCu }
         }
         $failed = $false
         $totSpills = 0
+        $archSpills = @{}
+        foreach ($a in $archList) { $archSpills[$a] = 0 }
+
         foreach ($j in $jobs) {
             $j.Proc.WaitForExit()
             if ($j.Proc.ExitCode -ne 0) {
                 Write-Host "[build_fast] FAILED compiling $($j.Src) (exit=$($j.Proc.ExitCode)):" -ForegroundColor Red
-                Get-Content $j.Log -Tail 40
+                Get-Content $j.Log -Tail 50
                 $failed = $true
             } elseif ($j.IsCu) {
-                $sp = Select-String -Path $j.Log -Pattern "[1-9][0-9]* bytes spill" -Context 3,2
-                $cnt = ($sp | Measure-Object).Count
-                if ($cnt -gt 0) {
-                    Write-Host "[build_fast] SPILL DETECTED in $($j.Src) ($cnt):" -ForegroundColor Red
-                    $sp | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
-                    $totSpills += $cnt
+                $curArch = $archList[0]
+                $curFunc = ""
+                foreach ($ln in (Get-Content $j.Log)) {
+                    if ($ln -match "Compiling entry function '([^']+)' for '(sm_\d+)'") {
+                        $curFunc = $Matches[1]
+                        $curArch = $Matches[2]
+                        if (-not $archSpills.ContainsKey($curArch)) { $archSpills[$curArch] = 0 }
+                    } elseif ($ln -match "[1-9][0-9]* bytes spill") {
+                        Write-Host "[build_fast] SPILL [$curArch] in $($j.Src) ($curFunc): $ln" -ForegroundColor Yellow
+                        $totSpills++
+                        $archSpills[$curArch] = $archSpills[$curArch] + 1
+                    }
                 }
             }
         }
         if ($failed) { exit 1 }
-        if ($totSpills -gt 0) { exit 2 }
+        $spillSummary = ($archList | ForEach-Object { "$_=$($archSpills[$_])" }) -join " "
+        if ($totSpills -gt 0) {
+            Write-Host "[build_fast] SPILL GATE FAILED | TOTAL=$totSpills ($spillSummary)" -ForegroundColor Red
+            exit 2
+        }
+        Write-Host "[build_fast] Per-arch ptxas spills: $spillSummary" -ForegroundColor Cyan
     } else {
-        Write-Host "[build_fast] All objects up-to-date."
+        Write-Host "[build_fast] All objects up-to-date [$archDesc]."
     }
 
     $objArgs = ($objs | ForEach-Object { "`"$_`"" }) -join " "
     $linkLog = Join-Path $objDir "link.log"
-    Write-Host "[build_fast] Linking qwen4-sm75.exe..."
-    cmd /c "call C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && E:\strata-setup\cuda-portable\bin\nvcc.exe -arch=sm_75 $objArgs -o qwen4-sm75.exe" > $linkLog 2>&1
+    Write-Host "[build_fast] Linking $Out [$archDesc]..."
+    cmd /c "call C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && `"$nvcc`" $gencodeStr $objArgs -o `"$Out`"" > $linkLog 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[build_fast] LINK FAILED:" -ForegroundColor Red
         Get-Content $linkLog -Tail 40
         exit $LASTEXITCODE
     }
-    Write-Host "[build_fast] OK | BUILD_EXIT=0 | NONZERO_SPILLS=0" -ForegroundColor Green
+
+    $totStacks = 0
+    if (-not $NoStackCheck) {
+        $dumpOut = & $cuobjdump --dump-resource-usage $Out 2>&1
+        $curArch = "unknown"
+        $archStacks = @{}
+        foreach ($a in $archList) { $archStacks[$a] = 0 }
+        foreach ($ln in $dumpOut) {
+            if ($ln -match "arch\s*=\s*(sm_\d+)") {
+                $curArch = $Matches[1]
+                if (-not $archStacks.ContainsKey($curArch)) { $archStacks[$curArch] = 0 }
+            } elseif ($ln -match "STACK:[1-9]") {
+                Write-Host "[build_fast] STACK [$curArch]: $ln" -ForegroundColor Yellow
+                $totStacks++
+                if ($archStacks.ContainsKey($curArch)) { $archStacks[$curArch]++ }
+            }
+        }
+        $stackSummary = ($archList | ForEach-Object { "$_=$($archStacks[$_])" }) -join " "
+        if ($totStacks -gt 0) {
+            Write-Host "[build_fast] STACK GATE FAILED | TOTAL=$totStacks ($stackSummary)" -ForegroundColor Red
+            exit 3
+        }
+        Write-Host "[build_fast] Per-arch cuobjdump stacks: $stackSummary" -ForegroundColor Cyan
+    }
+
+    Write-Host "[build_fast] OK | OUT=$Out | ARCH=$archDesc | BUILD_EXIT=0 | NONZERO_SPILLS=0 | NONZERO_STACKS=$totStacks" -ForegroundColor Green
 } finally {
     Pop-Location
 }

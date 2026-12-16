@@ -1,4 +1,5 @@
 #include "dflash2_sm75.hpp"
+#include "arch_mma.cuh"
 #include "gguf.hpp"
 
 #include <cuda_fp16.h>
@@ -507,7 +508,11 @@ __global__ void __launch_bounds__(128) k_df2_norm_rope_qkv_blk(
 // 5. Odyssey Canto IV: 64-CTA 4-Warp (64x KV Reuse, 0 KV Re-Read!), Tile-Aligned,
 //    Direct-FP16, Full-Rate 107.6 TF HMMA.1688.F16 P@V + 0-ULP skip_pv FlashDecoding!
 // ============================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(128, 3) k_df2_attn_split(
+#else
 __global__ void __launch_bounds__(128) k_df2_attn_split(
+#endif
     const half* __restrict__ qn,
     const half* __restrict__ kring, const half* __restrict__ vring,
     const half* __restrict__ kblk,  const half* __restrict__ vblk,
@@ -620,9 +625,20 @@ __global__ void __launch_bounds__(128) k_df2_attn_split(
         }
         __syncthreads();
 
-        // 2. Q @ K^T [16x16] via 32 HMMA.1688.F32 (exact logits!)
+        // 2. Q @ K^T [16x16] via HMMA.16816.F32 on sm_80+ (2x fewer insns!) / HMMA.1688.F32 on sm_75
         float s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f;
         float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+        for (int kd2 = 0; kd2 < 8; ++kd2) {
+            uint32_t kb0_0, kb1_0, kb0_1, kb1_1;
+            uint32_t ak = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.kv.k[lane & 15][kd2 * 16 + ((lane >> 4) * 8)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(kb0_0), "=r"(kb1_0), "=r"(kb0_1), "=r"(kb1_1) : "r"(ak));
+            hmma_16x8x16_f32(s00, s01, s02, s03, qa0[kd2 * 2], qa1[kd2 * 2], qa0[kd2 * 2 + 1], qa1[kd2 * 2 + 1], kb0_0, kb0_1);
+            hmma_16x8x16_f32(s10, s11, s12, s13, qa0[kd2 * 2], qa1[kd2 * 2], qa0[kd2 * 2 + 1], qa1[kd2 * 2 + 1], kb1_0, kb1_1);
+        }
+#else
 #pragma unroll
         for (int kd = 0; kd < 16; ++kd) {
             uint32_t kb0, kb1;
@@ -635,6 +651,7 @@ __global__ void __launch_bounds__(128) k_df2_attn_split(
                          : "=f"(s10), "=f"(s11), "=f"(s12), "=f"(s13)
                          : "r"(qa0[kd]), "r"(qa1[kd]), "r"(kb1), "f"(s10), "f"(s11), "f"(s12), "f"(s13));
         }
+#endif
 
         // 3. Causal + sliding-window + ring-tag mask
         auto is_ok = [&](int t) -> bool {
@@ -720,14 +737,10 @@ __global__ void __launch_bounds__(128) k_df2_attn_split(
                 uint32_t p1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.kv.v[8 + vr0][v_col]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(va0), "=r"(va1), "=r"(va2), "=r"(va3) : "r"(p0));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(vb0), "=r"(vb1), "=r"(vb2), "=r"(vb3) : "r"(p1));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+0]), "=r"(o1[jb+0]) : "r"(pa0_0), "r"(pa1_0), "r"(va0), "r"(o0[jb+0]), "r"(o1[jb+0]));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+1]), "=r"(o1[jb+1]) : "r"(pa0_0), "r"(pa1_0), "r"(va1), "r"(o0[jb+1]), "r"(o1[jb+1]));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+2]), "=r"(o1[jb+2]) : "r"(pa0_0), "r"(pa1_0), "r"(va2), "r"(o0[jb+2]), "r"(o1[jb+2]));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+3]), "=r"(o1[jb+3]) : "r"(pa0_0), "r"(pa1_0), "r"(va3), "r"(o0[jb+3]), "r"(o1[jb+3]));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+0]), "=r"(o1[jb+0]) : "r"(pa0_1), "r"(pa1_1), "r"(vb0), "r"(o0[jb+0]), "r"(o1[jb+0]));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+1]), "=r"(o1[jb+1]) : "r"(pa0_1), "r"(pa1_1), "r"(vb1), "r"(o0[jb+1]), "r"(o1[jb+1]));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+2]), "=r"(o1[jb+2]) : "r"(pa0_1), "r"(pa1_1), "r"(vb2), "r"(o0[jb+2]), "r"(o1[jb+2]));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%6};\n" : "=r"(o0[jb+3]), "=r"(o1[jb+3]) : "r"(pa0_1), "r"(pa1_1), "r"(vb3), "r"(o0[jb+3]), "r"(o1[jb+3]));
+                hmma_16x8x16_f16(o0[jb+0], o1[jb+0], pa0_0, pa1_0, pa0_1, pa1_1, va0, vb0);
+                hmma_16x8x16_f16(o0[jb+1], o1[jb+1], pa0_0, pa1_0, pa0_1, pa1_1, va1, vb1);
+                hmma_16x8x16_f16(o0[jb+2], o1[jb+2], pa0_0, pa1_0, pa0_1, pa1_1, va2, vb2);
+                hmma_16x8x16_f16(o0[jb+3], o1[jb+3], pa0_0, pa1_0, pa0_1, pa1_1, va3, vb3);
             }
         }
         __syncthreads();
