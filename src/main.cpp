@@ -1846,13 +1846,9 @@ int main(int argc, char** argv) {
     if (!user_set_draft_head) {
         const size_t vfree_df = eng.effective_vram_free();
         if (eng.recommend_shared_df2_head()) {
-            if (vfree_df >= (1200ULL << 20)) {
-                draft_head_bits = 3;  // Core-152K IQ3_S (123 MiB VRAM)
-                draft_vocab_mode = 152;
-            } else {
-                draft_head_bits = 6;  // Shared 248K Q6_K (0 extra VRAM)
-                draft_vocab_mode = 248;
-            }
+            // 12 GB tier: share Target 248K Q6_K LM Head (0 extra VRAM, avoids 600 MiB temp repack spike, 1.2s faster load!)
+            draft_head_bits = 6;
+            draft_vocab_mode = 248;
         } else if (eng.is_tiered_kv()) {
             if (eng.max_ctx() <= 262144 && vfree_df >= (850ULL << 20)) {
                 draft_head_bits = 3;  // Core-152K IQ3_S (123 MiB VRAM, fast ~0.23ms draft head!)

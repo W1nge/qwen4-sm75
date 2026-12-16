@@ -763,7 +763,8 @@ void CpuColdMoeEngine::run_single_expert_gang(int slot, const int* p_idx, int m)
             uint32_t wspins = 0;
             while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) {
                 _mm_pause();
-                if ((++wspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+                if ((++wspins & 0xFFFFu) == 0u) std::this_thread::yield();
+                if ((wspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
             }
         } else {
             exec_gu_swiglu_range(gu_exp, mb_, tok_s127_, p_idx + off, cur_m, 0, 16, gang_dn_blk_, has_vnni_);
@@ -778,7 +779,8 @@ void CpuColdMoeEngine::run_single_expert_gang(int slot, const int* p_idx, int m)
             uint32_t wspins = 0;
             while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) {
                 _mm_pause();
-                if ((++wspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+                if ((++wspins & 0xFFFFu) == 0u) std::this_thread::yield();
+                if ((wspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
             }
         } else {
             exec_dn_range(dn_exp, mb_, p_idx + off, cur_m, 0, 512, gang_dn_blk_, has_vnni_);
@@ -865,7 +867,7 @@ void CpuColdMoeEngine::process_mailbox_request() {
         // LPT descending sort by m -> heaviest tasks first, tiny m=1 tasks last!
         std::sort(tasks, tasks + n_tasks, [](const PfTask& a, const PfTask& b) { return a.m > b.m; });
 
-        const bool use_ecores = (n_ecores_ > 0 && pf_hot_.load(std::memory_order_acquire) && n_tasks > n_threads_);
+        const bool use_ecores = (n_ecores_ > 0 && pf_hot_.load(std::memory_order_acquire) && n_tasks > n_threads_ && n_pairs >= 48);
         const int e_limit = use_ecores ? std::max(0, n_tasks - std::max(4, n_threads_ / 2)) : 0;
 
         cur_job_.mode      = 3;
@@ -892,7 +894,8 @@ void CpuColdMoeEngine::process_mailbox_request() {
             uint32_t sspins = 0;
             while (s127_done_.load(std::memory_order_acquire) < n_threads_) {
                 _mm_pause();
-                if ((++sspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+                if ((++sspins & 0xFFFFu) == 0u) std::this_thread::yield();
+                if ((sspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
             }
         }
         while (true) {
@@ -905,14 +908,16 @@ void CpuColdMoeEngine::process_mailbox_request() {
             uint32_t jspins = 0;
             while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) {
                 _mm_pause();
-                if ((++jspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+                if ((++jspins & 0xFFFFu) == 0u) std::this_thread::yield();
+                if ((jspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
             }
         }
         if (use_ecores) {
             uint32_t espins = 0;
             while (pf_e_done_.load(std::memory_order_acquire) < n_ecores_) {
                 _mm_pause();
-                if ((++espins & 0x3FFFFu) == 0u) pf_cv_.notify_all();
+                if ((++espins & 0xFFFFu) == 0u) std::this_thread::yield();
+                if ((espins & 0x3FFFFu) == 0u) pf_cv_.notify_all();
             }
         }
     }
@@ -921,7 +926,7 @@ void CpuColdMoeEngine::process_mailbox_request() {
 void CpuColdMoeEngine::pcore_worker_loop(int ti) {
 #ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)pcore_masks_[ti]);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #else
     cpu_set_t cs; CPU_ZERO(&cs); CPU_SET((int)pcore_masks_[ti], &cs);
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
@@ -979,7 +984,7 @@ void CpuColdMoeEngine::pcore_worker_loop(int ti) {
 void CpuColdMoeEngine::ecore_worker_loop(int ei) {
 #ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)ecore_masks_[ei]);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 #else
     cpu_set_t cs; CPU_ZERO(&cs); CPU_SET((int)ecore_masks_[ei], &cs);
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
@@ -1022,7 +1027,7 @@ void CpuColdMoeEngine::ecore_worker_loop(int ei) {
 void CpuColdMoeEngine::coordinator_loop() {
 #ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)pcore_masks_[0]);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #else
     cpu_set_t cs; CPU_ZERO(&cs); CPU_SET((int)pcore_masks_[0], &cs);
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
