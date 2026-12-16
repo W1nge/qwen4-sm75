@@ -36,6 +36,7 @@ public:
     static constexpr int    kDistStart    = kSinkBlks + kLocalRing; // 36
     static constexpr size_t kQsBlkBytes   = (size_t)kBlockToks * kNKV * kHD;           // 32,768 B
     static constexpr size_t kMetaBlkBytes = (size_t)kBlockToks * kNKV * (kHD / 32) * 2;//  2,048 B
+    static constexpr size_t kBlkTotalBytes = 2 * (kQsBlkBytes + kMetaBlkBytes);        // 69,632 B
     static constexpr size_t kChunkQsBytes   = kChunkBlks * kQsBlkBytes;                //  8 MiB
     static constexpr size_t kChunkMetaBytes = kChunkBlks * kMetaBlkBytes;              // 0.5 MiB
     static constexpr size_t kChunkBytes     = 2 * (kChunkQsBytes + kChunkMetaBytes);   // 17.0 MiB
@@ -73,7 +74,13 @@ public:
     cudaStream_t dma_stream() const { return s_dma_; }
     size_t host_ram_bytes() const { return host_ram_bytes_; }
     size_t pinned_ram_bytes() const { return pinned_bytes_; }
+    size_t gpu_meta_off() const { return gpu_meta_off_; }
     int  n_chunks_alloc() const { return n_chunks_alloc_; }
+
+    // V20.2 Pillar 1: Bit-exact Host-RAM Prefix Cache Snapshot Export/Import & Hot Ring Hydration
+    bool export_blocks_host(int n_full_blks, uint8_t* dst) const;
+    bool import_blocks_host(int n_full_blks, const uint8_t* src);
+    bool hydrate_hot_ring_h2d(int n_full_blks, int tail_toks, cudaStream_t compute_stream);
 
     // Flush newly completed 64-token logical blocks [b_start .. b_end) from GPU Local Ring -> Host RAM.
     // All-10-layer version (used after decode commit) and single-layer version (used inside prefill QSA loop!).

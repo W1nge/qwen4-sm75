@@ -1197,13 +1197,14 @@
         <div class="chat-controls">
           <div class="control-group">
             <label><input id="optThink" type="checkbox" checked /> 思考过程</label>
+            <label><input id="optKeepThink" type="checkbox" checked /> 多轮保留思考</label>
             <label>
               推理强度
               <select id="optEffort" class="control-select">
-                <option value="" selected>默认</option>
+                <option value="" selected>默认 (High)</option>
                 <option value="low">Low</option>
-                <option value="medium">Medium</option>
                 <option value="high">High</option>
+                <option value="xhigh">XHigh</option>
               </select>
             </label>
             <label>
@@ -1303,11 +1304,23 @@
             <h2>客户端快速接入</h2>
           </div>
           <ul class="spec-list">
-            <li class="spec-row"><span class="spec-key">Base URL</span><span id="apiBaseUrl" class="spec-val mono">http://127.0.0.1:8080/v1</span></li>
+            <li class="spec-row"><span class="spec-key">OpenAI Base URL</span><span id="apiBaseUrl" class="spec-val mono">http://127.0.0.1:8080/v1</span></li>
+            <li class="spec-row"><span class="spec-key">Anthropic Base URL</span><span id="apiAnthUrl" class="spec-val mono">http://127.0.0.1:8080</span></li>
             <li class="spec-row"><span class="spec-key">Model ID</span><span id="apiModelId" class="spec-val mono">qwen4-35b-a3b-sm75</span></li>
             <li class="spec-row"><span class="spec-key">API Key</span><span class="spec-val mono">sk-local (任意非空值)</span></li>
-            <li class="spec-row"><span class="spec-key">兼容客户端</span><span class="spec-val">Cherry Studio / OpenWebUI / Cursor / Cline</span></li>
+            <li class="spec-row"><span class="spec-key">原生支持客户端</span><span class="spec-val">Claude Code (直连) / Cherry Studio / OpenWebUI / Cursor / Cline</span></li>
           </ul>
+        </div>
+
+        <div class="panel">
+          <div class="code-head">
+            <h2>Claude Code 原生直连 (零中转)</h2>
+            <div style="display:flex;gap:10px;">
+              <button id="copyCcPsBtn" class="text-action" type="button">复制 PowerShell</button>
+              <button id="copyCcShBtn" class="text-action" type="button">复制 Bash</button>
+            </div>
+          </div>
+          <pre id="codeCc" class="code-block"></pre>
         </div>
 
         <div class="panel">
@@ -1318,7 +1331,7 @@
           <pre id="codePy" class="code-block"></pre>
         </div>
 
-        <div class="panel" style="grid-column: 1 / -1;">
+        <div class="panel">
           <div class="code-head">
             <h2>命令行 curl 流式测试</h2>
             <button id="copyCurlBtn" class="text-action" type="button">复制命令</button>
@@ -1597,9 +1610,26 @@
 
       // API Guide dynamic snippets
       const base = eng.endpoint || 'http://127.0.0.1:8080/v1';
+      const anthBase = base.replace(/\/v1\/?$/, '');
       const mid = eng.model_name || 'qwen4-35b-a3b-sm75';
       $('apiBaseUrl').textContent = base;
+      if ($('apiAnthUrl')) $('apiAnthUrl').textContent = anthBase;
       $('apiModelId').textContent = mid;
+      const ccPs =
+`$env:ANTHROPIC_BASE_URL="${anthBase}"
+$env:ANTHROPIC_AUTH_TOKEN="sk-local"
+$env:ANTHROPIC_MODEL="${mid}"
+claude`;
+      const ccSh =
+`export ANTHROPIC_BASE_URL="${anthBase}"
+export ANTHROPIC_AUTH_TOKEN="sk-local"
+export ANTHROPIC_MODEL="${mid}"
+claude`;
+      if ($('codeCc')) {
+        $('codeCc').dataset.ps = ccPs;
+        $('codeCc').dataset.sh = ccSh;
+        $('codeCc').textContent = `# Windows PowerShell:\n${ccPs}\n\n# Linux / macOS Bash:\n${ccSh}`;
+      }
       $('codePy').textContent =
 `from openai import OpenAI
 
@@ -1762,6 +1792,8 @@ for chunk in resp:
     $('copyApiInline').addEventListener('click', () => copyText($('apiBaseUrl').textContent, $('copyApiInline')));
     $('copyPyBtn').addEventListener('click', () => copyText($('codePy').textContent, $('copyPyBtn')));
     $('copyCurlBtn').addEventListener('click', () => copyText($('codeCurl').textContent, $('copyCurlBtn')));
+    if ($('copyCcPsBtn')) $('copyCcPsBtn').addEventListener('click', () => copyText($('codeCc').dataset.ps || '', $('copyCcPsBtn')));
+    if ($('copyCcShBtn')) $('copyCcShBtn').addEventListener('click', () => copyText($('codeCc').dataset.sh || '', $('copyCcShBtn')));
 
     // Streaming Chat Playground
     function appendMessage(role, initialText = '') {
@@ -1907,6 +1939,7 @@ for chunk in resp:
         messages: payloadMessages,
         stream: true,
         enable_thinking: $('optThink').checked,
+        preserve_thinking: $('optKeepThink') ? $('optKeepThink').checked : true,
         draft_mode: $('optDraft').value,
         temperature: Math.max(0, Number($('optTemp').value) || 0),
         top_p: Math.min(1, Math.max(0, Number($('optTopP').value) || 1)),
@@ -1964,21 +1997,32 @@ for chunk in resp:
             }
           }
         }
-        chatMessages.push({ role: 'assistant', content: fullAns });
+        const asstEntry = { role: 'assistant', content: fullAns };
+        if (fullThink) asstEntry.reasoning_content = fullThink;
+        chatMessages.push(asstEntry);
         if (usage && usage.total_tokens) {
           lastChatTotalTokens = usage.total_tokens;
           const maxCtx = (lastSnap && lastSnap.engine && lastSnap.engine.max_ctx) || 262144;
           $('chatCtxUsage').textContent = `上下文 ${lastChatTotalTokens.toLocaleString()} / ${fmtK(maxCtx)}`;
         }
         if (timings) {
-          asst.meta.textContent = `${fmtNum(timings.tok_s, 1)} tok/s · 预填 ${fmtNum(timings.pp_ms, 1)} ms · 接受率 ${fmtNum(timings.avg_acc, 2)} · Draft ${fmtNum(timings.draft_ms, 2)} ms / Verify ${fmtNum(timings.ver_ms, 2)} ms`;
+          const phit = Number(timings.prefix_hit || 0);
+          const ptoks = Number((usage && usage.prompt_tokens) || 0);
+          const pStr = phit > 0
+            ? `Prefix 命中 ${phit.toLocaleString()} tok${ptoks > 0 ? ` (${((phit / ptoks) * 100).toFixed(1)}%)` : ''}`
+            : 'Prefix 命中 0 tok';
+          asst.meta.textContent = `${fmtNum(timings.tok_s, 1)} tok/s · 预填 ${fmtNum(timings.pp_ms, 1)} ms · ${pStr} · 接受率 ${fmtNum(timings.avg_acc, 2)} · Draft ${fmtNum(timings.draft_ms, 2)} ms / Verify ${fmtNum(timings.ver_ms, 2)} ms`;
           $('chatStatus').textContent = `${fmtNum(timings.tok_s, 1)} tok/s`;
         } else {
           $('chatStatus').textContent = '已完成';
         }
       } catch (err) {
         if (err && err.name === 'AbortError') {
-          if (fullAns) chatMessages.push({ role: 'assistant', content: fullAns });
+          if (fullAns || fullThink) {
+            const partEntry = { role: 'assistant', content: fullAns };
+            if (fullThink) partEntry.reasoning_content = fullThink;
+            chatMessages.push(partEntry);
+          }
           asst.meta.textContent = '已手动停止生成';
           $('chatStatus').textContent = '已停止';
         } else {

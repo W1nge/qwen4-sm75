@@ -156,17 +156,23 @@ struct Top128Row {
     float   query_logit = -1e30f;
 };
 
-// v8 Pillar 4: Host-RAM Multi-Turn Prefix State Snapshot (GDN states + convs + PLE hist + exact [0..pos-1] QSA KV!)
+// v8 Pillar 4 + V20.2 Pillar 1: Host-RAM Multi-Turn Prefix State Snapshot (GDN + PLE + Full/Tiered QSA KV + Envelopes!)
 struct EngineStateSnapshot {
     int pos = 0;
     int32_t ple_ctx[2] = {-1, -1};
     int kv_qmode = 0;
     bool gdn_fp16 = false;
+    bool is_tiered = false;
     std::vector<uint8_t> gdn_states;
     std::vector<uint8_t> gdn_convs;
     std::vector<uint8_t> ple_hist;
     std::vector<uint8_t> qsa_kv;
-    size_t mem_bytes() const { return gdn_states.size() + gdn_convs.size() + ple_hist.size() + qsa_kv.size(); }
+    std::vector<uint8_t> qsa_tail;
+    std::vector<uint8_t> qsa_env;
+    size_t mem_bytes() const {
+        return gdn_states.size() + gdn_convs.size() + ple_hist.size() +
+               qsa_kv.size() + qsa_tail.size() + qsa_env.size();
+    }
 };
 
 class Qwen4Sm75Engine {

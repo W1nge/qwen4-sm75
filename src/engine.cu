@@ -4820,6 +4820,7 @@ bool Qwen4Sm75Engine::eval_ppl(const int32_t* tokens, int n_tokens, double& out_
 }
 
 size_t Qwen4Sm75Engine::estimate_snapshot_bytes(int pos_tokens) const {
+    const int p = std::max(0, pos_tokens);
     const size_t gdn_st_each = (size_t)GDN_HV * GDN_S * GDN_S * (cfg_.gdn_fp16 ? 2 : 4);
     const size_t gdn_cv_each = (size_t)(2 * GDN_HK + GDN_HV) * GDN_S * 3 * sizeof(float);
     const size_t ple_b       = cfg_.ple_gguf.empty() ? 0 : ((size_t)HD * 9 * sizeof(float));
@@ -4828,13 +4829,15 @@ size_t Qwen4Sm75Engine::estimate_snapshot_bytes(int pos_tokens) const {
                                                      : ((size_t)QSA_NKV * QSA_HD * 2));
     const size_t row_meta_b  = (cfg_.kv_qmode == 1) ? ((size_t)QSA_NKV * (QSA_HD / 32) * 2)
                              : ((cfg_.kv_qmode == 2) ? ((size_t)QSA_NKV * (QSA_HD / 32) * 4) : 0);
-    const size_t qsa_b = (size_t)N_QSA * 2 * (size_t)std::max(0, pos_tokens) * (row_data_b + row_meta_b);
-    return (size_t)N_GDN * (gdn_st_each + gdn_cv_each) + ple_b + qsa_b;
+    const size_t qsa_b = (size_t)N_QSA * 2 * (size_t)p * (row_data_b + row_meta_b);
+    const size_t env_b = (tiered_kv_.is_ready() && d_ptr_qsa_kmin_ != nullptr)
+                       ? ((size_t)N_QSA * 2 * (size_t)(p >> 6) * QSA_NKV * QSA_ENV_BLK_BYTES)
+                       : 0;
+    return (size_t)N_GDN * (gdn_st_each + gdn_cv_each) + ple_b + qsa_b + env_b;
 }
 
 bool Qwen4Sm75Engine::save_state_snapshot(EngineStateSnapshot& out) {
     flush_pending_commit();
-    if (tiered_kv_.is_ready()) return false;
     if (pos_ <= 0 || pos_ > cfg_.max_ctx) return false;
 
     const size_t gdn_st_each = (size_t)GDN_HV * GDN_S * GDN_S * (cfg_.gdn_fp16 ? 2 : 4);
@@ -4845,18 +4848,76 @@ bool Qwen4Sm75Engine::save_state_snapshot(EngineStateSnapshot& out) {
                                                      : ((size_t)QSA_NKV * QSA_HD * 2));
     const size_t row_meta_b  = (cfg_.kv_qmode == 1) ? ((size_t)QSA_NKV * (QSA_HD / 32) * 2)
                              : ((cfg_.kv_qmode == 2) ? ((size_t)QSA_NKV * (QSA_HD / 32) * 4) : 0);
-    const size_t meta_off    = qsa_kv_meta_off(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
-    const size_t data_n      = (size_t)pos_ * row_data_b;
-    const size_t meta_n      = (size_t)pos_ * row_meta_b;
 
     out.pos        = pos_;
     out.ple_ctx[0] = ple_ctx_[0];
     out.ple_ctx[1] = ple_ctx_[1];
     out.kv_qmode   = cfg_.kv_qmode;
     out.gdn_fp16   = cfg_.gdn_fp16;
+    out.is_tiered  = tiered_kv_.is_ready();
     out.gdn_states.resize((size_t)N_GDN * gdn_st_each);
     out.gdn_convs.resize((size_t)N_GDN * gdn_cv_each);
     out.ple_hist.resize(ple_b);
+    out.qsa_tail.clear();
+    out.qsa_env.clear();
+
+    if (out.is_tiered) {
+        const int n_full_blks = pos_ >> 6;
+        const int tail_toks   = pos_ & 63;
+        if (n_full_blks > tiered_flushed_blk_) {
+            if (!tiered_kv_.flush_blocks_d2h(tiered_flushed_blk_, n_full_blks, s_)) return false;
+            tiered_flushed_blk_ = n_full_blks;
+        }
+        // Issue async GPU -> Host copies on s_ (GDN + PLE + K-envelope + tiny tail block)
+        for (int g = 0; g < N_GDN; ++g) {
+            if (cudaMemcpyAsync(out.gdn_states.data() + (size_t)g * gdn_st_each, d_gdn_states_[g], gdn_st_each, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(out.gdn_convs.data()  + (size_t)g * gdn_cv_each, d_gdn_convs_[g],  gdn_cv_each, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+        }
+        if (ple_b > 0) {
+            if (cudaMemcpyAsync(out.ple_hist.data(), d_ple_hist_, ple_b, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+        }
+        if (d_ptr_qsa_kmin_ != nullptr && n_full_blks > 0) {
+            const size_t env_each = (size_t)n_full_blks * QSA_NKV * QSA_ENV_BLK_BYTES;
+            out.qsa_env.resize((size_t)N_QSA * 2 * env_each);
+            uint8_t* edst = out.qsa_env.data();
+            for (int q = 0; q < N_QSA; ++q) {
+                if (cudaMemcpyAsync(edst, d_qsa_kmin_[q], env_each, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+                edst += env_each;
+                if (cudaMemcpyAsync(edst, d_qsa_kmax_[q], env_each, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+                edst += env_each;
+            }
+        }
+        if (tail_toks > 0) {
+            const int tslot = TieredKvManager::local_slot(n_full_blks);
+            const size_t t_data_n   = (size_t)tail_toks * row_data_b;
+            const size_t t_meta_n   = (size_t)tail_toks * row_meta_b;
+            const size_t gpu_qs_off = (size_t)tslot * TieredKvManager::kQsBlkBytes;
+            const size_t gpu_mt_off = tiered_kv_.gpu_meta_off() + (size_t)tslot * TieredKvManager::kMetaBlkBytes;
+            out.qsa_tail.resize((size_t)N_QSA * 2 * (t_data_n + t_meta_n));
+            uint8_t* tdst = out.qsa_tail.data();
+            for (int q = 0; q < N_QSA; ++q) {
+                const uint8_t* kp = static_cast<const uint8_t*>(d_qsa_k_[q]);
+                const uint8_t* vp = static_cast<const uint8_t*>(d_qsa_v_[q]);
+                if (cudaMemcpyAsync(tdst, kp + gpu_qs_off, t_data_n, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+                tdst += t_data_n;
+                if (cudaMemcpyAsync(tdst, kp + gpu_mt_off, t_meta_n, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+                tdst += t_meta_n;
+                if (cudaMemcpyAsync(tdst, vp + gpu_qs_off, t_data_n, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+                tdst += t_data_n;
+                if (cudaMemcpyAsync(tdst, vp + gpu_mt_off, t_meta_n, cudaMemcpyDeviceToHost, s_) != cudaSuccess) return false;
+                tdst += t_meta_n;
+            }
+        }
+        // Wait for any in-flight D2H block flush on s_dma_, then RAM->RAM copy completed blocks in parallel with s_!
+        if (cudaStreamSynchronize(tiered_kv_.dma_stream()) != cudaSuccess) return false;
+        out.qsa_kv.resize((size_t)N_QSA * (size_t)n_full_blks * TieredKvManager::kBlkTotalBytes);
+        if (n_full_blks > 0 && !tiered_kv_.export_blocks_host(n_full_blks, out.qsa_kv.data())) return false;
+        return (cudaStreamSynchronize(s_) == cudaSuccess);
+    }
+
+    const size_t meta_off    = qsa_kv_meta_off(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
+    const size_t data_n      = (size_t)pos_ * row_data_b;
+    const size_t meta_n      = (size_t)pos_ * row_meta_b;
     out.qsa_kv.resize((size_t)N_QSA * 2 * (data_n + meta_n));
 
     for (int g = 0; g < N_GDN; ++g) {
@@ -4888,7 +4949,7 @@ bool Qwen4Sm75Engine::save_state_snapshot(EngineStateSnapshot& out) {
 
 bool Qwen4Sm75Engine::restore_state_snapshot(const EngineStateSnapshot& in) {
     flush_pending_commit();
-    if (tiered_kv_.is_ready()) return false;
+    if (in.is_tiered != tiered_kv_.is_ready()) return false;
     if (in.pos <= 0 || in.pos > cfg_.max_ctx) return false;
     if (in.kv_qmode != cfg_.kv_qmode || in.gdn_fp16 != cfg_.gdn_fp16) return false;
 
@@ -4900,12 +4961,88 @@ bool Qwen4Sm75Engine::restore_state_snapshot(const EngineStateSnapshot& in) {
                                                      : ((size_t)QSA_NKV * QSA_HD * 2));
     const size_t row_meta_b  = (cfg_.kv_qmode == 1) ? ((size_t)QSA_NKV * (QSA_HD / 32) * 2)
                              : ((cfg_.kv_qmode == 2) ? ((size_t)QSA_NKV * (QSA_HD / 32) * 4) : 0);
-    const size_t meta_off    = qsa_kv_meta_off(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
-    const size_t data_n      = (size_t)in.pos * row_data_b;
-    const size_t meta_n      = (size_t)in.pos * row_meta_b;
     if (in.gdn_states.size() != (size_t)N_GDN * gdn_st_each) return false;
     if (in.gdn_convs.size()  != (size_t)N_GDN * gdn_cv_each) return false;
     if (in.ple_hist.size()   != ple_b) return false;
+
+    if (in.is_tiered) {
+        const int n_full_blks = in.pos >> 6;
+        const int tail_toks   = in.pos & 63;
+        const size_t exp_kv   = (size_t)N_QSA * (size_t)n_full_blks * TieredKvManager::kBlkTotalBytes;
+        const size_t t_data_n = (size_t)tail_toks * row_data_b;
+        const size_t t_meta_n = (size_t)tail_toks * row_meta_b;
+        const size_t exp_tail = (size_t)N_QSA * 2 * (t_data_n + t_meta_n);
+        const size_t env_each = (d_ptr_qsa_kmin_ != nullptr) ? ((size_t)n_full_blks * QSA_NKV * QSA_ENV_BLK_BYTES) : 0;
+        const size_t exp_env  = (size_t)N_QSA * 2 * env_each;
+        if (in.qsa_kv.size()   != exp_kv)   return false;
+        if (in.qsa_tail.size() != exp_tail) return false;
+        if (in.qsa_env.size()  != exp_env)  return false;
+
+        // 1. Reset tiered sequence, restore HostChunks, and hydrate GPU Sink [0..1] + Local Ring [loc_lo..n_full_blks)
+        tiered_kv_.reset_sequence();
+        if (n_full_blks > 0) {
+            if (!tiered_kv_.import_blocks_host(n_full_blks, in.qsa_kv.data())) return false;
+            if (!tiered_kv_.hydrate_hot_ring_h2d(n_full_blks, tail_toks, s_)) return false;
+        }
+        // 2. Restore GDN states, convs, PLE hist, K-envelopes, and partial tail block on s_
+        for (int g = 0; g < N_GDN; ++g) {
+            if (cudaMemcpyAsync(d_gdn_states_[g], in.gdn_states.data() + (size_t)g * gdn_st_each, gdn_st_each, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(d_gdn_convs_[g],  in.gdn_convs.data()  + (size_t)g * gdn_cv_each, gdn_cv_each, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+        }
+        if (ple_b > 0) {
+            if (cudaMemcpyAsync(d_ple_hist_, in.ple_hist.data(), ple_b, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+        }
+        if (env_each > 0) {
+            const uint8_t* esrc = in.qsa_env.data();
+            for (int q = 0; q < N_QSA; ++q) {
+                if (cudaMemcpyAsync(d_qsa_kmin_[q], esrc, env_each, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+                esrc += env_each;
+                if (cudaMemcpyAsync(d_qsa_kmax_[q], esrc, env_each, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+                esrc += env_each;
+            }
+        }
+        if (tail_toks > 0) {
+            const int tslot = TieredKvManager::local_slot(n_full_blks);
+            const size_t gpu_qs_off = (size_t)tslot * TieredKvManager::kQsBlkBytes;
+            const size_t gpu_mt_off = tiered_kv_.gpu_meta_off() + (size_t)tslot * TieredKvManager::kMetaBlkBytes;
+            const uint8_t* tsrc = in.qsa_tail.data();
+            for (int q = 0; q < N_QSA; ++q) {
+                uint8_t* kp = static_cast<uint8_t*>(d_qsa_k_[q]);
+                uint8_t* vp = static_cast<uint8_t*>(d_qsa_v_[q]);
+                if (cudaMemcpyAsync(kp + gpu_qs_off, tsrc, t_data_n, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+                tsrc += t_data_n;
+                if (cudaMemcpyAsync(kp + gpu_mt_off, tsrc, t_meta_n, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+                tsrc += t_meta_n;
+                if (cudaMemcpyAsync(vp + gpu_qs_off, tsrc, t_data_n, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+                tsrc += t_data_n;
+                if (cudaMemcpyAsync(vp + gpu_mt_off, tsrc, t_meta_n, cudaMemcpyHostToDevice, s_) != cudaSuccess) return false;
+                tsrc += t_meta_n;
+            }
+        }
+        if (d_qsa_sparse_page_) {
+            cudaMemsetAsync(d_qsa_sparse_page_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
+        }
+        if (d_qsa_n_blks_) {
+            cudaMemsetAsync(d_qsa_n_blks_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
+        }
+        if (d_qsa_slot_n_blks_) {
+            cudaMemsetAsync(d_qsa_slot_n_blks_, 0xFF, (size_t)N_QSA * QSA_NKV * sizeof(int32_t), s_);
+        }
+        if (cudaStreamSynchronize(s_) != cudaSuccess) return false;
+        pos_                = in.pos;
+        ple_ctx_[0]         = in.ple_ctx[0];
+        ple_ctx_[1]         = in.ple_ctx[1];
+        tiered_flushed_blk_ = n_full_blks;
+        tiered_last_page_   = -1;
+        tiered_lru_warmed_  = false;
+        tiered_kv_.prealloc_chunk_for_block(pos_ >> 6);
+        tiered_kv_.prealloc_chunk_for_block((pos_ + 2048) >> 6);
+        return true;
+    }
+
+    const size_t meta_off    = qsa_kv_meta_off(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
+    const size_t data_n      = (size_t)in.pos * row_data_b;
+    const size_t meta_n      = (size_t)in.pos * row_meta_b;
     if (in.qsa_kv.size()     != (size_t)N_QSA * 2 * (data_n + meta_n)) return false;
 
     for (int g = 0; g < N_GDN; ++g) {

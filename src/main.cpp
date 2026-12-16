@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "dflash2_sm75.hpp"
 #include "suffix_cursor.hpp"
+#include "vram_planner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,7 +17,32 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef _WIN32
+#include <poll.h>
+#include <unistd.h>
+#endif
+
 using namespace q4sm75;
+
+static bool poll_stdin_cancel() {
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) return false;
+#else
+    struct pollfd pfd{};
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) return false;
+#endif
+    std::string line;
+    if (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "STOP" || line == "ABORT" || line == "CANCEL") return true;
+    }
+    return false;
+}
 
 enum class DraftMode {
     NONE = 0,
@@ -96,7 +122,7 @@ struct PrefixCache {
 
     // Find longest exact cached prefix matching prompt_ids[0..P-1].
     // If allow_exact is true and greedy_next_tok >= 0, P == prompt_ids.size() is allowed;
-    // otherwise requires 64 <= P < prompt_ids.size().
+    // otherwise requires 32 <= P < prompt_ids.size().
     int find_best(const std::vector<int32_t>& prompt_ids, bool need_df2, bool allow_exact, int& out_P) {
         out_P = 0;
         int best_idx = -1;
@@ -105,7 +131,7 @@ struct PrefixCache {
             const auto& e = entries[i];
             if (need_df2 && !e.df2_snap.valid) continue;
             const size_t elen = e.tokens.size();
-            if (elen < 64) continue;
+            if (elen < 32) continue;
             if (elen > n) continue;
             if (elen == n && (!allow_exact || e.greedy_next_tok < 0)) continue;
             if ((int)elen <= out_P) continue;
@@ -377,7 +403,7 @@ static bool run_generation(
     }
 
     auto save_cp1_at = [&](size_t cp_len, int32_t gnext) {
-        if (!pcache || pcache->max_bytes == 0 || cp_len < 128) return;
+        if (!pcache || pcache->max_bytes == 0 || cp_len < 32) return;
         std::vector<int32_t> cp_toks(prompt_ids.begin(), prompt_ids.begin() + cp_len);
         if (pcache->has_exact(cp_toks, use_df2)) return;
         const size_t est = eng.estimate_snapshot_bytes(eng.pos()) + (use_df2 ? (11ULL * 1024ULL * 1024ULL) : 0ULL);
@@ -394,15 +420,20 @@ static bool run_generation(
 
     // Detect trailing Qwen4 `<think>` suffix (token 248068 within last 8 tokens) so Checkpoint #1
     // saves right BEFORE `<think>` (`...<|im_start|>assistant\n`) — guaranteeing 99.9%+ prefix cache hits
-    // in OpenAI multi-turn chat clients that strip `<think>...</think>` between turns!
+    // in BOTH official Qwen4 and legacy chat clients!
+    // Also for non-greedy (temp > 0) requests without `<think>`, save Checkpoint #1 at n - 1 so an
+    // identical repeat prompt hits n - 1 tokens and only recomputes 1 token to get full Top-128 logits!
     int think_split = -1;
-    if (pcache && pcache->max_bytes > 0 && prompt_ids.size() >= 136) {
+    if (pcache && pcache->max_bytes > 0 && prompt_ids.size() >= 33) {
         const size_t scan_lo = (prompt_ids.size() > 8) ? (prompt_ids.size() - 8) : 0;
         for (size_t i = prompt_ids.size(); i-- > scan_lo; ) {
-            if (prompt_ids[i] == 248068 && (int)i >= 128 && (int)i > hit_P) {
+            if (prompt_ids[i] == 248068 && (int)i >= 32 && (int)i > hit_P) {
                 think_split = (int)i;
                 break;
             }
+        }
+        if (think_split < 0 && !greedy_fast && (int)prompt_ids.size() - 1 > hit_P) {
+            think_split = (int)prompt_ids.size() - 1;
         }
     }
 
@@ -539,6 +570,7 @@ static bool run_generation(
         SparseDist qdist[16];
         Df2Top16 df2_top16;
         while (!done && (int)generated.size() < max_tokens && eng.pos() < eng.max_ctx() - 1) {
+            if (stream_stdout && poll_stdin_cancel()) { done = true; break; }
             auto t_r0 = std::chrono::steady_clock::now();
             const int anchor_pos = eng.pos();
             int max_room = eng.max_ctx() - anchor_pos;
@@ -729,6 +761,7 @@ static bool run_generation(
         }
     } else
     while (!done && (int)generated.size() < max_tokens && eng.pos() < eng.max_ctx() - 1) {
+        if (stream_stdout && poll_stdin_cancel()) { done = true; break; }
         auto t_r0 = std::chrono::steady_clock::now();
         const int anchor_pos = eng.pos();
         int max_room = eng.max_ctx() - anchor_pos;
@@ -1477,7 +1510,7 @@ static bool run_generation(
     // Prefix Cache Checkpoint #2: save post-decode state (prompt + emitted assistant response!)
     // Timed AFTER st.gen_ms so decode tok/s measurement is completely unpolluted!
     if (pcache && pcache->max_bytes > 0 && fed_tokens.size() > prompt_ids.size() &&
-        (int)fed_tokens.size() == eng.pos() && fed_tokens.size() >= 128 &&
+        (int)fed_tokens.size() == eng.pos() && fed_tokens.size() >= 32 &&
         !pcache->has_exact(fed_tokens, use_df2)) {
         const size_t est = eng.estimate_snapshot_bytes(eng.pos()) + (use_df2 ? (11ULL * 1024ULL * 1024ULL) : 0ULL);
         if (est <= pcache->max_bytes) {
@@ -1941,13 +1974,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Post-init VRAM-aware Draft Head & Prefix Cache selection (zero guesswork!):
+    // Post-init VRAM-aware Draft Head selection (zero guesswork!):
     // - Crazy 262K (100% GPU KV, ~4 GiB free): keeps fastest Core-152K Q4_K (172 MiB)!
     // - Lossless 262K (Tiered KV, cold_ram=0%, ~1.4-1.5 GiB free pre-DF2): picks Core-152K IQ3_S (123 MiB, +10-15% HYB vs shared Q6K)!
     // - 512K/1M tight VRAM: cleanly falls back to shared Target LM Head (--full-draft-head, 0 extra VRAM)!
-    if (eng.is_tiered_kv() && prefix_cache_mb < 0) {
-        prefix_cache_mb = 0;
-    }
+    // Note (V20.2): Tiered KV now natively supports bit-exact Host-RAM Prefix Cache!
     if (!user_set_draft_head) {
         const size_t vfree_df = eng.effective_vram_free();
         if (eng.recommend_shared_df2_head()) {
@@ -2111,9 +2142,21 @@ int main(int argc, char** argv) {
         }
 
         PrefixCache pcache;
-        const int eff_pc_mb = (prefix_cache_mb >= 0) ? prefix_cache_mb : 2048;
+        int eff_pc_mb = prefix_cache_mb;
+        if (eff_pc_mb < 0) {
+            double ram_tot_gb = 0.0, ram_avail_gb = 0.0;
+            q4sm75::detail::probe_host_ram_gb(ram_tot_gb, ram_avail_gb);
+            if (ram_avail_gb >= 12.0 || (ram_tot_gb >= 30.0 && ram_avail_gb >= 8.0)) eff_pc_mb = 4096;
+            else if (ram_avail_gb >= 6.0) eff_pc_mb = 2048;
+            else if (ram_avail_gb >= 3.0) eff_pc_mb = 1024;
+            else eff_pc_mb = 512;
+            std::fprintf(stderr, "[qwen4-sm75] Auto Host-RAM Prefix Cache: %d MiB (host RAM %.1f/%.1f GiB avail/total | tiered_kv=%d)\n",
+                         eff_pc_mb, ram_avail_gb, ram_tot_gb, eng.is_tiered_kv() ? 1 : 0);
+        } else {
+            std::fprintf(stderr, "[qwen4-sm75] Host-RAM Prefix Cache: %d MiB (tiered_kv=%d)\n",
+                         std::max(0, eff_pc_mb), eng.is_tiered_kv() ? 1 : 0);
+        }
         pcache.max_bytes = (size_t)std::max(0, eff_pc_mb) * 1024ULL * 1024ULL;
-        std::fprintf(stderr, "[qwen4-sm75] Host-RAM Prefix Cache: %d MiB\n", std::max(0, eff_pc_mb));
 
         const bool is_lossless = (!ecfg.w4a8_dense && ecfg.dense_qmode == 0 && !ecfg.w4_hc && !ecfg.w4_lm &&
                                   !ecfg.gdn_fp16 && !ecfg.core_lm_head && ecfg.kv_qmode == 0 && ecfg.moe_qmode == 0 &&
@@ -2128,6 +2171,7 @@ int main(int argc, char** argv) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (line == "QUIT" || line == "EXIT") break;
+            if (line == "STOP" || line == "ABORT" || line == "CANCEL") continue;
             if (line == "PING") {
                 std::printf("PONG\n");
                 std::fflush(stdout);

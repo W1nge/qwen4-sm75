@@ -264,6 +264,90 @@ void TieredKvManager::prealloc_chunk_for_block(int blk) {
     for (int qi = 0; qi < kNLayers; ++qi) ensure_chunk(qi, c_idx);
 }
 
+bool TieredKvManager::export_blocks_host(int n_full_blks, uint8_t* dst) const {
+    if (!ready_ || n_full_blks < 0 || n_full_blks > max_blks_) return false;
+    if (n_full_blks == 0) return true;
+    if (!dst) return false;
+    uint8_t* out = dst;
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        int b = 0;
+        while (b < n_full_blks) {
+            const int c_idx = b >> 8;
+            const int n = std::min(kChunkBlks, n_full_blks - b);
+            const HostChunk& hc = chunks_[qi][c_idx];
+            if (!hc.ptr) return false;
+            const size_t qs_b   = (size_t)n * kQsBlkBytes;
+            const size_t meta_b = (size_t)n * kMetaBlkBytes;
+            std::memcpy(out, hc.ptr + kOffKQs,   qs_b);   out += qs_b;
+            std::memcpy(out, hc.ptr + kOffKMeta, meta_b); out += meta_b;
+            std::memcpy(out, hc.ptr + kOffVQs,   qs_b);   out += qs_b;
+            std::memcpy(out, hc.ptr + kOffVMeta, meta_b); out += meta_b;
+            b += n;
+        }
+    }
+    return true;
+}
+
+bool TieredKvManager::import_blocks_host(int n_full_blks, const uint8_t* src) {
+    if (!ready_ || n_full_blks < 0 || n_full_blks > max_blks_) return false;
+    if (n_full_blks == 0) return true;
+    if (!src) return false;
+    const uint8_t* in = src;
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        int b = 0;
+        while (b < n_full_blks) {
+            const int c_idx = b >> 8;
+            const int n = std::min(kChunkBlks, n_full_blks - b);
+            HostChunk* hc = ensure_chunk(qi, c_idx);
+            if (!hc || !hc->ptr) return false;
+            const size_t qs_b   = (size_t)n * kQsBlkBytes;
+            const size_t meta_b = (size_t)n * kMetaBlkBytes;
+            std::memcpy(hc->ptr + kOffKQs,   in, qs_b);   in += qs_b;
+            std::memcpy(hc->ptr + kOffKMeta, in, meta_b); in += meta_b;
+            std::memcpy(hc->ptr + kOffVQs,   in, qs_b);   in += qs_b;
+            std::memcpy(hc->ptr + kOffVMeta, in, meta_b); in += meta_b;
+            b += n;
+        }
+    }
+    return true;
+}
+
+bool TieredKvManager::hydrate_hot_ring_h2d(int n_full_blks, int tail_toks, cudaStream_t compute_stream) {
+    (void)compute_stream;
+    if (!ready_ || n_full_blks < 0 || n_full_blks > max_blks_) return false;
+    if (n_full_blks == 0) return true;
+
+    const int sink_end  = std::min(kSinkBlks, n_full_blks);
+    const int ring_keep = (tail_toks > 0) ? (kLocalRing - 1) : kLocalRing;
+    const int loc_lo    = std::max(kSinkBlks, n_full_blks - ring_keep);
+
+    int buf = 0;
+    auto hydrate_range = [&](int qi, int b0, int b1) -> bool {
+        int b = b0;
+        while (b < b1) {
+            const int gslot0 = local_slot(b);
+            const int c_idx  = b >> 8;
+            int n = 1;
+            while (b + n < b1 &&
+                   ((b + n) >> 8) == c_idx &&
+                   local_slot(b + n) == gslot0 + n) {
+                ++n;
+            }
+            if (!stage_prefill_batch_h2d(qi, b, n, gslot0, buf)) return false;
+            record_dma_event(buf);
+            buf ^= 1;
+            b += n;
+        }
+        return true;
+    };
+
+    for (int qi = 0; qi < kNLayers; ++qi) {
+        if (sink_end > 0 && !hydrate_range(qi, 0, sink_end)) return false;
+        if (n_full_blks > loc_lo && !hydrate_range(qi, loc_lo, n_full_blks)) return false;
+    }
+    return (cudaStreamSynchronize(s_dma_) == cudaSuccess);
+}
+
 void TieredKvManager::record_dma_event(int buf_idx) {
     cudaEventRecord(ev_dma_[buf_idx & 1], s_dma_);
 }
