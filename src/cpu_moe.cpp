@@ -622,37 +622,38 @@ void CpuColdMoeEngine::start_workers() {
 
 void CpuColdMoeEngine::begin_step() {
     if (!started_) return;
-    in_flight_.fetch_add(1, std::memory_order_acq_rel);
-    if (hot_.load(std::memory_order_acquire)) return;
+    in_flight_.fetch_add(1, std::memory_order_seq_cst);
+    if (hot_.load(std::memory_order_seq_cst)) return;
     {
         std::lock_guard<std::mutex> lk(wake_mu_);
-        hot_.store(true, std::memory_order_release);
+        hot_.store(true, std::memory_order_seq_cst);
     }
     wake_cv_.notify_all();
 }
 
 void CpuColdMoeEngine::end_step() {
     if (!started_) return;
-    in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+    in_flight_.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void CpuColdMoeEngine::begin_prefill() {
     if (!started_ || n_ecores_ <= 0) return;
-    pf_in_flight_.fetch_add(1, std::memory_order_acq_rel);
-    if (pf_hot_.load(std::memory_order_acquire)) return;
+    pf_in_flight_.fetch_add(1, std::memory_order_seq_cst);
+    if (pf_hot_.load(std::memory_order_seq_cst)) return;
     {
         std::lock_guard<std::mutex> lk(pf_mu_);
-        pf_hot_.store(true, std::memory_order_release);
+        pf_hot_.store(true, std::memory_order_seq_cst);
     }
     pf_cv_.notify_all();
 }
 
 void CpuColdMoeEngine::end_prefill() {
     if (!started_ || n_ecores_ <= 0) return;
-    if (pf_in_flight_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    if (pf_in_flight_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
         std::lock_guard<std::mutex> lk(pf_mu_);
-        if (pf_in_flight_.load(std::memory_order_acquire) == 0) {
-            pf_hot_.store(false, std::memory_order_release);
+        pf_hot_.store(false, std::memory_order_seq_cst);
+        if (pf_in_flight_.load(std::memory_order_seq_cst) > 0) {
+            pf_hot_.store(true, std::memory_order_seq_cst);
         }
     }
 }
@@ -759,7 +760,11 @@ void CpuColdMoeEngine::run_single_expert_gang(int slot, const int* p_idx, int m)
             job_gen_.fetch_add(1, std::memory_order_release);
             const int b1 = 16 / n_threads_;
             exec_gu_swiglu_range(gu_exp, mb_, tok_s127_, p_idx + off, cur_m, 0, b1, gang_dn_blk_, has_vnni_);
-            while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) _mm_pause();
+            uint32_t wspins = 0;
+            while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) {
+                _mm_pause();
+                if ((++wspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+            }
         } else {
             exec_gu_swiglu_range(gu_exp, mb_, tok_s127_, p_idx + off, cur_m, 0, 16, gang_dn_blk_, has_vnni_);
         }
@@ -770,7 +775,11 @@ void CpuColdMoeEngine::run_single_expert_gang(int slot, const int* p_idx, int m)
             job_gen_.fetch_add(1, std::memory_order_release);
             const int d1 = 512 / n_threads_;
             exec_dn_range(dn_exp, mb_, p_idx + off, cur_m, 0, d1, gang_dn_blk_, has_vnni_);
-            while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) _mm_pause();
+            uint32_t wspins = 0;
+            while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) {
+                _mm_pause();
+                if ((++wspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+            }
         } else {
             exec_dn_range(dn_exp, mb_, p_idx + off, cur_m, 0, 512, gang_dn_blk_, has_vnni_);
         }
@@ -880,7 +889,11 @@ void CpuColdMoeEngine::process_mailbox_request() {
                 for (int b = 0; b < 64; ++b) tok_s127_[lt][b] = sum127_block32(xp + b * 32, true);
             }
             s127_done_.fetch_add(1, std::memory_order_release);
-            while (s127_done_.load(std::memory_order_acquire) < n_threads_) _mm_pause();
+            uint32_t sspins = 0;
+            while (s127_done_.load(std::memory_order_acquire) < n_threads_) {
+                _mm_pause();
+                if ((++sspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+            }
         }
         while (true) {
             int ti = pf_next_t_.fetch_add(1, std::memory_order_relaxed);
@@ -888,7 +901,13 @@ void CpuColdMoeEngine::process_mailbox_request() {
             const PfTask& tk = tasks[ti];
             run_expert_on_thread(tk.slot, grp_pairs + tk.off, tk.m);
         }
-        while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) _mm_pause();
+        {
+            uint32_t jspins = 0;
+            while (job_done_.load(std::memory_order_acquire) < n_threads_ - 1) {
+                _mm_pause();
+                if ((++jspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
+            }
+        }
         if (use_ecores) {
             uint32_t espins = 0;
             while (pf_e_done_.load(std::memory_order_acquire) < n_ecores_) {
@@ -1016,9 +1035,13 @@ void CpuColdMoeEngine::coordinator_loop() {
         if (!hot_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lk(wake_mu_);
             wake_cv_.wait(lk, [&]() {
-                return hot_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire);
+                return hot_.load(std::memory_order_acquire) || in_flight_.load(std::memory_order_acquire) > 0
+                    || stop_.load(std::memory_order_acquire);
             });
             if (stop_.load(std::memory_order_relaxed)) break;
+            if (!hot_.load(std::memory_order_acquire)) {
+                hot_.store(true, std::memory_order_seq_cst);
+            }
             last_act = std::chrono::steady_clock::now();
             idle_spins = 0;
         }
@@ -1043,10 +1066,15 @@ void CpuColdMoeEngine::coordinator_loop() {
         } else {
             _mm_pause();
             if ((++idle_spins & 0xFFFFu) == 0u) {
-                if (in_flight_.load(std::memory_order_acquire) == 0) {
+                if (in_flight_.load(std::memory_order_seq_cst) == 0) {
                     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_act).count();
                     if (ms >= 50) {
-                        hot_.store(false, std::memory_order_release);
+                        std::lock_guard<std::mutex> lk(wake_mu_);
+                        hot_.store(false, std::memory_order_seq_cst);
+                        if (in_flight_.load(std::memory_order_seq_cst) > 0) {
+                            hot_.store(true, std::memory_order_seq_cst);
+                            last_act = std::chrono::steady_clock::now();
+                        }
                     }
                 } else {
                     last_act = std::chrono::steady_clock::now();
