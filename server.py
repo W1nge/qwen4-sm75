@@ -3014,7 +3014,8 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
             req_max = req.get("max_tokens")
             draft_mode = str(req.get("draft_mode", "default"))
             guard_on = not bool(getattr(worker.args, "no_default_sampling_guard", False))
-            sp = resolve_sampling_params(req, guard_enabled=guard_on, default_temp=0.6)
+            default_temp = float(getattr(worker.args, "default_temp", 0.6))
+            sp = resolve_sampling_params(req, guard_enabled=guard_on, default_temp=default_temp)
 
             segments = render_chat_segments(
                 conv["messages"],
@@ -3371,6 +3372,7 @@ def main():
     ap.add_argument("--models-dir", default=str(MODELS_DIR), help="Target directory for --download-models")
     ap.add_argument("--prefix-cache-mb", type=int, default=-1, help="Host-RAM prefix cache budget in MiB (-1=auto by available RAM, 0=off)")
     ap.add_argument("--no-default-sampling-guard", action="store_true", help="Disable automatic top_p=0.95/top_k=20 guard when temperature>0 and top_p/top_k omitted")
+    ap.add_argument("--default-temp", type=float, default=0.6, help="Default temperature for Anthropic /v1/messages when client omits temperature (default: 0.6; try 0.4 for higher stochastic acc, 0 for greedy)")
     ap.add_argument("--cap-effort", default=None, choices=["low", "high"], help="Optional ceiling for client reasoning_effort (e.g. --cap-effort high caps xhigh -> high)")
     ap.add_argument("--crazy", action="store_true")
     ap.add_argument("--crazy-v7", action="store_true")

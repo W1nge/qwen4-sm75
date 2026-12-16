@@ -124,6 +124,15 @@ void sm75_matmul_argmax(const Sm75Matrix& W_lm, const QuantAct& act,
                         int T, bool spec_accept, cudaStream_t stream, bool core_152k = false,
                         const int32_t* d_tree_parent = nullptr, int32_t* d_win_path = nullptr);
 
+// V20.3: Fused Target LM Head + Exact Top-128 Candidate Extraction (ZERO T*V d_logits_ write/read!)
+// Reuses d_scratch (>= 2.5 MiB, e.g. d_samp_logits_) with 0 extra VRAM.
+// Writes exact descending Top-128 into d_top_ids [T,128], d_top_vals [T,128], and d_stats [T,3]
+// (d_stats[t*3+0]=row_max, d_stats[t*3+1]=1.0f, d_stats[t*3+2]=(float)cand_cnt).
+bool sm75_matmul_top128(const Sm75Matrix& W_lm, const QuantAct& act,
+                        void* d_scratch,
+                        int32_t* d_top_ids, float* d_top_vals, float* d_stats,
+                        int T, cudaStream_t stream, bool core_152k = false);
+
 // Fused Shared Expert Gate+Up+SwiGLU+Quant (ZERO d_sh_gu_ DRAM round-trip, -40 Graph nodes!)
 void shexp_gu_swiglu_quant_sm75(const Sm75Matrix& W_gu, const QuantAct& act_in,
                                 QuantAct& act_out, int T, int I, cudaStream_t stream);

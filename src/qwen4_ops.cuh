@@ -319,7 +319,8 @@ void op_eval_nll_rows(const float* d_logits, const int32_t* d_targets, float* d_
 void op_logits_top128_stats(float* d_logits, const int32_t* d_rep_ids, int n_rep,
                             const int32_t* d_draft_ids, const int32_t* d_query_ids,
                             int T, int V, float inv_temp, float rep_penalty,
-                            int32_t* d_top_ids, float* d_top_vals, float* d_stats, cudaStream_t s);
+                            int32_t* d_top_ids, float* d_top_vals, float* d_stats, cudaStream_t s,
+                            const uint32_t* d_tree_mask = nullptr);
 void op_spec_accept(const int32_t* d_argmax, const int32_t* d_draft_ids,
                     int32_t* d_keep, int32_t* d_next_tok, int T, cudaStream_t s);
 

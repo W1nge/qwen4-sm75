@@ -9339,6 +9339,7 @@ __global__ void __launch_bounds__(256) k_logits_top128_stats(
     int n_rep,
     const int32_t* __restrict__ draft_ids,
     const int32_t* __restrict__ query_ids,
+    const uint32_t* __restrict__ tree_mask,
     int T, int V, float inv_temp, float rep_penalty,
     int32_t* __restrict__ out_top_ids,
     float* __restrict__ out_top_vals,
@@ -9376,7 +9377,9 @@ __global__ void __launch_bounds__(256) k_logits_top128_stats(
             __syncthreads();
         }
         if (draft_ids != nullptr && t > 0) {
+            const uint32_t amask = (tree_mask != nullptr) ? tree_mask[t] : ((1u << (t + 1)) - 1u);
             for (int j = 1; j <= t; ++j) {
+                if (!(amask & (1u << j))) continue;
                 const int did = draft_ids[j];
                 if (tid == 0) sm_dup = 0;
                 __syncthreads();
@@ -9385,7 +9388,7 @@ __global__ void __launch_bounds__(256) k_logits_top128_stats(
                         if (rep_ids[i] == did) sm_dup = 1;
                     }
                 }
-                if (tid >= 1 && tid < j && draft_ids[tid] == did) sm_dup = 1;
+                if (tid >= 1 && tid < j && (amask & (1u << tid)) && draft_ids[tid] == did) sm_dup = 1;
                 __syncthreads();
                 if (tid == 0 && !sm_dup && did >= 0 && did < V) {
                     const float v = row[did];
@@ -9564,9 +9567,10 @@ void op_eval_nll_rows(const float* d_logits, const int32_t* d_targets, float* d_
 void op_logits_top128_stats(float* d_logits, const int32_t* d_rep_ids, int n_rep,
                             const int32_t* d_draft_ids, const int32_t* d_query_ids,
                             int T, int V, float inv_temp, float rep_penalty,
-                            int32_t* d_top_ids, float* d_top_vals, float* d_stats, cudaStream_t s) {
+                            int32_t* d_top_ids, float* d_top_vals, float* d_stats, cudaStream_t s,
+                            const uint32_t* d_tree_mask) {
     k_logits_top128_stats<<<T, 256, 0, s>>>(
-        d_logits, d_rep_ids, n_rep, d_draft_ids, d_query_ids,
+        d_logits, d_rep_ids, n_rep, d_draft_ids, d_query_ids, d_tree_mask,
         T, V, inv_temp, rep_penalty, d_top_ids, d_top_vals, d_stats);
 }
 

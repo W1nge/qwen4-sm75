@@ -213,10 +213,11 @@ private:
     QuantAct qa_tap_, qa_ctx_, qa_blk_, qa_i_;
 
     // Pinned host staging
-    float*   h_anchor_emb_  = nullptr; // [2048]
-    int32_t* h_meta_        = nullptr; // [16]
-    int32_t* h_out_tok_     = nullptr; // [kOutMax]
-    float*   h_out_prob_    = nullptr; // [kOutMax]
+    float*    h_anchor_emb_  = nullptr; // [2048]
+    int32_t*  h_meta_        = nullptr; // [16]
+    int32_t*  h_out_tok_     = nullptr; // [kOutMax]
+    float*    h_out_prob_    = nullptr; // [kOutMax]
+    Df2Top16* h_top16_pin_   = nullptr; // V20.3: pinned staging eliminates 3x WDDM sync D2H stalls!
 
     int32_t epoch_ = 1;
     int32_t h_meta_slot_ = 0;

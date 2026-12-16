@@ -305,22 +305,50 @@ static SparseDist build_dist_from_unsorted_top16(const int32_t* ids, const float
     return build_dist_from_sorted_logits(s_ids, s_vals, 16, (double)s_vals[0], sp);
 }
 
-static int32_t sample_residual_dist(const SparseDist& p, const SparseDist& q, SplitMix64& rng) {
-    double r[128];
+static SparseDist make_point_dist(int32_t tok) {
+    SparseDist d;
+    d.n = 1;
+    d.ids[0] = tok;
+    d.p[0] = 1.0;
+    return d;
+}
+
+static SparseDist remove_token_and_renorm(const SparseDist& q, int32_t rm_tok) {
+    SparseDist out;
+    double sum = 0.0;
+    for (int i = 0; i < q.n; ++i) {
+        if (q.ids[i] == rm_tok) continue;
+        out.ids[out.n] = q.ids[i];
+        out.p[out.n]   = q.p[i];
+        sum += q.p[i];
+        ++out.n;
+    }
+    if (out.n == 0 || sum <= 1e-12) {
+        out.n = 0;
+        return out;
+    }
+    const double inv = 1.0 / sum;
+    for (int i = 0; i < out.n; ++i) out.p[i] *= inv;
+    return out;
+}
+
+static bool update_residual_dist_inplace(SparseDist& p, const SparseDist& q) {
     double sum_r = 0.0;
+    int m = 0;
     for (int i = 0; i < p.n; ++i) {
         const double ri = std::max(0.0, p.p[i] - q.prob_of(p.ids[i]));
-        r[i] = ri;
-        sum_r += ri;
+        if (ri > 0.0) {
+            p.ids[m] = p.ids[i];
+            p.p[m]   = ri;
+            sum_r += ri;
+            ++m;
+        }
     }
-    if (sum_r <= 1e-12) return p.sample(rng);
-    const double u = rng.next_uniform() * sum_r;
-    double acc = 0.0;
-    for (int i = 0; i < p.n - 1; ++i) {
-        acc += r[i];
-        if (u < acc) return p.ids[i];
-    }
-    return p.ids[p.n - 1];
+    if (m == 0 || sum_r <= 1e-15) return false;
+    const double inv = 1.0 / sum_r;
+    p.n = m;
+    for (int i = 0; i < m; ++i) p.p[i] *= inv;
+    return true;
 }
 
 static bool run_generation(
@@ -612,18 +640,21 @@ static bool run_generation(
     Dflash2TreeCands df2_tree;
 
     // ========================================================================
-    // v8 Pillar 5: Stochastic Sampling + Exact Lossless Leviathan/Chen Speculative Rejection Sampling!
+    // v8 Pillar 5 / V20.3: Mathematically Lossless Multi-Branch Stochastic Tree Speculation!
+    // Exact without-replacement multi-branch rejection sampling (SpecInfer/Sequoia):
+    //   Pr(out = v) === p_target(v) at EVERY tree node (0.000 bias, 100% seed-reproducible!).
     // Completely separate from the greedy fast path below (0% overhead when temp == 0 && rep_penalty == 1)!
     // ========================================================================
     if (!greedy_fast) {
-        // Static deterministic latency curve so same seed -> 100% reproducible tokens (0 wall-clock jitter!)
-        const double st_draft_ms = 0.98;
-        double st_ver_ms[9] = {0.0, 6.68, 8.38, 8.85, 9.40, 9.82, 10.22, 10.65, 11.15};
+        // Static deterministic latency curve (updated for V20.3 Pinned Top16 + Fused Top128 LM Head)
+        // -> same seed gives 100% reproducible tokens (0 wall-clock jitter!).
+        const double st_draft_ms = 0.88;
+        double st_ver_ms[9] = {0.0, 6.45, 7.95, 8.45, 8.95, 9.40, 9.85, 10.30, 10.75};
         if (speed_tier >= 2) {
-            const double cv[9] = {0.0, 5.12, 6.32, 6.62, 6.85, 7.25, 7.68, 8.02, 8.35};
+            const double cv[9] = {0.0, 4.95, 6.05, 6.38, 6.65, 7.05, 7.45, 7.82, 8.15};
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] = cv[i];
         } else if (speed_tier == 1) {
-            const double tv[9] = {0.0, 6.00, 6.80, 7.50, 8.15, 8.80, 9.45, 10.10, 10.75};
+            const double tv[9] = {0.0, 5.75, 6.50, 7.15, 7.75, 8.35, 8.95, 9.55, 10.15};
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] = tv[i];
         }
         if (eng.config().cold_exp_ram_pct > 0 && !eng.config().cpu_cold_moe) {
@@ -631,8 +662,29 @@ static bool run_generation(
         } else if (eng.config().cold_exp_ram_pct > 0) {
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] += 0.25 + 0.15 * (i - 1);
         }
+        struct StTreeNode {
+            int32_t    tok          = 0;
+            int32_t    parent       = -1;
+            int32_t    depth        = 0;
+            uint32_t   mask         = 1u;
+            SparseDist q_prop;          // exact proposal dist from which tok was drawn
+            SparseDist q_rem;           // remaining without-replacement dist for next child of this node
+            double     rem_orig_m   = 0.0; // remaining probability mass of original q_u
+            double     reach_p      = 1.0; // estimated prob walk reaches & accepts this node
+            double     uncov_p      = 1.0; // estimated prob reaching this node wasn't accepted by earlier children
+            double     step_alpha   = 1.0; // estimated conditional accept prob of this node (for Wald cal)
+            bool       on_main      = false;
+            bool       is_alt_slot  = false; // true for forked sibling (ci>=1) or off-main continuation
+            int        alt_id       = -1;    // 0..3 if matches df2_tree.alt_tok[a] at depth 1
+            int        alt_pos      = 0;     // next index into alt{a}_next[]
+            int        piv_id       = -1;    // 0..3 if matches df2_tree.piv_tok[p] at piv_depth[p]
+            int        piv_pos      = 0;     // next index into piv_next[p][]
+            int        graft_pos    = -1;    // >=0 if expanding suffix-cursor leaf graft
+            int        n_children   = 0;
+            int        child_idx[8] = {};
+        };
         Top128Row srows[16];
-        SparseDist qdist[16];
+        StTreeNode nodes[16];
         Df2Top16 df2_top16;
         while (!done && (int)generated.size() < max_tokens && eng.pos() < eng.max_ctx() - 1) {
             if (stream_stdout && poll_stdin_cancel()) { done = true; break; }
@@ -673,9 +725,25 @@ static bool run_generation(
             }
 
             bool used_cursor = false;
+            bool is_forked_st = false;
             int T = 1;
             double d_ms = 0.0;
             const int max_lin = std::min({draft_cap, 8, max_room});
+            const bool pb_st = eng.needs_tiered_resolve();
+            auto allowed_st_T = [pb_st](int t) -> bool {
+                if (pb_st) return (t == 4 || t == 8);
+                return (t == 2 || t == 4 || t == 6 || t == 8);
+            };
+
+            // Reset root node 0
+            nodes[0] = StTreeNode{};
+            nodes[0].tok = anchor_tok;
+            nodes[0].parent = -1;
+            nodes[0].depth = 0;
+            nodes[0].mask = 1u;
+            nodes[0].reach_p = 1.0;
+            nodes[0].uncov_p = 1.0;
+            nodes[0].on_main = true;
 
             if (use_cur && max_lin >= 4) {
                 int c_mlen = 0; bool c_sticky = false;
@@ -684,81 +752,268 @@ static bool run_generation(
                 if (take_cur) {
                     T = (c_n >= 7 && max_lin >= 8) ? 8 : 4;
                     used_cursor = true;
-                    win[0] = anchor_tok;
-                    for (int i = 0; i < T - 1; ++i) {
-                        win[i + 1] = cand[i];
-                        qdist[i].n = 1;
-                        qdist[i].ids[0] = cand[i];
-                        qdist[i].p[0] = 1.0;
+                    for (int i = 1; i < T; ++i) {
+                        nodes[i] = StTreeNode{};
+                        nodes[i].tok = cand[i - 1];
+                        nodes[i].parent = i - 1;
+                        nodes[i].depth = i;
+                        nodes[i].mask = (1u << (i + 1)) - 1u;
+                        nodes[i].q_prop = make_point_dist(cand[i - 1]);
+                        nodes[i - 1].child_idx[0] = i;
+                        nodes[i - 1].n_children = 1;
+                        if (!eos_set.empty() && eos_set.count(cand[i - 1])) {
+                            T = i + 1;
+                            while (T >= 2 && !allowed_st_T(T)) --T;
+                            break;
+                        }
                     }
-                    if (use_df2 && pending_ctx_n > 0) {
-                        auto tc0 = std::chrono::steady_clock::now();
-                        df2.ingest_context(eng.d_taps_packed(), pending_ctx_n, pending_ctx_pos0);
-                        d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
-                        pending_ctx_n = 0;
+                    // Fixup parent child count if truncated
+                    for (int i = 0; i < T; ++i) {
+                        if (nodes[i].n_children > 0 && nodes[i].child_idx[0] >= T) nodes[i].n_children = 0;
                     }
-                    st.cur_rounds++;
+                    if (T >= 2) {
+                        if (use_df2 && pending_ctx_n > 0) {
+                            auto tc0 = std::chrono::steady_clock::now();
+                            df2.ingest_context(eng.d_taps_packed(), pending_ctx_n, pending_ctx_pos0);
+                            d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+                            pending_ctx_n = 0;
+                        }
+                        st.cur_rounds++;
+                    } else {
+                        used_cursor = false;
+                    }
                 }
             }
 
-            double step_prior[8] = {};
             if (!used_cursor && use_df2) {
                 if (!df2.draft_round(eng.d_taps_packed(), pending_ctx_n, pending_ctx_pos0,
-                                     anchor_tok, anchor_pos, df2_toks, df2_probs, &d_ms, nullptr, &df2_top16)) {
+                                     anchor_tok, anchor_pos, df2_toks, df2_probs, &d_ms, &df2_tree, &df2_top16)) {
                     return false;
                 }
                 pending_ctx_n = 0;
 
                 const int max_m = std::min(7, max_lin - 1);
-                win[0] = anchor_tok;
-                bool on_chain = true;
-                for (int i = 0; i < max_m; ++i) {
-                    if (sp.temp <= 0.0f) {
-                        qdist[i].n = 1;
-                        qdist[i].ids[0] = df2_toks[i];
-                        qdist[i].p[0] = 1.0;
-                        win[i + 1] = df2_toks[i];
-                        step_prior[i] = std::clamp((double)df2_probs[i], 0.10, 0.99);
+                const double cal_main = std::clamp(cal_hits / std::max(cal_pred, 0.5), 0.35, 1.05);
+                const double cal_alt  = std::clamp(cal_alt_hits / std::max(cal_alt_pred, 0.5), 0.25, std::min(0.95, cal_main));
+
+                // Prepare root's without-replacement sampling distribution from DFlash2's selector logits
+                if (sp.temp > 0.0f) {
+                    nodes[0].q_rem = build_dist_from_unsorted_top16(df2_top16.tok[0], df2_top16.sel_sc[0], sp);
+                } else {
+                    nodes[0].q_rem = make_point_dist(df2_toks[0]);
+                }
+                nodes[0].rem_orig_m = (nodes[0].q_rem.n > 0) ? 1.0 : 0.0;
+
+                // Optional leaf suffix-cursor graft candidates after DFlash2's 7-token main chain
+                int ext_n = 0, ext_mlen = 0;
+                if (use_cur && use_tree && max_m == 7 && max_lin > 8) {
+                    ext_n = cursor.draft_from_tail(df2_toks, max_m, max_lin - 1 - max_m, ext_cand, 4, &ext_mlen);
+                }
+
+                // Helper to look up deterministic conditioned continuation for an Alt or Pivot node
+                auto get_det_cont = [&](const StTreeNode& u, int32_t& ntok, double& raw_p) -> bool {
+                    if (u.n_children > 0 || u.depth >= max_lin - 1) return false;
+                    if (u.alt_id == 0 && u.alt_pos < 3) {
+                        ntok = df2_tree.alt0_next[u.alt_pos]; raw_p = df2_tree.alt0_prob[u.alt_pos];
+                        return (raw_p >= 0.14);
+                    }
+                    if (u.alt_id == 1 && u.alt_pos < 2) {
+                        ntok = df2_tree.alt1_next[u.alt_pos]; raw_p = df2_tree.alt1_prob[u.alt_pos];
+                        return (raw_p >= 0.16);
+                    }
+                    if (u.alt_id == 2 && u.alt_pos < 2) {
+                        ntok = df2_tree.alt2_next[u.alt_pos]; raw_p = df2_tree.alt2_prob[u.alt_pos];
+                        return (raw_p >= 0.18);
+                    }
+                    if (u.alt_id == 3 && u.alt_pos < 1) {
+                        ntok = df2_tree.alt3_next; raw_p = df2_tree.alt3_prob;
+                        return (raw_p >= 0.18);
+                    }
+                    if (u.piv_id >= 0 && u.piv_pos < 2) {
+                        ntok = df2_tree.piv_next[u.piv_id][u.piv_pos]; raw_p = df2_tree.piv_next_prob[u.piv_id][u.piv_pos];
+                        return (raw_p >= 0.16);
+                    }
+                    if (u.graft_pos >= 0 && u.graft_pos < ext_n) {
+                        ntok = ext_cand[u.graft_pos];
+                        raw_p = (ext_mlen >= 8) ? 0.90 : (ext_mlen >= 6 ? 0.82 : 0.72);
+                        return true;
+                    }
+                    return false;
+                };
+
+                // Best-First Stochastic Tree Expansion (up to max_lin <= 8 nodes)
+                // Every node i only depends on parent < i and earlier siblings < i, so ANY prefix 0..T-1
+                // is a 100% valid, topologically sorted, mathematically exact stochastic speculation tree!
+                int n_nodes = 1;
+                double cum_e[17];
+                cum_e[1] = 1.0;
+                const int max_root_fan = use_tree ? 4 : 1;
+                const int max_mid_fan  = use_tree ? 2 : 1;
+
+                while (n_nodes < max_lin) {
+                    int best_u = -1;
+                    int best_act = 0; // 1 = sample from q_rem[u], 2 = deterministic continuation
+                    double best_gain = 0.0;
+                    double best_alpha = 0.0;
+                    int32_t best_det_tok = 0;
+
+                    for (int u = 0; u < n_nodes; ++u) {
+                        if (nodes[u].depth >= max_lin - 1) continue;
+                        if (nodes[u].n_children >= 8) continue;
+
+                        // Action 1: Sample next without-replacement child from q_rem[u]
+                        const int fan_lim = (u == 0) ? max_root_fan : max_mid_fan;
+                        if (nodes[u].q_rem.n > 0 && nodes[u].n_children < fan_lim) {
+                            const int ci = nodes[u].n_children;
+                            if (ci == 0 || nodes[u].rem_orig_m >= 0.04) {
+                                const int d = nodes[u].depth;
+                                double alpha = 0.0;
+                                if (ci == 0) {
+                                    const double base_a = (sp.temp > 0.0f)
+                                        ? std::clamp(0.42 + 0.55 * (double)df2_probs[d], 0.45, 0.96)
+                                        : std::clamp((double)df2_probs[d], 0.15, 0.99);
+                                    alpha = std::clamp(cal_main * base_a, 0.25, 0.96);
+                                } else {
+                                    // Without-replacement sibling covers residual target mass!
+                                    const double rem_top = nodes[u].q_rem.p[0];
+                                    const double base_s  = std::clamp(0.40 + 0.48 * rem_top, 0.30, 0.86);
+                                    alpha = std::clamp(cal_alt * base_s, 0.20, 0.86);
+                                }
+                                // Slightly penalize extra forked branches for MoE token fanout cost
+                                const double eff_gain = nodes[u].reach_p * nodes[u].uncov_p * alpha * (ci == 0 ? 1.0 : 0.94);
+                                if (eff_gain > best_gain) {
+                                    best_gain  = eff_gain;
+                                    best_alpha = alpha;
+                                    best_u     = u;
+                                    best_act   = 1;
+                                }
+                            }
+                        }
+
+                        // Action 2: Deterministic DFlash2 conditioned continuation (alt0..3_next / piv_next / leaf graft)
+                        if (use_tree) {
+                            int32_t dtok = 0;
+                            double  rp   = 0.0;
+                            if (get_det_cont(nodes[u], dtok, rp)) {
+                                // Under point-mass proposal delta(dtok), accept prob == p_target(dtok)
+                                const double alpha = std::clamp(cal_alt * 0.72 * rp, 0.10, 0.85);
+                                const double eff_gain = nodes[u].reach_p * alpha * 0.92;
+                                if (eff_gain > best_gain) {
+                                    best_gain    = eff_gain;
+                                    best_alpha   = alpha;
+                                    best_u       = u;
+                                    best_act     = 2;
+                                    best_det_tok = dtok;
+                                }
+                            }
+                        }
+                    }
+
+                    if (best_u < 0 || best_gain < 0.025) break;
+
+                    const int c = n_nodes++;
+                    nodes[c] = StTreeNode{};
+                    nodes[c].parent     = best_u;
+                    nodes[c].depth      = nodes[best_u].depth + 1;
+                    nodes[c].mask       = nodes[best_u].mask | (1u << c);
+                    nodes[c].step_alpha = best_alpha;
+                    nodes[c].uncov_p    = 1.0;
+
+                    if (best_act == 1) {
+                        const int ci = nodes[best_u].n_children;
+                        nodes[c].q_prop      = nodes[best_u].q_rem;
+                        nodes[c].tok         = nodes[c].q_prop.sample(rng);
+                        nodes[c].reach_p     = nodes[best_u].reach_p * nodes[best_u].uncov_p * best_alpha;
+                        nodes[c].is_alt_slot = (ci >= 1);
+                        const double chosen_p = nodes[best_u].q_rem.prob_of(nodes[c].tok);
+                        nodes[best_u].rem_orig_m *= std::max(0.0, 1.0 - chosen_p);
+                        nodes[best_u].q_rem       = remove_token_and_renorm(nodes[best_u].q_rem, nodes[c].tok);
+                        nodes[best_u].uncov_p    *= std::max(0.0, 1.0 - best_alpha);
                     } else {
-                        // Use exact bigram-conditioned selector scores while on DFlash2's chain (massive acc boost!),
-                        // cleanly falling back to unbiased unary scores if sampling branched off!
-                        const float* src_v = on_chain ? df2_top16.sel_sc[i] : df2_top16.val[i];
-                        qdist[i] = build_dist_from_unsorted_top16(df2_top16.tok[i], src_v, sp);
-                        win[i + 1] = qdist[i].sample(rng);
-                        // Expected acceptance of a temperature-matched draft is higher than top-1 greedy prob (overlap sum min(p,q))!
-                        const double base_acc = on_chain ? std::clamp(0.42 + 0.55 * (double)df2_probs[i], 0.45, 0.97)
-                                                         : std::clamp(0.28 + 0.35 * (double)df2_probs[i], 0.30, 0.70);
-                        step_prior[i] = base_acc;
-                        if (win[i + 1] != df2_toks[i]) on_chain = false;
+                        nodes[c].q_prop      = make_point_dist(best_det_tok);
+                        nodes[c].tok         = best_det_tok;
+                        nodes[c].reach_p     = nodes[best_u].reach_p * best_alpha;
+                        nodes[c].is_alt_slot = true;
+                        nodes[best_u].uncov_p *= std::max(0.0, 1.0 - best_alpha);
+                    }
+                    nodes[best_u].child_idx[nodes[best_u].n_children++] = c;
+                    cum_e[n_nodes] = cum_e[n_nodes - 1] + nodes[c].reach_p;
+
+                    // Do NOT expand children past an EOS token (preserves V20.2.1 zero post-EOS invariant!)
+                    const bool is_eos_tok = (!eos_set.empty() && eos_set.count(nodes[c].tok) > 0);
+                    if (!is_eos_tok) {
+                        const int d_prev = nodes[best_u].depth; // 0..6
+                        if (best_act == 2) {
+                            if (nodes[best_u].alt_id >= 0) {
+                                nodes[c].alt_id  = nodes[best_u].alt_id;
+                                nodes[c].alt_pos = nodes[best_u].alt_pos + 1;
+                            } else if (nodes[best_u].piv_id >= 0) {
+                                nodes[c].piv_id  = nodes[best_u].piv_id;
+                                nodes[c].piv_pos = nodes[best_u].piv_pos + 1;
+                            } else if (nodes[best_u].graft_pos >= 0) {
+                                nodes[c].graft_pos = nodes[best_u].graft_pos + 1;
+                            }
+                        } else if (nodes[best_u].on_main && d_prev < max_m && nodes[c].tok == df2_toks[d_prev]) {
+                            nodes[c].on_main = true;
+                            const int d_next = nodes[c].depth;
+                            if (d_next < max_m) {
+                                if (sp.temp > 0.0f) {
+                                    nodes[c].q_rem = build_dist_from_unsorted_top16(df2_top16.tok[d_next], df2_top16.sel_sc[d_next], sp);
+                                } else {
+                                    nodes[c].q_rem = make_point_dist(df2_toks[d_next]);
+                                }
+                                nodes[c].rem_orig_m = (nodes[c].q_rem.n > 0) ? 1.0 : 0.0;
+                            } else if (d_next == max_m && ext_n > 0) {
+                                nodes[c].graft_pos = 0;
+                            }
+                        } else if (best_u == 0 && use_tree) {
+                            for (int a = 0; a < 4; ++a) {
+                                if (nodes[c].tok == df2_tree.alt_tok[a]) {
+                                    nodes[c].alt_id  = a;
+                                    nodes[c].alt_pos = 0;
+                                    break;
+                                }
+                            }
+                        } else if (nodes[best_u].on_main && best_u > 0 && use_tree) {
+                            for (int p = 0; p < 4; ++p) {
+                                if (df2_tree.piv_depth[p] == d_prev && nodes[c].tok == df2_tree.piv_tok[p]) {
+                                    nodes[c].piv_id  = p;
+                                    nodes[c].piv_pos = 0;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                // Deterministic adaptive T* over even warmed widths {2,4,6,8} ({4,8} on Tiered page boundaries)
-                // -> eliminates T=3,5,7 graph bloat (-150 MiB VRAM!) and guarantees 100% 11-seg Tiered Graph hits!
-                const bool pb_st = eng.needs_tiered_resolve();
-                auto allowed_st_T = [pb_st](int t) -> bool {
-                    if (pb_st) return (t == 4 || t == 8);
-                    return (t == 2 || t == 4 || t == 6 || t == 8);
-                };
-                const double cal = std::clamp(cal_hits / std::max(cal_pred, 0.5), 0.35, 1.05);
+
+                // Choose optimal tree size T* from warmed allowed widths {2, 4, 6, 8} ({4, 8} on page boundaries)
                 double best_rate = 1.0 / (st_draft_ms + st_ver_ms[1]);
                 int best_T = 1;
-                double surv = 1.0, e_acc = 1.0;
-                for (int k = 0; k < max_m; ++k) {
-                    double pk = std::clamp(cal * step_prior[k], 0.0, 0.99);
-                    surv *= pk;
-                    e_acc += surv;
-                    int cand_T = k + 2;
+                for (int cand_T = 2; cand_T <= n_nodes; ++cand_T) {
                     if (!allowed_st_T(cand_T)) continue;
-                    double rate = e_acc / (st_draft_ms + st_ver_ms[cand_T]);
-                    if (rate > best_rate) { best_rate = rate; best_T = cand_T; }
+                    const double rate = cum_e[cand_T] / (st_draft_ms + st_ver_ms[cand_T]);
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_T = cand_T;
+                    }
                 }
                 if (draft_conf > 0.0f) {
                     T = best_T;
                 } else {
-                    int ft = max_lin;
+                    int ft = n_nodes;
                     while (ft >= 2 && !allowed_st_T(ft)) --ft;
                     T = (ft >= 2) ? ft : 1;
                 }
+                // Trim child_idx lists of remaining nodes[0..T-1] to drop any nodes >= T
+                for (int u = 0; u < T; ++u) {
+                    int nc = 0;
+                    for (int ci = 0; ci < nodes[u].n_children; ++ci) {
+                        if (nodes[u].child_idx[ci] < T) nodes[u].child_idx[nc++] = nodes[u].child_idx[ci];
+                    }
+                    nodes[u].n_children = nc;
+                    if (nc >= 2) is_forked_st = true;
+                }
+                if (is_forked_st) st.tree_rounds++;
                 st.df2_rounds++;
             }
 
@@ -783,51 +1038,85 @@ static bool run_generation(
                 continue;
             }
 
-            StepTiming tm;
-            if (!eng.verify_window_stochastic(win, T, sp.temp, sp.rep_penalty, rep_ptr, rep_cnt, srows, &tm)) return false;
+            for (int i = 0; i < T; ++i) {
+                win[i]         = nodes[i].tok;
+                tree_parent[i] = nodes[i].parent;
+                tree_depth[i]  = nodes[i].depth;
+                tree_mask[i]   = nodes[i].mask;
+            }
 
-            // Exact Lossless Leviathan/Chen Speculative Rejection Sampling!
+            StepTiming tm;
+            if (!eng.verify_tree_stochastic(win, tree_parent, tree_depth, tree_mask, T,
+                                            sp.temp, sp.rep_penalty, rep_ptr, rep_cnt, srows, &tm)) return false;
+
+            // V20.3: Exact Mathematically Lossless Multi-Branch Stochastic Tree Verification!
+            int cur = 0;
             int keep = 1;
+            win_path[0] = 0;
             int32_t next_tok = 0;
-            bool rejected = false;
-            for (int i = 0; i < T - 1; ++i) {
-                SparseDist pi = build_dist_from_sorted_logits(srows[i].ids, srows[i].vals, 128, srows[i].row_max, sp);
-                const int32_t x = win[i + 1];
-                const double px = pi.prob_of(x);
-                const double qx = qdist[i].prob_of(x);
-                const double u  = rng.next_uniform();
-                if (px > 0.0 && qx > 0.0 && (px >= qx || u * qx < px)) {
-                    keep = i + 2;
-                } else {
-                    next_tok = sample_residual_dist(pi, qdist[i], rng);
-                    rejected = true;
+            double m_obs_hits = 0.0, m_obs_pred = 0.0;
+            double a_obs_hits = 0.0, a_obs_pred = 0.0;
+            while (true) {
+                SparseDist p_cur = build_dist_from_sorted_logits(
+                    srows[cur].ids, srows[cur].vals, 128, srows[cur].row_max, sp);
+                bool accepted_child = false;
+                for (int ci = 0; ci < nodes[cur].n_children; ++ci) {
+                    const int c = nodes[cur].child_idx[ci];
+                    const int32_t x = nodes[c].tok;
+                    const SparseDist& q_c = nodes[c].q_prop;
+                    const double px = p_cur.prob_of(x);
+                    const double qx = q_c.prob_of(x);
+                    const double u  = rng.next_uniform();
+                    const bool acc  = (px > 0.0 && qx > 0.0 && (px >= qx || u * qx < px));
+                    if (!used_cursor && use_df2) {
+                        if (!nodes[c].is_alt_slot) {
+                            m_obs_pred += nodes[c].step_alpha;
+                            if (acc) m_obs_hits += 1.0;
+                        } else {
+                            a_obs_pred += nodes[c].step_alpha;
+                            if (acc) a_obs_hits += 1.0;
+                        }
+                    }
+                    if (acc) {
+                        cur = c;
+                        win_path[keep++] = c;
+                        accepted_child = true;
+                        break;
+                    }
+                    if (!update_residual_dist_inplace(p_cur, q_c)) {
+                        break;
+                    }
+                }
+                if (!accepted_child) {
+                    next_tok = p_cur.sample(rng);
                     break;
                 }
             }
-            if (!rejected) {
-                SparseDist plast = build_dist_from_sorted_logits(srows[T - 1].ids, srows[T - 1].vals, 128, srows[T - 1].row_max, sp);
-                next_tok = plast.sample(rng);
-            }
+
+            if (keep >= 2 && win_path[1] != 1) st.alt_hits++;
 
             // V20.2.1: NEVER commit post-EOS tokens into GPU KV/GDN or PrefixCache fed_tokens!
             if (!eos_set.empty()) {
                 for (int i = 1; i < keep; ++i) {
-                    if (eos_set.count(win[i])) {
+                    if (eos_set.count(win[win_path[i]])) {
                         keep = i + 1;
                         break;
                     }
                 }
             }
-            if (!eng.commit_stochastic(win, T, keep)) return false;
+            if (!eng.commit_stochastic(win, T, keep, win_path)) return false;
             if (!fed_tokens.empty()) {
-                for (int i = 0; i < keep; ++i) fed_tokens.push_back(win[i]);
+                for (int i = 0; i < keep; ++i) fed_tokens.push_back(win[win_path[i]]);
             }
             if (!used_cursor && use_df2) {
-                int m_obs = std::min(keep, T - 1);
-                double m_sum = 0.0;
-                for (int i = 0; i < m_obs; ++i) m_sum += step_prior[i];
-                cal_hits = 0.94 * cal_hits + (double)(keep - 1);
-                cal_pred = 0.94 * cal_pred + m_sum;
+                if (m_obs_pred > 0.0) {
+                    cal_hits = 0.94 * cal_hits + m_obs_hits;
+                    cal_pred = 0.94 * cal_pred + m_obs_pred;
+                }
+                if (a_obs_pred > 0.0) {
+                    cal_alt_hits = 0.92 * cal_alt_hits + a_obs_hits;
+                    cal_alt_pred = 0.92 * cal_alt_pred + a_obs_pred;
+                }
             }
             if (use_cur) cursor.notify_accept(keep - 1, used_cursor);
 
@@ -842,7 +1131,7 @@ static bool run_generation(
             if (gap > 50.0) st.gt50++;
             if (gap > 100.0) st.gt100++;
 
-            for (int i = 1; i < keep && !done; ++i) done = emit_tok(win[i]);
+            for (int i = 1; i < keep && !done; ++i) done = emit_tok(win[win_path[i]]);
             if (!done) done = emit_tok(next_tok);
             if (stream_stdout) std::fflush(stdout);
             anchor_tok = next_tok;

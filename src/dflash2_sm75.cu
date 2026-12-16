@@ -1258,6 +1258,7 @@ void Dflash2Sm75::destroy() {
     if (h_meta_)        { cudaFreeHost(h_meta_);        h_meta_ = nullptr; }
     if (h_out_tok_)     { cudaFreeHost(h_out_tok_);     h_out_tok_ = nullptr; }
     if (h_out_prob_)    { cudaFreeHost(h_out_prob_);    h_out_prob_ = nullptr; }
+    if (h_top16_pin_)   { cudaFreeHost(h_top16_pin_);   h_top16_pin_ = nullptr; }
     ready_ = false;
     core_152k_ = false;
     draft_en_cnt_ = 0;
@@ -1604,6 +1605,7 @@ bool Dflash2Sm75::init(const std::string& pack_path,
     DF2_CK(cudaHostAlloc(&h_meta_,        256 * 4 * 4,    cudaHostAllocDefault), "h_meta");
     DF2_CK(cudaHostAlloc(&h_out_tok_,    kOutMax * 4,    cudaHostAllocDefault), "h_out_tok");
     DF2_CK(cudaHostAlloc(&h_out_prob_,   kOutMax * 4,    cudaHostAllocDefault), "h_out_prob");
+    DF2_CK(cudaHostAlloc(&h_top16_pin_,  sizeof(Df2Top16), cudaHostAllocDefault), "h_top16_pin");
 
     // Precompute & upload mask_emb and rope_inv table once!
     std::vector<float> h_mask(N_);
@@ -1901,14 +1903,17 @@ bool Dflash2Sm75::draft_round(const float* d_taps_packed, int n_ctx, int ctx_pos
     if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] GraphLaunch(n_ctx=%d) err: %s\n", n_ctx, cudaGetErrorString(ce)); return false; }
     cudaMemcpyAsync(h_out_tok_,  d_out_tok_,  36 * 4, cudaMemcpyDeviceToHost, s_);
     cudaMemcpyAsync(h_out_prob_, d_out_prob_, 36 * 4, cudaMemcpyDeviceToHost, s_);
-    if (out_top16) {
-        cudaMemcpyAsync(out_top16->tok,    d_top_tok_, sizeof(out_top16->tok),    cudaMemcpyDeviceToHost, s_);
-        cudaMemcpyAsync(out_top16->val,    d_top_val_, sizeof(out_top16->val),    cudaMemcpyDeviceToHost, s_);
-        cudaMemcpyAsync(out_top16->sel_sc, d_sel_sc_,  sizeof(out_top16->sel_sc), cudaMemcpyDeviceToHost, s_);
+    if (out_top16 && h_top16_pin_) {
+        cudaMemcpyAsync(h_top16_pin_->tok,    d_top_tok_, sizeof(h_top16_pin_->tok),    cudaMemcpyDeviceToHost, s_);
+        cudaMemcpyAsync(h_top16_pin_->val,    d_top_val_, sizeof(h_top16_pin_->val),    cudaMemcpyDeviceToHost, s_);
+        cudaMemcpyAsync(h_top16_pin_->sel_sc, d_sel_sc_,  sizeof(h_top16_pin_->sel_sc), cudaMemcpyDeviceToHost, s_);
     }
     ce = cudaStreamSynchronize(s_);
     if (ce != cudaSuccess) { std::fprintf(stderr, "[dflash2] draft_round sync(n_ctx=%d,pos=%d,tok=%d) err: %s\n", n_ctx, anchor_pos, anchor_tok, cudaGetErrorString(ce)); return false; }
     h_meta_inflight_ = 0;
+    if (out_top16 && h_top16_pin_) {
+        std::memcpy(out_top16, h_top16_pin_, sizeof(Df2Top16));
+    }
 
     for (int i = 0; i < kDrafts; ++i) {
         out_toks[i] = h_out_tok_[i];

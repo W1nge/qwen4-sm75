@@ -196,12 +196,15 @@ public:
     // Single-token bare decode (T=1, captured CUDA Graph!): feeds `tok` at current pos, returns greedy next token
     bool step_t1(int32_t tok, int32_t& next_token, StepTiming* tm = nullptr, float* d_tap_out = nullptr);
 
-    // v8 Pillar 5: Stochastic sampling paths (lazy 16 MiB logits buffer -> 0 VRAM & 0% overhead in greedy mode!)
+    // v8 Pillar 5 / V20.3: Stochastic sampling paths (lazy 16 MiB scratch -> 0 VRAM & 0% overhead in greedy mode!)
     bool step_t1_stochastic(int32_t tok, float temp, float rep_penalty,
                             const int32_t* rep_ids, int n_rep, Top128Row& out_row, StepTiming* tm = nullptr);
     bool verify_window_stochastic(const int32_t* draft_ids, int T, float temp, float rep_penalty,
                                   const int32_t* rep_ids, int n_rep, Top128Row* out_rows, StepTiming* tm = nullptr);
-    bool commit_stochastic(const int32_t* draft_ids, int T, int keep);
+    bool verify_tree_stochastic(const int32_t* draft_ids, const int32_t* parent, const int32_t* depth,
+                                const uint32_t* mask, int T, float temp, float rep_penalty,
+                                const int32_t* rep_ids, int n_rep, Top128Row* out_rows, StepTiming* tm = nullptr);
+    bool commit_stochastic(const int32_t* draft_ids, int T, int keep, const int32_t* win_path = nullptr);
 
     // Speculative verification window of T tokens (T in 2..max_spec_T):
     //   draft_ids[0] = anchor token (last emitted), draft_ids[1..T-1] = T-1 draft proposals
