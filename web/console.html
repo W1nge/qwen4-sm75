@@ -880,6 +880,7 @@
           </div>
           <ul class="spec-list">
             <li class="spec-row"><span class="spec-key">计算设备</span><span id="specGpu" class="spec-val">检测中</span></li>
+            <li class="spec-row"><span class="spec-key">PTX / 显存档位</span><span id="specPtxTier" class="spec-val">-</span></li>
             <li class="spec-row"><span class="spec-key">权重精度</span><span id="specMode" class="spec-val">Lossless-UD-IQ4_XS</span></li>
             <li class="spec-row"><span class="spec-key">权重 / PLE 内存</span><span id="specMem" class="spec-val tnum">-</span></li>
             <li class="spec-row"><span class="spec-key">注意力与稀疏</span><span id="specSparse" class="spec-val">-</span></li>
@@ -1223,6 +1224,10 @@
 
       // Spec panel
       $('specGpu').textContent = `${gpuShort}${archStr}${smStr}`;
+      const ptxParts = [];
+      if (eng.ptx_path) ptxParts.push(eng.ptx_path);
+      if (eng.vram_tier) ptxParts.push(eng.vram_tier);
+      $('specPtxTier').textContent = ptxParts.length ? ptxParts.join(' · ') : '-';
       $('specMode').textContent = eng.mode_label || 'Lossless-UD-IQ4_XS';
       const memParts = [];
       if (eng.weights_gib) memParts.push(`GPU ${eng.weights_gib} GiB`);

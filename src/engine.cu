@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "vram_planner.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +15,22 @@
 #endif
 
 namespace q4sm75 {
+
+// Zero-cost empty kernel compiled into the exact same Fatbin as sm75_gemm/qwen4_ops,
+// used only with cudaFuncGetAttributes() to report active SASS/PTX arch truthfully.
+static __global__ void k_v20_arch_probe() {}
+
+size_t Qwen4Sm75Engine::effective_vram_free() const {
+    size_t vf = 0, vt = 0;
+    cudaMemGetInfo(&vf, &vt);
+    if (cfg_.vram_cap_gb > 0.0f && vram_init_free_ > 0) {
+        const size_t cap_b  = (size_t)((double)cfg_.vram_cap_gb * 1073741824.0);
+        const size_t used_b = (vram_init_free_ > vf) ? (vram_init_free_ - vf) : 0ULL;
+        const size_t virt_f = (cap_b > used_b) ? (cap_b - used_b) : 0ULL;
+        return std::min(vf, virt_f);
+    }
+    return vf;
+}
 
 static uint64_t get_file_size64(const std::string& path) {
 #ifdef _WIN32
@@ -254,6 +271,23 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
                  dprop.name, dprop.major, dprop.minor, sm_count, dprop.l2CacheSize / 1048576.0, cfg_.prefill_chunk);
     size_t vfree0 = 0, vtot0 = 0;
     cudaMemGetInfo(&vfree0, &vtot0);
+    vram_init_free_ = vfree0;
+
+    // V20 Pillar III: Auto-VRAM & Hardware Tier Planner (runs before any weight allocation!)
+    cudaFuncAttributes probe_attr{};
+    int active_bin_ver = dprop.major * 10 + dprop.minor;
+    int active_ptx_ver = active_bin_ver;
+    if (cudaFuncGetAttributes(&probe_attr, (const void*)k_v20_arch_probe) == cudaSuccess) {
+        if (probe_attr.binaryVersion > 0) active_bin_ver = probe_attr.binaryVersion;
+        if (probe_attr.ptxVersion > 0)    active_ptx_ver = probe_attr.ptxVersion;
+    }
+    VramPlanReport vplan{};
+    if (!apply_vram_planner(cfg_, dprop, vfree0, vtot0, active_bin_ver, active_ptx_ver, vplan, err)) {
+        return false;
+    }
+    recommend_shared_df2_head_ = vplan.recommend_shared_df2_head;
+    cfg_.max_ctx = std::min(cfg_.max_ctx, TieredKvManager::kMaxBlocks * TieredKvManager::kBlockToks);
+
     const bool is_lossless = (cfg_.dense_qmode == 0 && !cfg_.w4_hc && !cfg_.w4_lm &&
                               !cfg_.gdn_fp16 && !cfg_.core_lm_head && cfg_.kv_qmode == 0 &&
                               cfg_.moe_qmode == 0 && cfg_.moe_topk == TOP_K &&
@@ -359,7 +393,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
 
     const uint32_t hot_pct = (uint32_t)std::clamp((int)std::lround(cfg_.hot_frac * 1000.0f), 0, 1000);
     const int n_hot_exp    = std::clamp((int)std::lround(cfg_.hot_frac * (float)N_EXP), 0, N_EXP);
-    const int cold_pct     = std::clamp(cfg_.cold_exp_ram_pct, 0, 50);
+    const int cold_pct     = std::clamp(cfg_.cold_exp_ram_pct, 0, 75);
     const int n_cold_exp   = (cold_pct > 0) ? std::clamp((N_EXP * cold_pct + 99) / 100, 1, N_EXP - 1) : 0;
     std::vector<uint64_t> h_gu_off(L * N_EXP, 0), h_dn_off(L * N_EXP, 0);
     std::vector<uint8_t>  h_gu_fmt(L * N_EXP, 0), h_dn_fmt(L * N_EXP, 0);
@@ -383,7 +417,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
             return a.freq < b.freq;
         });
         const int total_cold_budget = L * n_cold_exp;
-        const int max_per_layer     = N_EXP / 2;
+        const int max_per_layer     = std::max(N_EXP / 2, std::min(N_EXP - 16, n_cold_exp + 32));
         int per_layer_cnt[L] = {};
         int picked = 0;
         for (const auto& c : cands) {
@@ -1162,6 +1196,7 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
     // Keeps Crazy 262K/512K 100% GPU-resident with 0 PCIe DMA while keeping Lossless 262K cold_ram=0%!
     size_t vfree_pre_kv = 0, vtot_pre_kv = 0;
     cudaMemGetInfo(&vfree_pre_kv, &vtot_pre_kv);
+    vfree_pre_kv = effective_vram_free();
     const size_t full_kv_tot = 2ULL * N_QSA * qsa_kv_total_bytes(cfg_.max_ctx, QSA_NKV, QSA_HD, cfg_.kv_qmode);
     const size_t env_tot_est = (cfg_.kv_qmode == 1)
                                    ? (2ULL * N_QSA * (size_t)((cfg_.max_ctx + 63) / 64) * QSA_NKV * QSA_ENV_BLK_BYTES)
@@ -1340,9 +1375,16 @@ bool Qwen4Sm75Engine::init(const EngineConfig& cfg, std::string& err) {
 
     size_t vfree1 = 0, vtot1 = 0;
     cudaMemGetInfo(&vfree1, &vtot1);
+    const double alloc_gib = (vfree0 > vfree1) ? ((double)(vfree0 - vfree1) / 1073741824.0) : 0.0;
     double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    std::fprintf(stderr, "[qwen4-sm75] Engine READY in %.2f s | scratch=%.1f MiB | VRAM free=%.2f GiB / %.2f GiB\n",
-                 tot_s, c1.pos / 1048576.0, vfree1 / 1073741824.0, vtot1 / 1073741824.0);
+    if (cfg_.vram_cap_gb > 0.0f) {
+        std::fprintf(stderr, "[qwen4-sm75] Engine READY in %.2f s | scratch=%.1f MiB | VRAM alloc=%.2f GiB / cap=%.1f GiB (virt_free=%.2f GiB, real_free=%.2f GiB)\n",
+                     tot_s, c1.pos / 1048576.0, alloc_gib, cfg_.vram_cap_gb,
+                     effective_vram_free() / 1073741824.0, vfree1 / 1073741824.0);
+    } else {
+        std::fprintf(stderr, "[qwen4-sm75] Engine READY in %.2f s | scratch=%.1f MiB | VRAM free=%.2f GiB / %.2f GiB\n",
+                     tot_s, c1.pos / 1048576.0, vfree1 / 1073741824.0, vtot1 / 1073741824.0);
+    }
     return true;
 }
 

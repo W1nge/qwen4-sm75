@@ -1557,6 +1557,10 @@ static void print_usage() {
         "  --no-pf128            disable v7 Pillar 1 T=128 TC prefill (use T=16 fallback)\n"
         "  --prefill-chunk <int> prefill chunk size (0=auto: 816 on 68-SM, 1296 on 108-SM A100, 1536 on 128-SM)\n"
         "  --no-ple-ram          use mmap instead of full RAM for PLE\n"
+        "  --no-auto-vram        V20 disable Auto-VRAM Planner (keep explicit flags only)\n"
+        "  --vram-cap-gb <float> V20 simulate a smaller VRAM card in GiB (e.g. 12 or 16) for planner testing\n"
+        "  --prefer-lossless     V20 on 12 GB GPUs, keep UD-IQ4_XS Lossless + heavier CPU cold offload instead of IQ3_S\n"
+        "  --cold-exp-ram <0..75> offload coldest pct%% of MoE experts to RAM (CPU AVX-VNNI for Lossless)\n"
         "  --prompt-ids <csv>    comma-separated prompt token IDs\n"
         "  --eos-ids <csv>       comma-separated EOS token IDs (optional)\n"
         "  --max-tokens <int>    tokens to generate (default 128)\n"
@@ -1568,6 +1572,11 @@ static void print_usage() {
 
 int main(int argc, char** argv) {
     EngineConfig cfg;
+    {
+        std::string exe_p = (argc > 0 && argv[0]) ? std::string(argv[0]) : std::string();
+        size_t sl = exe_p.find_last_of("/\\");
+        cfg.exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
+    }
 #ifdef _WIN32
     cfg.trunk_gguf = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\converted\trunk40.gguf)";
     cfg.ple_gguf   = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\models\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf)";
@@ -1618,11 +1627,12 @@ int main(int argc, char** argv) {
         else if (a == "--draft-cap" && i + 1 < argc) draft_cap = std::atoi(argv[++i]);
         else if (a == "--cursor-cap" && i + 1 < argc) cursor_cap = std::atoi(argv[++i]);
         else if (a == "--draft-conf" && i + 1 < argc) draft_conf = (float)std::atof(argv[++i]);
-        else if (a == "--max-ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
+        else if (a == "--max-ctx" && i + 1 < argc) { cfg.max_ctx = std::atoi(argv[++i]); cfg.user_set_ctx = true; }
         else if ((a == "--cache" || a == "--cache-dir") && i + 1 < argc) cfg.cache_dir = argv[++i];
-        else if (a == "--turbo") { cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 1; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_topk = 7; }
-        else if (a == "--extreme") { cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_topk = 6; }
+        else if (a == "--turbo") { cfg.user_set_mode = true; cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 1; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_topk = 7; }
+        else if (a == "--extreme") { cfg.user_set_mode = true; cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_topk = 6; }
         else if (a == "--crazy") {
+            cfg.user_set_mode = true;
             cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true;
             cfg.moe_topk = 6; cfg.moe_topk_mid = 0; cfg.moe_drop_w = 0.0f; cfg.moe_fwht = true;
             std::string im_cand;
@@ -1648,6 +1658,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--crazy-v7") {
+            cfg.user_set_mode = true;
             cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true;
             cfg.moe_topk = 6; cfg.moe_topk_mid = 0; cfg.moe_drop_w = 0.0f; cfg.moe_fwht = false;
             std::string im_cand = cfg.moe_imatrix;
@@ -1662,7 +1673,7 @@ int main(int argc, char** argv) {
             if (!im_cand.empty()) { cfg.moe_imatrix = im_cand; cfg.moe_qmode = 4; cfg.hot_frac = 0.50f; }
             else { cfg.moe_qmode = 1; }
         }
-        else if (a == "--crazy-v6") { cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_qmode = 1; cfg.moe_topk = 6; cfg.moe_topk_mid = 0; cfg.moe_drop_w = 0.0f; }
+        else if (a == "--crazy-v6") { cfg.user_set_mode = true; cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_qmode = 1; cfg.moe_topk = 6; cfg.moe_topk_mid = 0; cfg.moe_drop_w = 0.0f; }
         else if (a == "--moe-fwht") cfg.moe_fwht = true;
         else if (a == "--no-moe-fwht") cfg.moe_fwht = false;
         else if (a == "--moe-edge" && i + 1 < argc) cfg.moe_edge_n = std::atoi(argv[++i]);
@@ -1674,12 +1685,12 @@ int main(int argc, char** argv) {
         else if (a == "--min-p" && i + 1 < argc) default_sp.min_p = (float)std::atof(argv[++i]);
         else if (a == "--rep-penalty" && i + 1 < argc) default_sp.rep_penalty = (float)std::atof(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) default_sp.seed = std::strtoull(argv[++i], nullptr, 10);
-        else if (a == "--moe-iq3") cfg.moe_qmode = 1;
-        else if (a == "--moe-iq3-q2") cfg.moe_qmode = 2;
-        else if (a == "--moe-q2") cfg.moe_qmode = 3;
-        else if (a == "--moe-iq2-mixed") cfg.moe_qmode = 4;
-        else if (a == "--moe-iq2-gu") cfg.moe_qmode = 5;
-        else if (a == "--moe-iq2-mixed-gu") cfg.moe_qmode = 6;
+        else if (a == "--moe-iq3") { cfg.moe_qmode = 1; cfg.user_set_mode = true; }
+        else if (a == "--moe-iq3-q2") { cfg.moe_qmode = 2; cfg.user_set_mode = true; }
+        else if (a == "--moe-q2") { cfg.moe_qmode = 3; cfg.user_set_mode = true; }
+        else if (a == "--moe-iq2-mixed") { cfg.moe_qmode = 4; cfg.user_set_mode = true; }
+        else if (a == "--moe-iq2-gu") { cfg.moe_qmode = 5; cfg.user_set_mode = true; }
+        else if (a == "--moe-iq2-mixed-gu") { cfg.moe_qmode = 6; cfg.user_set_mode = true; }
         else if (a == "--moe-imatrix" && i + 1 < argc) cfg.moe_imatrix = argv[++i];
         else if (a == "--hot-frac" && i + 1 < argc) cfg.hot_frac = (float)std::atof(argv[++i]);
         else if (a == "--calibrate-imatrix" && i + 1 < argc) cal_imat_out = argv[++i];
@@ -1690,11 +1701,11 @@ int main(int argc, char** argv) {
             if (v.size() >= 2) { cfg.moe_topk = v[0]; cfg.moe_topk_mid = v[1]; }
         }
         else if (a == "--gdn-fp16") cfg.gdn_fp16 = true;
-        else if (a == "--kv-q8") cfg.kv_qmode = 1;
-        else if (a == "--kv-q4") cfg.kv_qmode = 2;
+        else if (a == "--kv-q8") { cfg.kv_qmode = 1; cfg.user_set_kv = true; }
+        else if (a == "--kv-q4") { cfg.kv_qmode = 2; cfg.user_set_kv = true; }
         else if (a == "--qsa-sparse" && i + 1 < argc) {
             cfg.qsa_sparse_k = std::atoi(argv[++i]);
-            if (cfg.qsa_sparse_k > 0 && cfg.kv_qmode == 0) cfg.kv_qmode = 1; // Quest sparse uses Q8_0 IMMA verify!
+            if (cfg.qsa_sparse_k > 0 && cfg.kv_qmode == 0) { cfg.kv_qmode = 1; cfg.user_set_kv = true; } // Quest sparse uses Q8_0 IMMA verify!
         }
         else if (a == "--qsa-sparse-adapt" && i + 1 < argc) {
             cfg.qsa_sparse_adapt = (std::atoi(argv[++i]) != 0);
@@ -1716,18 +1727,19 @@ int main(int argc, char** argv) {
             cfg.ram_budget_gb = std::clamp(std::atoi(argv[++i]), 16, 128);
         }
         else if (a == "--cold-exp-ram" && i + 1 < argc) {
-            cfg.cold_exp_ram_pct = std::clamp(std::atoi(argv[++i]), 0, 50);
+            cfg.cold_exp_ram_pct = std::clamp(std::atoi(argv[++i]), 0, 75);
+            cfg.user_set_cold = true;
             if (cfg.cold_exp_ram_pct > 0 && cfg.moe_imatrix.empty()) {
-                std::string exe_p = argv[0] ? std::string(argv[0]) : std::string();
-                size_t sl = exe_p.find_last_of("/\\");
-                std::string exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
-                for (const std::string& cand : {exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
-                                                exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
+                for (const std::string& cand : {cfg.exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
+                                                cfg.exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
                     std::ifstream ff(cand, std::ios::binary);
                     if (ff.good()) { cfg.moe_imatrix = cand; break; }
                 }
             }
         }
+        else if (a == "--no-auto-vram") cfg.auto_vram = false;
+        else if (a == "--vram-cap-gb" && i + 1 < argc) cfg.vram_cap_gb = std::max(0.0f, (float)std::atof(argv[++i]));
+        else if (a == "--prefer-lossless") cfg.prefer_lossless = true;
         else if (a == "--no-cpu-moe") cfg.cpu_cold_moe = false;
         else if (a == "--no-global-cold") cfg.global_cold_exp = false;
         else if (a == "--no-wy-gdn") cfg.wy_gdn = false;
@@ -1763,8 +1775,8 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-chunk" && i + 1 < argc) cfg.prefill_chunk = std::atoi(argv[++i]);
         else if (a == "--no-coop-hc") cfg.coop_hc_mode = 0;
         else if (a == "--coop-hc-mode" && i + 1 < argc) cfg.coop_hc_mode = std::atoi(argv[++i]);
-        else if (a == "--no-ple-ram") cfg.ple_in_ram = false;
-        else if (a == "--ple-ram") { cfg.ple_in_ram = true; user_set_ple_ram = true; }
+        else if (a == "--no-ple-ram") { cfg.ple_in_ram = false; user_set_ple_ram = true; cfg.user_set_ple_ram = true; }
+        else if (a == "--ple-ram") { cfg.ple_in_ram = true; user_set_ple_ram = true; cfg.user_set_ple_ram = true; }
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--profile") do_profile = true;
         else if (a == "--kernel-selftest") do_selftest = true;
@@ -1832,10 +1844,17 @@ int main(int argc, char** argv) {
         prefix_cache_mb = 0;
     }
     if (!user_set_draft_head) {
-        size_t vfree_df = 0, vtot_df = 0;
-        cudaMemGetInfo(&vfree_df, &vtot_df);
-        if (eng.is_tiered_kv()) {
-            if (cfg.max_ctx <= 262144 && vfree_df >= (850ULL << 20)) {
+        const size_t vfree_df = eng.effective_vram_free();
+        if (eng.recommend_shared_df2_head()) {
+            if (vfree_df >= (1200ULL << 20)) {
+                draft_head_bits = 3;  // Core-152K IQ3_S (123 MiB VRAM)
+                draft_vocab_mode = 152;
+            } else {
+                draft_head_bits = 6;  // Shared 248K Q6_K (0 extra VRAM)
+                draft_vocab_mode = 248;
+            }
+        } else if (eng.is_tiered_kv()) {
+            if (eng.max_ctx() <= 262144 && vfree_df >= (850ULL << 20)) {
                 draft_head_bits = 3;  // Core-152K IQ3_S (123 MiB VRAM, fast ~0.23ms draft head!)
                 draft_vocab_mode = 152;
             } else {
@@ -1939,7 +1958,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    const int speed_tier = (cfg.moe_qmode > 0 || cfg.moe_topk_mid > 0) ? 2 : ((cfg.dense_qmode > 0 || cfg.w4a8_dense) ? 1 : 0);
+    const EngineConfig& ecfg = eng.config();
+    const int speed_tier = (ecfg.moe_qmode > 0 || ecfg.moe_topk_mid > 0) ? 2 : ((ecfg.dense_qmode > 0 || ecfg.w4a8_dense) ? 1 : 0);
 
     // Persistent worker mode (--serve) for OpenAI HTTP server & multi-workload benchmarks
     if (serve_mode) {
@@ -1960,8 +1980,7 @@ int main(int argc, char** argv) {
             int32_t nt = 0; int kp = 0;
             eng.prefill(warm_p.data(), (int)warm_p.size(), nt);
             int32_t dummy[16]; for (int i = 0; i < 16; ++i) dummy[i] = nt;
-            size_t vf_w = 0, vt_w = 0;
-            cudaMemGetInfo(&vf_w, &vt_w);
+            const size_t vf_w = eng.effective_vram_free();
             const bool tight_vram = (vf_w < 2048ULL * 1024ULL * 1024ULL);
             std::vector<int> warm_ts = tight_vram
                 ? ((vf_w >= 850ULL * 1024ULL * 1024ULL) ? std::vector<int>{2, 4, 6, 8, 12, 16}
@@ -1995,10 +2014,10 @@ int main(int argc, char** argv) {
         pcache.max_bytes = (size_t)std::max(0, eff_pc_mb) * 1024ULL * 1024ULL;
         std::fprintf(stderr, "[qwen4-sm75] Host-RAM Prefix Cache: %d MiB\n", std::max(0, eff_pc_mb));
 
-        const bool is_lossless = (!cfg.w4a8_dense && cfg.dense_qmode == 0 && !cfg.w4_hc && !cfg.w4_lm &&
-                                  !cfg.gdn_fp16 && !cfg.core_lm_head && cfg.kv_qmode == 0 && cfg.moe_qmode == 0 &&
-                                  cfg.moe_topk == 8 && cfg.moe_topk_mid == 0 && cfg.moe_drop_w <= 0.0f);
-        const char* mode_tag = is_lossless ? "lossless" : ((cfg.moe_qmode > 0 || cfg.moe_topk_mid > 0) ? "crazy" : "turbo");
+        const bool is_lossless = (!ecfg.w4a8_dense && ecfg.dense_qmode == 0 && !ecfg.w4_hc && !ecfg.w4_lm &&
+                                  !ecfg.gdn_fp16 && !ecfg.core_lm_head && ecfg.kv_qmode == 0 && ecfg.moe_qmode == 0 &&
+                                  ecfg.moe_topk == 8 && ecfg.moe_topk_mid == 0 && ecfg.moe_drop_w <= 0.0f);
+        const char* mode_tag = is_lossless ? "lossless" : ((ecfg.moe_qmode > 0 || ecfg.moe_topk_mid > 0) ? "crazy" : "turbo");
         std::printf("READY mode=%s df2=%d prefix_cache_mb=%d\n", mode_tag, df2.is_ready() ? 1 : 0, std::max(0, eff_pc_mb));
         std::fflush(stdout);
 

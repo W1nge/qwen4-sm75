@@ -57,6 +57,17 @@ struct EngineConfig {
     int  pf_sparse_k = 0;        // v10 Pillar 3D: Track II Block-Sparse Quest Prefill K (0=100% exact Track I streaming prefill, >0 e.g. 220=sparse!)
     int  ram_budget_gb = 25;     // v10 Pillar 3C: Unified 32 GiB Host-RAM Coordinator budget (GiB)
 
+    // V20 Pillar III: Auto-VRAM & Hardware Tier Planner (12 GB -> 80 GB zero-config OOM guard)
+    bool auto_vram = true;       // auto-tune cold experts / KV / IQ3S when VRAM < 19.5 GiB (disable with --no-auto-vram)
+    float vram_cap_gb = 0.0f;    // optional virtual VRAM cap (GiB) for simulating 12/16 GB GPUs locally (0 = disabled)
+    bool prefer_lossless = false;// on 12 GB GPUs, keep UD-IQ4_XS Lossless + heavier CPU cold offload instead of IQ3_S
+    std::string exe_dir;         // directory of executable (for auto-locating qwen4_v10.imat / qwen4_v7.imat)
+    bool user_set_kv = false;
+    bool user_set_ctx = false;
+    bool user_set_cold = false;
+    bool user_set_mode = false;
+    bool user_set_ple_ram = false;
+
     int layer_topk(int l) const {
         return (moe_topk_mid > 0 && l >= 6 && l <= 33) ? moe_topk_mid : moe_topk;
     }
@@ -217,6 +228,8 @@ public:
     int tiered_ring() const { return tiered_kv_.is_ready() ? TieredKvManager::kLocalRing : 0; }
     const TieredKvManager& tiered_kv() const { return tiered_kv_; }
     const EngineConfig& config() const { return cfg_; }
+    bool recommend_shared_df2_head() const { return recommend_shared_df2_head_; }
+    size_t effective_vram_free() const;
     cudaStream_t stream() const { return s_; }
 
     // Diagnostic: run 1 token eagerly with per-component GPU stage profiling (prints exact ms breakdown!)
@@ -263,6 +276,8 @@ private:
     static constexpr int PREFILL_SUB_T = 1296; // Single-pass GDN & PLE up to 1296t (A100 1.000 wave, 2080 Ti caps at 816t!)
 
     EngineConfig cfg_;
+    size_t vram_init_free_ = 0;
+    bool   recommend_shared_df2_head_ = false;
     PleRamTable ple_ram_;
     TokenEmbedRam embed_ram_;
 

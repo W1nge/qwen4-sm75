@@ -92,6 +92,8 @@ class TelemetryHub:
             "sm_count": 0,
             "l2_mb": 0.0,
             "prefill_chunk": 0,
+            "ptx_path": "",
+            "vram_tier": "",
             "mode_label": "Lossless-UD-IQ4_XS",
             "kv_mode": "Q4_0" if args.kv_q4 else ("Q8_0" if args.kv_q8 else "FP16"),
             "sparse_qsa": f"K_top={args.qsa_sparse}" if args.qsa_sparse else "Auto",
@@ -150,6 +152,8 @@ class TelemetryHub:
             "sm_count": 108,
             "l2_mb": 40.0,
             "prefill_chunk": 1296,
+            "ptx_path": "SM80-WideMMA",
+            "vram_tier": "32GB+-FullGPU",
             "mode_label": "Lossless-UD-IQ4_XS",
             "kv_mode": "Q8_0",
             "sparse_qsa": "Quest Dual-32t (K_top=101)",
@@ -248,7 +252,19 @@ class TelemetryHub:
                 self.engine_info["l2_mb"] = float(m.group(4))
                 if m.group(5):
                     self.engine_info["prefill_chunk"] = int(m.group(5))
+                if not self.engine_info["ptx_path"]:
+                    try:
+                        cc = int(m.group(2).replace("sm_", ""))
+                        self.engine_info["ptx_path"] = f"SM{cc}-WideMMA" if cc >= 80 else "SM75-Turing"
+                    except ValueError:
+                        pass
                 self.load_stage = {"step": 1, "total": 5, "label": "初始化设备与内存映射", "detail": clean}
+            m = re.search(r"\[vram-planner\]\s+Tier=([^\s|]+)\s*\|\s*PTX=([^\s|]+).*?kv=([^\s]+)\s+ctx=(\d+)", clean)
+            if m:
+                self.engine_info["vram_tier"] = m.group(1)
+                self.engine_info["ptx_path"] = m.group(2)
+                self.engine_info["kv_mode"] = m.group(3)
+                self.engine_info["max_ctx"] = int(m.group(4))
             m = re.search(r"mode=([^\s]+).*?kv=([^\s]+)", clean)
             if m:
                 self.engine_info["mode_label"] = m.group(1)
@@ -492,6 +508,12 @@ class Sm75Worker:
                 cmd.extend(["--ram-budget-gb", str(args.ram_budget_gb)])
             if args.cold_exp_ram is not None:
                 cmd.extend(["--cold-exp-ram", str(args.cold_exp_ram)])
+            if args.no_auto_vram:
+                cmd.append("--no-auto-vram")
+            if args.vram_cap_gb is not None:
+                cmd.extend(["--vram-cap-gb", str(args.vram_cap_gb)])
+            if args.prefer_lossless:
+                cmd.append("--prefer-lossless")
             if args.no_cpu_moe:
                 cmd.append("--no-cpu-moe")
             if args.full_draft_head:
@@ -1139,6 +1161,9 @@ def main():
     ap.add_argument("--ram-budget-gb", type=int, default=None)
     ap.add_argument("--no-dflash2", action="store_true")
     ap.add_argument("--cold-exp-ram", type=int, default=None)
+    ap.add_argument("--no-auto-vram", action="store_true", help="Disable V20 Auto-VRAM Planner")
+    ap.add_argument("--vram-cap-gb", type=float, default=None, help="Simulate smaller VRAM cap in GiB (e.g. 12 or 16)")
+    ap.add_argument("--prefer-lossless", action="store_true", help="Prefer Lossless + CPU cold offload over IQ3_S on 12 GB GPUs")
     ap.add_argument("--no-cpu-moe", action="store_true", help="Disable v9.5 CPU AVX-VNNI co-exec and force legacy GPU UVA cold experts")
     ap.add_argument("--full-draft-head", action="store_true")
     ap.add_argument("--moe-iq3", action="store_true")
