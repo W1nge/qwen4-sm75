@@ -145,6 +145,7 @@ public:
     int num_cold_experts() const { return n_cold_tot_; }
     int num_threads() const { return n_threads_; }
     bool has_vnni() const { return has_vnni_; }
+    static bool host_has_avx_vnni();
 
 private:
     void coordinator_loop();
@@ -208,9 +209,11 @@ private:
     };
     GangJob cur_job_{};
     alignas(64) std::atomic<uint32_t> job_gen_{0};
-    alignas(64) std::atomic<uint32_t> pf_e_gen_{0};
+    // Lock-free opt-in E-core gate: bits[63:16]=gen, bit[15]=open, bits[14:0]=active_ecores.
+    // Sleeping/OS-starved E-cores that miss the open window NEVER block the coordinator!
+    alignas(64) std::atomic<uint64_t> pf_e_gate_{0};
+    uint64_t pf_e_seq_ = 0;
     alignas(64) std::atomic<int>      job_done_{0};
-    alignas(64) std::atomic<int>      pf_e_done_{0};
     alignas(64) std::atomic<int>      s127_done_{0};
     alignas(64) std::atomic<int>      pf_next_t_{0};
 

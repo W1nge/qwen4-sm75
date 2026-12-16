@@ -1559,7 +1559,7 @@ static void print_usage() {
         "  --no-ple-ram          use mmap instead of full RAM for PLE\n"
         "  --no-auto-vram        V20 disable Auto-VRAM Planner (keep explicit flags only)\n"
         "  --vram-cap-gb <float> V20 simulate a smaller VRAM card in GiB (e.g. 12 or 16) for planner testing\n"
-        "  --prefer-lossless     V20 on 12 GB GPUs, keep UD-IQ4_XS Lossless + heavier CPU cold offload instead of IQ3_S\n"
+        "  --prefer-lossless     V20 on 12 GB GPUs, force UD-IQ4_XS Lossless + CPU cold offload (auto-enabled on AVX-VNNI >=24 GB RAM hosts)\n"
         "  --cold-exp-ram <0..75> offload coldest pct%% of MoE experts to RAM (CPU AVX-VNNI for Lossless)\n"
         "  --prompt-ids <csv>    comma-separated prompt token IDs\n"
         "  --eos-ids <csv>       comma-separated EOS token IDs (optional)\n"

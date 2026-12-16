@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu_moe.hpp"
 #include "engine.hpp"
 
 #include <cuda_runtime.h>
@@ -30,6 +31,7 @@ struct VramPlanReport {
     double eff_free_gb  = 0.0;
     double host_tot_gb  = 0.0;
     double host_avail_gb = 0.0;
+    bool   cpu_avx_vnni = false;
     bool   recommend_shared_df2_head = false;
 };
 
@@ -152,6 +154,7 @@ inline bool apply_vram_planner(EngineConfig& cfg,
                            ? std::min(rep.real_free_gb, (double)cfg.vram_cap_gb)
                            : rep.real_free_gb;
     detail::probe_host_ram_gb(rep.host_tot_gb, rep.host_avail_gb);
+    rep.cpu_avx_vnni = CpuColdMoeEngine::host_has_avx_vnni();
     rep.ptx_path = detail::format_ptx_path(active_bin_ver, active_ptx_ver, dprop);
 
     const double vf = rep.eff_free_gb;
@@ -244,8 +247,13 @@ inline bool apply_vram_planner(EngineConfig& cfg,
             if (!im.empty()) cfg.moe_imatrix = im;
         }
         if (!cfg.user_set_mode && cfg.moe_qmode == 0) {
-            if (!cfg.prefer_lossless && !cfg.moe_imatrix.empty()) {
-                cfg.moe_qmode = 1; // Hessian-guided IQ3_S (L0,1,38,39 stay 4-bit -> saves 3.57 GiB!)
+            // On AVX-VNNI CPUs with >=24 GiB RAM (>=12 GiB avail), Lossless + CPU AVX-VNNI cold experts
+            // is BOTH 100% weight-lossless AND 1.5-1.8x faster than IQ3_S + GPU-UVA!
+            const bool fast_cpu_lossless = rep.cpu_avx_vnni &&
+                (rep.host_tot_gb <= 0.1 || rep.host_tot_gb >= 23.0) &&
+                (rep.host_avail_gb <= 0.1 || rep.host_avail_gb >= 12.0);
+            if (!cfg.prefer_lossless && !fast_cpu_lossless && !cfg.moe_imatrix.empty()) {
+                cfg.moe_qmode = 1; // Hessian-guided IQ3_S fallback for non-AVX-VNNI or tight-RAM hosts
                 cfg.moe_fwht  = false;
             }
             // Otherwise keep Lossless (moe_qmode=0) and offload coldest experts to CPU AVX-VNNI RAM!

@@ -408,24 +408,28 @@ void CpuColdMoeEngine::destroy() {
     ram_bytes_ = 0;
 }
 
+bool CpuColdMoeEngine::host_has_avx_vnni() {
+#if Q4_HAS_AVXVNNI
+#ifdef _MSC_VER
+    int ci[4] = {};
+    __cpuidex(ci, 7, 1);
+    return ((ci[0] & (1 << 4)) != 0);
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) return ((eax & (1u << 4)) != 0);
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 bool CpuColdMoeEngine::init(CpuMoeMailbox* h_mailbox, const std::vector<uint8_t>& is_ram_cold, std::string& err) {
     destroy();
     mb_ = h_mailbox;
     last_seq_ = 0;
 
-#if Q4_HAS_AVXVNNI
-#ifdef _MSC_VER
-    int ci[4] = {};
-    __cpuidex(ci, 7, 1);
-    has_vnni_ = ((ci[0] & (1 << 4)) != 0);
-#else
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) has_vnni_ = ((eax & (1u << 4)) != 0);
-    else has_vnni_ = false;
-#endif
-#else
-    has_vnni_ = false;
-#endif
+    has_vnni_ = host_has_avx_vnni();
 
     // Discover physical P-cores (8P for zero-straggler decode) + up to 8 E-cores (for 16C compute-bound prefill!)
     pcore_masks_.clear();
@@ -603,9 +607,9 @@ void CpuColdMoeEngine::start_workers() {
     hot_.store(false, std::memory_order_release);
     pf_hot_.store(false, std::memory_order_release);
     job_gen_.store(0, std::memory_order_release);
-    pf_e_gen_.store(0, std::memory_order_release);
+    pf_e_gate_.store(0ULL, std::memory_order_release);
+    pf_e_seq_ = 0ULL;
     job_done_.store(0, std::memory_order_release);
-    pf_e_done_.store(0, std::memory_order_release);
     threads_ready_.store(0, std::memory_order_release);
     started_ = true;
 
@@ -870,7 +874,8 @@ void CpuColdMoeEngine::process_mailbox_request() {
         // LPT descending sort by m -> heaviest tasks first, tiny m=1 tasks last!
         std::sort(tasks, tasks + n_tasks, [](const PfTask& a, const PfTask& b) { return a.m > b.m; });
 
-        const bool use_ecores = (n_ecores_ > 0 && pf_hot_.load(std::memory_order_acquire) && n_toks >= 64 && n_tasks > n_threads_);
+        const bool use_ecores = (n_ecores_ > 0 && pf_hot_.load(std::memory_order_acquire)
+                                 && n_toks >= 96 && n_tasks >= 2 * n_threads_);
         const int e_limit = use_ecores ? std::max(0, n_tasks - std::max(4, n_threads_ / 2)) : 0;
 
         cur_job_.mode      = 3;
@@ -883,10 +888,8 @@ void CpuColdMoeEngine::process_mailbox_request() {
         s127_done_.store(0, std::memory_order_relaxed);
         pf_next_t_.store(0, std::memory_order_relaxed);
         job_done_.store(0, std::memory_order_relaxed);
-        if (use_ecores) pf_e_done_.store(0, std::memory_order_relaxed);
 
         job_gen_.fetch_add(1, std::memory_order_release);
-        if (use_ecores) pf_e_gen_.fetch_add(1, std::memory_order_release);
 
         if (has_vnni_) {
             for (int lt = 0; lt < n_toks; lt += n_threads_) {
@@ -900,6 +903,12 @@ void CpuColdMoeEngine::process_mailbox_request() {
                 if ((++sspins & 0xFFFFu) == 0u) std::this_thread::yield();
                 if ((sspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
             }
+        }
+        // Open opt-in E-core gate AFTER tok_s127_ is ready: sleeping/starved E-cores never stall the layer!
+        const bool e_gate_open = (use_ecores && e_limit > 0);
+        if (e_gate_open) {
+            const uint64_t g = ++pf_e_seq_;
+            pf_e_gate_.store((g << 16) | 0x8000ULL, std::memory_order_release);
         }
         while (true) {
             int ti = pf_next_t_.fetch_add(1, std::memory_order_relaxed);
@@ -915,12 +924,13 @@ void CpuColdMoeEngine::process_mailbox_request() {
                 if ((jspins & 0x3FFFFu) == 0u) wake_cv_.notify_all();
             }
         }
-        if (use_ecores) {
+        if (e_gate_open) {
+            // Atomically close gate; wait ONLY for E-cores that ALREADY opted in and are running!
+            pf_e_gate_.fetch_and(~0x8000ULL, std::memory_order_acq_rel);
             uint32_t espins = 0;
-            while (pf_e_done_.load(std::memory_order_acquire) < n_ecores_) {
+            while ((pf_e_gate_.load(std::memory_order_acquire) & 0x7FFFULL) != 0ULL) {
                 _mm_pause();
                 if ((++espins & 0xFFFFu) == 0u) std::this_thread::yield();
-                if ((espins & 0x3FFFFu) == 0u) pf_cv_.notify_all();
             }
         }
     }
@@ -971,7 +981,11 @@ void CpuColdMoeEngine::pcore_worker_loop(int ti) {
                     for (int b = 0; b < 64; ++b) tok_s127_[lt][b] = sum127_block32(xp + b * 32, true);
                 }
                 s127_done_.fetch_add(1, std::memory_order_release);
-                while (s127_done_.load(std::memory_order_acquire) < n_threads_) _mm_pause();
+                uint32_t sp = 0;
+                while (s127_done_.load(std::memory_order_acquire) < n_threads_) {
+                    _mm_pause();
+                    if ((++sp & 0xFFFFu) == 0u) std::this_thread::yield();
+                }
             }
             while (true) {
                 int idx = pf_next_t_.fetch_add(1, std::memory_order_relaxed);
@@ -994,36 +1008,51 @@ void CpuColdMoeEngine::ecore_worker_loop(int ei) {
 #endif
     threads_ready_.fetch_add(1, std::memory_order_release);
 
-    uint32_t my_gen = 0;
+    uint64_t my_gen = 0ULL;
     while (true) {
-        uint32_t g;
-        while ((g = pf_e_gen_.load(std::memory_order_acquire)) == my_gen) {
+        uint64_t gval = 0ULL;
+        uint32_t wspins = 0;
+        while (true) {
             if (stop_.load(std::memory_order_relaxed)) return;
+            gval = pf_e_gate_.load(std::memory_order_acquire);
+            const uint64_t g = (gval >> 16);
+            if (g != my_gen && (gval & 0x8000ULL) != 0ULL) break;
             if (!pf_hot_.load(std::memory_order_relaxed)) {
                 std::unique_lock<std::mutex> lk(pf_mu_);
                 pf_cv_.wait(lk, [&]() {
-                    return pf_hot_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire)
-                        || pf_e_gen_.load(std::memory_order_acquire) != my_gen;
+                    if (stop_.load(std::memory_order_acquire) || pf_hot_.load(std::memory_order_acquire)) return true;
+                    const uint64_t v = pf_e_gate_.load(std::memory_order_acquire);
+                    return (v >> 16) != my_gen && (v & 0x8000ULL) != 0ULL;
                 });
                 if (stop_.load(std::memory_order_relaxed)) return;
+                wspins = 0;
             } else {
                 _mm_pause();
+                if ((++wspins & 0x3FFFu) == 0u) std::this_thread::yield();
             }
         }
+        const uint64_t g = (gval >> 16);
         my_gen = g;
-        const GangJob& J = cur_job_;
-        if (has_vnni_) {
-            while (s127_done_.load(std::memory_order_acquire) < n_threads_) _mm_pause();
+        bool entered = false;
+        while ((gval >> 16) == g && (gval & 0x8000ULL) != 0ULL) {
+            if (pf_e_gate_.compare_exchange_weak(gval, gval + 1ULL,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                entered = true;
+                break;
+            }
         }
+        if (!entered) continue;
+
+        const GangJob& J = cur_job_;
         const int elim = J.e_limit;
-        while (true) {
+        while ((pf_e_gate_.load(std::memory_order_relaxed) & 0x8000ULL) != 0ULL) {
             int idx = pf_next_t_.load(std::memory_order_relaxed);
             while (idx < elim && !pf_next_t_.compare_exchange_weak(idx, idx + 1, std::memory_order_relaxed)) {}
             if (idx >= elim) break;
             const PfTask& tk = J.tasks[idx];
             run_expert_on_thread(tk.slot, J.grp_pairs + tk.off, tk.m);
         }
-        pf_e_done_.fetch_add(1, std::memory_order_release);
+        pf_e_gate_.fetch_sub(1ULL, std::memory_order_release);
     }
 }
 
