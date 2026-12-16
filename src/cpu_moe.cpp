@@ -452,9 +452,12 @@ bool CpuColdMoeEngine::init(CpuMoeMailbox* h_mailbox, const std::vector<uint8_t>
     if (!pcores.empty()) {
         if (pcores.size() > 8) pcores.resize(8);
         pcore_masks_ = pcores;
-        // Keep at least 4 E-cores free for Windows + CUDA driver -> up to 8 E-cores on 12E Raptor Lake!
+        // Keep at least 4 E-cores headroom; give E-core workers the FULL E-core group mask
+        // (never hard-pin to a single E-core bit, which triggers 4.75s Windows BalanceSetManager starvation!)
+        uint64_t all_ecore_mask = 0ULL;
+        for (uint64_t m : ecores) all_ecore_mask |= m;
         size_t max_e = (ecores.size() > 4) ? std::min<size_t>(8, ecores.size() - 4) : 0;
-        for (size_t i = 0; i < max_e; ++i) ecore_masks_.push_back(ecores[i]);
+        for (size_t i = 0; i < max_e; ++i) ecore_masks_.push_back(all_ecore_mask);
     } else {
         size_t cap = std::min<size_t>(8, allcores.size());
         if (cap == 0) pcore_masks_.push_back(1ULL);
@@ -867,7 +870,7 @@ void CpuColdMoeEngine::process_mailbox_request() {
         // LPT descending sort by m -> heaviest tasks first, tiny m=1 tasks last!
         std::sort(tasks, tasks + n_tasks, [](const PfTask& a, const PfTask& b) { return a.m > b.m; });
 
-        const bool use_ecores = (n_ecores_ > 0 && pf_hot_.load(std::memory_order_acquire) && n_tasks > n_threads_ && n_pairs >= 48);
+        const bool use_ecores = (n_ecores_ > 0 && pf_hot_.load(std::memory_order_acquire) && n_toks >= 64 && n_tasks > n_threads_);
         const int e_limit = use_ecores ? std::max(0, n_tasks - std::max(4, n_threads_ / 2)) : 0;
 
         cur_job_.mode      = 3;
