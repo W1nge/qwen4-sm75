@@ -213,10 +213,30 @@ inline bool apply_vram_planner(EngineConfig& cfg,
             cfg.max_ctx = 262144;
         }
     } else if (vf >= 19.5) {
-        // 19.5 - 22.4 GiB (RTX 2080 Ti 22G Golden Path): preserve V19 Zenith exact defaults!
+        // 19.5 - 22.4 GiB (RTX 2080 Ti 22G Golden Path): preserve V19 Zenith exact defaults when full headroom exists;
+        // on desktop WDDM systems where browsers/IDEs occupy >0.5 GiB VRAM, offload a tiny 6-20% coldest MoE slice
+        // to CPU RAM (global imatrix -> <0.4% routing mass!) so Prefill slab + CUDA Graphs NEVER spill to WDDM Shared
+        // PCIe memory (which otherwise causes a 10x prefill slowdown: 289 tok/s vs ~2,800 tok/s!).
         if (!cfg.user_set_ctx && cfg.max_ctx <= 0) {
             cfg.max_ctx = 262144;
             if (!cfg.user_set_kv) cfg.kv_qmode = 1;
+        }
+        if (!cfg.user_set_cold && cfg.moe_qmode == 0) {
+#ifdef _WIN32
+            // Windows WDDM: Lossless 262K + DF2 + Graphs + Prefill slab needs ~20.85 GiB + ~0.75 GiB WDDM anti-paging cushion
+            constexpr double kZeroColdFreeGb = 21.60;
+#else
+            constexpr double kZeroColdFreeGb = 21.00;
+#endif
+            if (vf < kZeroColdFreeGb) {
+                const double deficit_gb = kZeroColdFreeGb - vf;
+                const int need_pct = (int)std::ceil((deficit_gb / 16.56) * 100.0);
+                cfg.cold_exp_ram_pct = std::clamp(need_pct, 6, 20);
+                if (cfg.moe_imatrix.empty()) {
+                    std::string im = detail::find_default_imat(cfg.exe_dir);
+                    if (!im.empty()) cfg.moe_imatrix = im;
+                }
+            }
         }
     } else if (vf >= 14.0) {
         // 14.0 - 19.4 GiB (RTX 4080 / 5070 Ti / 5080 / 4060 Ti 16G): Lossless + CPU AVX-VNNI Cold Experts

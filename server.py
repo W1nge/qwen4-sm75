@@ -787,9 +787,16 @@ def parse_qwen4_tool_call(raw_xml: str, tool_schemas: dict = None) -> dict:
     return None
 
 
-def resolve_sampling_params(req: dict, guard_enabled: bool = True) -> dict:
-    """Extract sampling params; apply Qwen4 safety boundary (top_p=0.95, top_k=20) when temp>0 and neither top_p nor top_k is specified."""
-    temperature = float(req.get("temperature") or 0.0)
+def resolve_sampling_params(req: dict, guard_enabled: bool = True, default_temp: float = 0.0) -> dict:
+    """Extract sampling params; apply Qwen4 safety boundary (top_p=0.95, top_k=20) when temp>0 and neither top_p nor top_k is specified.
+    For native Anthropic /v1/messages (Claude Code), default_temp=0.6 when temperature is omitted & guard_enabled=True,
+    preventing endless greedy thinking loops under effort=xhigh while strictly honoring explicit temperature=0.
+    """
+    raw_temp = req.get("temperature")
+    if raw_temp is None:
+        temperature = float(default_temp) if guard_enabled else 0.0
+    else:
+        temperature = float(raw_temp)
     has_top_p = (req.get("top_p") is not None)
     has_top_k = (req.get("top_k") is not None)
     top_p = float(req["top_p"]) if has_top_p else 1.0
@@ -2049,26 +2056,43 @@ class Sm75Worker:
 
 
 class IncrementalDecoder:
-    """UTF-8-safe incremental BPE token decoder (no broken multi-byte glyphs)."""
-    def __init__(self, tok):
+    """O(1) UTF-8-safe incremental ByteLevel BPE decoder (eliminates O(N^2) slowdown on 100K+ thinking blocks!)."""
+    def __init__(self, tok, keep_full: bool = True):
         self.tok = tok
-        self.ids = []
-        self.emitted = ""
+        self.keep_full = keep_full
+        self._pending = []
+        self._chunks = [] if keep_full else None
+        self._emitted_cache = None
+
+    @property
+    def emitted(self) -> str:
+        if not self.keep_full:
+            return ""
+        if self._emitted_cache is None:
+            self._emitted_cache = "".join(self._chunks)
+        return self._emitted_cache
 
     def push(self, tid: int) -> str:
-        self.ids.append(tid)
-        full = self.tok.decode(self.ids, skip_special_tokens=False)
-        if full.endswith("\ufffd"):
+        self._pending.append(tid)
+        piece = self.tok.decode(self._pending, skip_special_tokens=False)
+        # Hold back strictly while trailing multi-byte UTF-8 char is incomplete (bounded <= 12 tokens -> O(1)!)
+        if piece.endswith("\ufffd") and len(self._pending) < 12:
             return ""
-        delta = full[len(self.emitted):]
-        self.emitted = full
-        return delta
+        self._pending.clear()
+        if piece and self.keep_full:
+            self._chunks.append(piece)
+            self._emitted_cache = None
+        return piece
 
     def flush(self) -> str:
-        full = self.tok.decode(self.ids, skip_special_tokens=False)
-        delta = full[len(self.emitted):]
-        self.emitted = full
-        return delta
+        if not self._pending:
+            return ""
+        piece = self.tok.decode(self._pending, skip_special_tokens=False)
+        self._pending.clear()
+        if piece and self.keep_full:
+            self._chunks.append(piece)
+            self._emitted_cache = None
+        return piece
 
 
 class Qwen4StreamParser:
@@ -2083,9 +2107,9 @@ class Qwen4StreamParser:
 
         self.state = "think" if in_think else "text"
         self.strip_leading_nl = (not in_think)
-        self.dec_think = IncrementalDecoder(tok)
-        self.dec_text = IncrementalDecoder(tok)
-        self.dec_tc = IncrementalDecoder(tok)
+        self.dec_think = IncrementalDecoder(tok, keep_full=False)
+        self.dec_text = IncrementalDecoder(tok, keep_full=False)
+        self.dec_tc = IncrementalDecoder(tok, keep_full=True)
         self.text_pending = ""
         self.text_tc_mode = False
         self.text_tc_buf = ""
@@ -2220,7 +2244,7 @@ class Qwen4StreamParser:
             if self.state == "text":
                 rem = self.dec_text.flush()
                 self._emit_text_chunk(rem, events, is_final=True)
-                self.dec_text = IncrementalDecoder(self.tok)
+                self.dec_text = IncrementalDecoder(self.tok, keep_full=False)
             self.state = "think"
             return events
         if tid == THINK_CLOSE_ID:
@@ -2228,7 +2252,7 @@ class Qwen4StreamParser:
                 rem = self.dec_think.flush()
                 if rem:
                     events.append(("thinking", rem))
-                self.dec_think = IncrementalDecoder(self.tok)
+                self.dec_think = IncrementalDecoder(self.tok, keep_full=False)
             self.state = "text"
             self.strip_leading_nl = True
             return events
@@ -2237,15 +2261,15 @@ class Qwen4StreamParser:
                 rem = self.dec_think.flush()
                 if rem:
                     events.append(("thinking", rem))
-                self.dec_think = IncrementalDecoder(self.tok)
+                self.dec_think = IncrementalDecoder(self.tok, keep_full=False)
             elif self.state == "text":
                 rem = self.dec_text.flush()
                 self._emit_text_chunk(rem, events, is_final=True)
-                self.dec_text = IncrementalDecoder(self.tok)
+                self.dec_text = IncrementalDecoder(self.tok, keep_full=False)
             if self.should_stop:
                 return events
             self.state = "tool_call"
-            self.dec_tc = IncrementalDecoder(self.tok)
+            self.dec_tc = IncrementalDecoder(self.tok, keep_full=True)
             return events
         if tid == TOOL_CALL_CLOSE_ID:
             if self.state == "tool_call":
@@ -2254,7 +2278,7 @@ class Qwen4StreamParser:
                 if tc:
                     self.tool_calls_emitted += 1
                     events.append(("tool_call", tc))
-                self.dec_tc = IncrementalDecoder(self.tok)
+                self.dec_tc = IncrementalDecoder(self.tok, keep_full=True)
                 self.state = "text"
                 self.strip_leading_nl = True
             return events
@@ -2802,7 +2826,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
             req_max = req.get("max_tokens")
             draft_mode = str(req.get("draft_mode", "default"))
             guard_on = not bool(getattr(worker.args, "no_default_sampling_guard", False))
-            sp = resolve_sampling_params(req, guard_enabled=guard_on)
+            sp = resolve_sampling_params(req, guard_enabled=guard_on, default_temp=0.6)
 
             segments = render_chat_segments(
                 conv["messages"],

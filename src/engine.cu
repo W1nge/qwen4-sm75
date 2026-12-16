@@ -1937,20 +1937,24 @@ void Qwen4Sm75Engine::warmup_tiered_seg_graphs() {
         for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_t1_seg_[seg], s_);
         cudaStreamSynchronize(s_);
     }
+    const bool cold_capped = (cfg_.cold_exp_ram_pct > 0);
     for (int wt : {4, 8, 16}) {
+        if (cold_capped && wt > 8) continue;
         if (ensure_graph_ver_seg(wt, gerr)) {
             for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_ver_seg_[wt][seg], s_);
             cudaStreamSynchronize(s_);
         }
     }
-    size_t vf_c4 = 0, vt_c4 = 0;
-    cudaMemGetInfo(&vf_c4, &vt_c4);
-    const size_t min_for_12 = d_pf_slab_ ? (160ULL << 20) : (520ULL << 20);
-    if (vf_c4 >= min_for_12) {
-        if (!graph_ver_[12]) ensure_graph_spec(12, gerr);
-        if (ensure_graph_ver_seg(12, gerr)) {
-            for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_ver_seg_[12][seg], s_);
-            cudaStreamSynchronize(s_);
+    if (!cold_capped) {
+        size_t vf_c4 = 0, vt_c4 = 0;
+        cudaMemGetInfo(&vf_c4, &vt_c4);
+        const size_t min_for_12 = d_pf_slab_ ? (160ULL << 20) : (520ULL << 20);
+        if (vf_c4 >= min_for_12) {
+            if (!graph_ver_[12]) ensure_graph_spec(12, gerr);
+            if (ensure_graph_ver_seg(12, gerr)) {
+                for (int seg = 0; seg <= N_QSA; ++seg) cudaGraphLaunch(graph_ver_seg_[12][seg], s_);
+                cudaStreamSynchronize(s_);
+            }
         }
     }
 }

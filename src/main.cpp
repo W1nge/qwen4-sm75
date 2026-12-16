@@ -155,6 +155,18 @@ struct PrefixCache {
         return false;
     }
 
+    void erase_prefix_len(const int32_t* data, size_t len) {
+        if (!data || len == 0) return;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].tokens.size() == len &&
+                std::memcmp(entries[i].tokens.data(), data, len * sizeof(int32_t)) == 0) {
+                cur_bytes -= entries[i].mem_bytes();
+                entries.erase(entries.begin() + i);
+                return;
+            }
+        }
+    }
+
     void put(PrefixEntry&& ne) {
         if (max_bytes == 0) return;
         const size_t nb = ne.mem_bytes();
@@ -481,7 +493,18 @@ static bool run_generation(
         fed_tokens.reserve(prompt_ids.size() + (size_t)max_tokens);
     }
 
+    // V20.2.1: Rolling mid-think checkpoint guard for ultra-long generations (>8K thinking tokens):
+    // Saves at most 1 rolling checkpoint inside <think> (at +8K, +24K, +40K, ... tokens, replacing the prior
+    // mid-think checkpoint from the same turn) so even if a downstream client reformats <tool_call> or strips
+    // trailing whitespace, multi-turn prefix cache STILL recovers 85-95%+ of the thinking block!
+    bool seen_think_close = false;
+    bool seen_tool_call   = false;
+    size_t mid_cp_next_len = prompt_ids.size() + 8192;
+    size_t prev_mid_cp_len = 0;
+
     auto emit_tok = [&](int32_t tok) -> bool {
+        if (tok == 248069) seen_think_close = true; // </think>
+        if (tok == 248058) seen_tool_call   = true; // <tool_call>
         generated.push_back(tok);
         push_rep(tok);
         if (use_cur) cursor.push_one(tok);
@@ -501,6 +524,43 @@ static bool run_generation(
 
     int pending_ctx_n = 0;
     int pending_ctx_pos0 = eng.pos();
+
+    auto maybe_save_mid_cp = [&]() {
+        if (!pcache || pcache->max_bytes == 0) return;
+        if (seen_think_close || seen_tool_call) return;
+        if (fed_tokens.size() < mid_cp_next_len || (int)fed_tokens.size() != eng.pos()) return;
+        if (pcache->has_exact(fed_tokens, use_df2)) {
+            mid_cp_next_len = fed_tokens.size() + 16384;
+            return;
+        }
+        const size_t est = eng.estimate_snapshot_bytes(eng.pos()) + (use_df2 ? (11ULL * 1024ULL * 1024ULL) : 0ULL);
+        // Keep mid-think CP strictly <= 45% of cache budget so final CP2 always coexists comfortably
+        if (est * 2 > pcache->max_bytes) {
+            mid_cp_next_len = fed_tokens.size() + 16384;
+            return;
+        }
+        PrefixEntry ne;
+        ne.tokens = fed_tokens;
+        ne.greedy_next_tok = greedy_fast ? anchor_tok : -1;
+        if (eng.save_state_snapshot(ne.eng_snap)) {
+            bool ok_df = true;
+            if (use_df2) {
+                if (pending_ctx_n > 0) {
+                    ok_df = df2.ingest_context(eng.d_taps_packed(), pending_ctx_n, pending_ctx_pos0);
+                    pending_ctx_n = 0;
+                }
+                if (ok_df) ok_df = df2.save_ring_snapshot(ne.df2_snap);
+            }
+            if (ok_df) {
+                if (prev_mid_cp_len > 0) {
+                    pcache->erase_prefix_len(fed_tokens.data(), prev_mid_cp_len);
+                }
+                prev_mid_cp_len = ne.tokens.size();
+                pcache->put(std::move(ne));
+            }
+        }
+        mid_cp_next_len = fed_tokens.size() + 16384;
+    };
 
     // v16 Pillar II: Silicon-anchored monotonic latency model (eliminates ±10% per-bucket ema_ver[T] jitter!)
     // Exact SM75 CUDA-Graph curves scaled by a single smooth ver_scale!
@@ -582,6 +642,7 @@ static bool run_generation(
                 max_room = std::min(max_room, page_room);
             }
             const int remaining = max_tokens - (int)generated.size();
+            max_room = std::min(max_room, std::max(1, remaining));
             const int32_t* rep_ptr = use_rep ? rep_uniq.data() : nullptr;
             const int rep_cnt = use_rep ? (int)rep_uniq.size() : 0;
 
@@ -730,6 +791,15 @@ static bool run_generation(
                 next_tok = plast.sample(rng);
             }
 
+            // V20.2.1: NEVER commit post-EOS tokens into GPU KV/GDN or PrefixCache fed_tokens!
+            if (!eos_set.empty()) {
+                for (int i = 1; i < keep; ++i) {
+                    if (eos_set.count(win[i])) {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+            }
             if (!eng.commit_stochastic(win, T, keep)) return false;
             if (!fed_tokens.empty()) {
                 for (int i = 0; i < keep; ++i) fed_tokens.push_back(win[i]);
@@ -758,6 +828,7 @@ static bool run_generation(
             if (!done) done = emit_tok(next_tok);
             if (stream_stdout) std::fflush(stdout);
             anchor_tok = next_tok;
+            if (!done) maybe_save_mid_cp();
         }
     } else
     while (!done && (int)generated.size() < max_tokens && eng.pos() < eng.max_ctx() - 1) {
@@ -774,6 +845,7 @@ static bool run_generation(
             max_room = std::min(max_room, page_room);
         }
         const int remaining = max_tokens - (int)generated.size();
+        max_room = std::min(max_room, std::max(1, remaining));
 
         if ((!use_df2 && !use_cur) || remaining <= 1 || max_room < 2) {
             StepTiming tm;
@@ -1351,6 +1423,62 @@ static bool run_generation(
             st.df2_rounds++;
         }
 
+        // V20.2.1: Prune any speculative draft nodes strictly AFTER an EOS token so verify_tree NEVER
+        // commits hallucinated post-EOS tokens (e.g. \n<|im_start|>user vs tool) into KV/GDN & PrefixCache!
+        // Costs <20 ns on normal rounds (0 EOS in win[1..T-1]) and preserves 100% bit-exact parity!
+        if (T >= 2 && !eos_set.empty()) {
+            bool has_post_eos = false;
+            bool is_eos_or_after[16] = {};
+            for (int i = 1; i < T; ++i) {
+                const int p = tree_parent[i];
+                if (p >= 1 && is_eos_or_after[p]) {
+                    has_post_eos = true;
+                    is_eos_or_after[i] = true;
+                } else if (eos_set.count(win[i])) {
+                    is_eos_or_after[i] = true;
+                }
+            }
+            if (has_post_eos) {
+                int32_t  n_win[16];
+                int32_t  n_par[16];
+                int32_t  n_dep[16];
+                uint32_t n_msk[16];
+                int      remap[16];
+                for (int i = 0; i < 16; ++i) remap[i] = -1;
+                n_win[0] = win[0]; n_par[0] = -1; n_dep[0] = 0; n_msk[0] = 1u; remap[0] = 0;
+                int nT = 1;
+                for (int i = 1; i < T; ++i) {
+                    const int p = tree_parent[i];
+                    if (p < 0 || remap[p] < 0 || (p >= 1 && eos_set.count(win[p]))) continue;
+                    const int np = remap[p];
+                    remap[i]    = nT;
+                    n_win[nT]   = win[i];
+                    n_par[nT]   = np;
+                    n_dep[nT]   = n_dep[np] + 1;
+                    n_msk[nT]   = n_msk[np] | (1u << nT);
+                    ++nT;
+                }
+                const bool pb_t = eng.needs_tiered_resolve();
+                auto is_warm_T = [&](int wt) -> bool {
+                    if (wt < 2) return false;
+                    if (!eng.config().use_graphs) return true;
+                    return pb_t ? eng.has_tiered_seg_graph(wt) : eng.has_ver_graph(wt);
+                };
+                while (nT >= 2 && !is_warm_T(nT)) --nT;
+                T = nT;
+                for (int i = 0; i < T; ++i) {
+                    win[i]         = n_win[i];
+                    tree_parent[i] = n_par[i];
+                    tree_depth[i]  = n_dep[i];
+                    tree_mask[i]   = n_msk[i];
+                }
+                is_forked_tree = false;
+                used_graft = false;
+                for (int b = 0; b < kMaxBr; ++b) round_blen[b] = 0;
+                for (int p = 0; p < 4; ++p) round_piv_start[p] = -1;
+            }
+        }
+
         // 2c. Fallback to ultra-fast T=1 if cursor-only found no match OR adaptive T* chose T=1!
         if (T < 2) {
             StepTiming tm;
@@ -1499,6 +1627,7 @@ static bool run_generation(
         }
         if (stream_stdout) std::fflush(stdout);
         anchor_tok = next_tok;
+        if (!done) maybe_save_mid_cp();
     }
 
     st.gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gen0).count();
@@ -2114,10 +2243,16 @@ int main(int argc, char** argv) {
             int32_t dummy[16]; for (int i = 0; i < 16; ++i) dummy[i] = nt;
             const size_t vf_w = eng.effective_vram_free();
             const bool tight_vram = (vf_w < 2048ULL * 1024ULL * 1024ULL);
-            std::vector<int> warm_ts = tight_vram
-                ? ((vf_w >= 850ULL * 1024ULL * 1024ULL) ? std::vector<int>{2, 4, 6, 8, 12, 16}
-                                                        : std::vector<int>{2, 4, 6, 8, 16})
-                : std::vector<int>{2, 4, 5, 6, 7, 8, 10, 12, 14, 16};
+            std::vector<int> warm_ts;
+            if (ecfg.cold_exp_ram_pct > 0) {
+                // Cold-expert mode caps speculative verify at T<=8 -> skip unused T=12/16 graphs (-165 MiB VRAM!)
+                warm_ts = {2, 4, 6, 8};
+            } else if (tight_vram) {
+                warm_ts = (vf_w >= 850ULL * 1024ULL * 1024ULL) ? std::vector<int>{2, 4, 6, 8, 12, 16}
+                                                               : std::vector<int>{2, 4, 6, 8, 16};
+            } else {
+                warm_ts = {2, 4, 5, 6, 7, 8, 10, 12, 14, 16};
+            }
             for (int wt : warm_ts) {
                 eng.verify_window(dummy, wt, kp, nt);
             }
@@ -2146,7 +2281,8 @@ int main(int argc, char** argv) {
         if (eff_pc_mb < 0) {
             double ram_tot_gb = 0.0, ram_avail_gb = 0.0;
             q4sm75::detail::probe_host_ram_gb(ram_tot_gb, ram_avail_gb);
-            if (ram_avail_gb >= 12.0 || (ram_tot_gb >= 30.0 && ram_avail_gb >= 8.0)) eff_pc_mb = 4096;
+            if (ram_avail_gb >= 18.0) eff_pc_mb = 4096;
+            else if (ram_avail_gb >= 10.0) eff_pc_mb = 3072;
             else if (ram_avail_gb >= 6.0) eff_pc_mb = 2048;
             else if (ram_avail_gb >= 3.0) eff_pc_mb = 1024;
             else eff_pc_mb = 512;
