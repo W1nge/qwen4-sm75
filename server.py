@@ -6,10 +6,14 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,22 +21,206 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 IS_WIN = (os.name == "nt")
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
 WEB_CONSOLE_PATH = ROOT_DIR / "web" / "console.html"
-DEFAULT_ENGINE = str(ROOT_DIR / ("qwen4-sm75.exe" if IS_WIN else "qwen4-sm75"))
-DEFAULT_TOKENIZER = r"C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-compact\chat-baseline\tokenizer\tokenizer.json" if IS_WIN else ""
-DEFAULT_TRUNK = r"C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\converted\trunk40.gguf" if IS_WIN else ""
-DEFAULT_PLE = r"C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\models\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" if IS_WIN else ""
-DEFAULT_DRAFT_PACK = r"C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase3-dflash2-sm75\draft\qwen4-dflash2-q4-selector.pack" if IS_WIN else ""
+CONFIG_PATH = ROOT_DIR / "qwen4_config.json"
+MODELS_DIR = ROOT_DIR / "models"
+
+
+def detect_default_engine() -> str:
+    cands = (
+        ["qwen4-omni-fat.exe", "qwen4-sm75.exe"]
+        if IS_WIN else
+        ["qwen4-omni-fat", "qwen4-sm75"]
+    )
+    for name in cands:
+        p = ROOT_DIR / name
+        if p.is_file():
+            return str(p)
+    return str(ROOT_DIR / cands[-1])
+
+
+DEFAULT_ENGINE = detect_default_engine()
+DEFAULT_TOKENIZER = ""
+DEFAULT_TRUNK = ""
+DEFAULT_PLE = ""
+DEFAULT_DRAFT_PACK = ""
 
 EOS_IDS = [248046, 248044]  # <|im_end|>, <|endoftext|>
 THINK_OPEN_ID = 248068      # <think>
 THINK_CLOSE_ID = 248069     # </think>
 
+MIRROR_BASES = {
+    "hf-mirror": "https://hf-mirror.com",
+    "huggingface": "https://huggingface.co",
+}
 
-def resolve_tokenizer_path(args) -> str:
-    if args.tokenizer and os.path.isfile(args.tokenizer):
-        return args.tokenizer
+OFFICIAL_MODEL_FILES = [
+    {
+        "role": "gguf1",
+        "filename": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "repo_path": "unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "size": 20516282464,
+    },
+    {
+        "role": "gguf2",
+        "filename": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "repo_path": "unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "size": 11520258240,
+    },
+]
+
+OFFICIAL_DFLASH2_FILES = [
+    {
+        "role": "df2_cfg",
+        "filename": "dflash2_config.json",
+        "repo_path": "RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json",
+        "size": 2072,
+    },
+    {
+        "role": "df2_weights",
+        "filename": "dflash2_model.safetensors",
+        "repo_path": "RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors",
+        "size": 790326352,
+    },
+]
+
+OFFICIAL_TOKENIZER_FILE = {
+    "role": "tokenizer",
+    "filename": "tokenizer.json",
+    "repo_path": "unsloth/Qwen4-35B-A3B/resolve/main/tokenizer.json",
+    "size": 0,
+}
+
+DFLASH2_PACK_NAME = "qwen4-dflash2-q4-selector.pack"
+
+
+def load_saved_config() -> dict:
+    if not CONFIG_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(data: dict) -> None:
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def get_disk_free_gb(target_dir: str) -> float:
+    try:
+        p = pathlib.Path(target_dir).expanduser()
+        if not p.is_absolute():
+            p = (ROOT_DIR / p).resolve()
+        probe = p
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        usage = shutil.disk_usage(str(probe))
+        return round(usage.free / (1024 ** 3), 2)
+    except Exception:
+        return 0.0
+
+
+def recommend_vram_tier(vram_free_gb: float, vram_total_gb: float) -> tuple:
+    eff = vram_free_gb if vram_free_gb >= 1.0 else vram_total_gb
+    if eff <= 0.1:
+        return ("Detecting", "等待检测本机 NVIDIA 显卡显存")
+    if eff >= 29.0:
+        return ("32GB+-FullGPU", "全显存 100% 无损权重 + 262K Q8_0 KV")
+    if eff >= 22.5:
+        return ("24GB-FullGPU", "全显存 100% 无损权重 + 262K Q8_0 KV")
+    if eff >= 19.5:
+        return ("22GB-Golden", "22 GB 黄金无损档位 + 262K 上下文")
+    if eff >= 14.0:
+        return ("16GB-HybridCold", "无损权重 + CPU AVX-VNNI 冷专家协同 + 64K KV")
+    if eff >= 10.0:
+        return ("12GB-Adaptive", "12 GB 省显存协同 + 共享草稿词表 + 64K KV")
+    return ("Insufficient", "可用显存低于 10 GiB，请关闭占用显存的程序或手动开启重度卸载")
+
+
+def scan_models(extra_dir: str = "") -> dict:
+    search_dirs = []
+    if extra_dir:
+        p = pathlib.Path(extra_dir).expanduser()
+        if not p.is_absolute():
+            p = (ROOT_DIR / p).resolve()
+        search_dirs.append(p)
+    saved = load_saved_config()
+    if saved.get("gguf"):
+        gp = pathlib.Path(saved["gguf"]).parent
+        if gp.is_dir():
+            search_dirs.append(gp)
+    search_dirs.extend([MODELS_DIR, ROOT_DIR])
+
+    seen_dirs = set()
+    gguf_files = []
+    pack_files = []
+    tokenizers = []
+    seen_files = set()
+
+    for d in search_dirs:
+        try:
+            rd = d.resolve()
+        except Exception:
+            continue
+        if rd in seen_dirs or not rd.is_dir():
+            continue
+        seen_dirs.add(rd)
+        try:
+            entries = sorted(rd.iterdir(), key=lambda x: x.name.lower())
+        except Exception:
+            continue
+        for ent in entries:
+            if not ent.is_file():
+                continue
+            rp = str(ent.resolve())
+            if rp in seen_files:
+                continue
+            seen_files.add(rp)
+            lname = ent.name.lower()
+            if lname.endswith(".gguf") and not lname.endswith("-00002-of-00002.gguf"):
+                ple_ok = True
+                if lname.endswith("-00001-of-00002.gguf"):
+                    ple_cand = ent.with_name(ent.name[:-len("-00001-of-00002.gguf")] + "-00002-of-00002.gguf")
+                    ple_ok = ple_cand.is_file()
+                gguf_files.append({
+                    "path": rp,
+                    "name": ent.name,
+                    "size_gb": round(ent.stat().st_size / (1024 ** 3), 2),
+                    "has_ple_shard": ple_ok,
+                    "is_shard1": lname.endswith("-00001-of-00002.gguf"),
+                })
+            elif lname.endswith(".pack"):
+                pack_files.append({
+                    "path": rp,
+                    "name": ent.name,
+                    "size_mb": round(ent.stat().st_size / (1024 ** 2), 1),
+                })
+            elif lname == "tokenizer.json":
+                tokenizers.append(rp)
+
+    gguf_files.sort(key=lambda x: (not x["is_shard1"], x["name"].lower()))
+    target_dir = extra_dir or str(MODELS_DIR)
+    return {
+        "models_dir": str(MODELS_DIR),
+        "target_dir": str(pathlib.Path(target_dir).expanduser()),
+        "disk_free_gb": get_disk_free_gb(target_dir),
+        "gguf_files": gguf_files,
+        "pack_files": pack_files,
+        "tokenizers": tokenizers,
+        "saved_config": saved,
+    }
+
+
+def resolve_tokenizer_path(args, saved: dict = None) -> str:
+    saved = saved if saved is not None else load_saved_config()
+    for p in (args.tokenizer, saved.get("tokenizer", ""), os.environ.get("QWEN4_TOKENIZER", "")):
+        if p and os.path.isfile(p):
+            return p
     candidates = []
-    model_path = args.gguf or args.trunk
+    model_path = args.gguf or args.trunk or saved.get("gguf", "")
     if model_path:
         mp = pathlib.Path(model_path).resolve()
         candidates.extend([
@@ -41,13 +229,74 @@ def resolve_tokenizer_path(args) -> str:
             mp.parent / "tokenizer" / "tokenizer.json",
         ])
     candidates.extend([
+        MODELS_DIR / "tokenizer.json",
         ROOT_DIR / "tokenizer.json",
-        ROOT_DIR / "models" / "tokenizer.json",
     ])
     for c in candidates:
         if c.is_file():
             return str(c)
     return args.tokenizer or ""
+
+
+def resolve_effective_paths(args) -> dict:
+    """Unified discovery chain: CLI -> qwen4_config.json -> ./models/ scan -> env vars."""
+    saved = load_saved_config()
+    scanned = scan_models()
+
+    # 1) Model GGUF
+    gguf = args.gguf or args.trunk or ""
+    if not gguf:
+        cand = saved.get("gguf", "")
+        if cand and os.path.isfile(cand):
+            gguf = cand
+    if not gguf and scanned["gguf_files"]:
+        gguf = scanned["gguf_files"][0]["path"]
+    if not gguf:
+        env_g = os.environ.get("QWEN4_GGUF", "")
+        if env_g and os.path.isfile(env_g):
+            gguf = env_g
+
+    # 2) PLE shard (optional explicit override; engine auto-detects -00002-of-00002.gguf)
+    ple = args.ple or saved.get("ple", "") or os.environ.get("QWEN4_PLE", "")
+    if ple and not os.path.isfile(ple):
+        ple = ""
+
+    # 3) DFlash2 pack
+    draft_pack = ""
+    if not args.no_dflash2:
+        if args.draft_pack and os.path.isfile(args.draft_pack):
+            draft_pack = args.draft_pack
+        elif saved.get("draft_pack") and os.path.isfile(saved["draft_pack"]):
+            draft_pack = saved["draft_pack"]
+        elif scanned["pack_files"]:
+            draft_pack = scanned["pack_files"][0]["path"]
+        else:
+            env_p = os.environ.get("QWEN4_DRAFT_PACK", "")
+            if env_p and os.path.isfile(env_p):
+                draft_pack = env_p
+
+    # 4) Tokenizer
+    tok = resolve_tokenizer_path(args, saved=saved)
+
+    # 5) Cache dir (default ./.sm75cache unless --no-cache)
+    cache_dir = args.cache
+    if cache_dir is None and not getattr(args, "no_cache", False):
+        cache_dir = saved.get("cache_dir") or str(ROOT_DIR / ".sm75cache")
+
+    # 6) Optional saved mode preferences (CLI always wins)
+    prefer_lossless = bool(args.prefer_lossless or saved.get("prefer_lossless", False))
+    max_ctx = args.max_ctx if args.max_ctx is not None else saved.get("max_ctx", None)
+
+    return {
+        "gguf": gguf,
+        "ple": ple,
+        "draft_pack": draft_pack,
+        "tokenizer": tok,
+        "cache_dir": cache_dir,
+        "prefer_lossless": prefer_lossless,
+        "max_ctx": max_ctx,
+        "scanned": scanned,
+    }
 
 
 def render_chat_prompt(messages, enable_thinking=True, reasoning_effort=None):
@@ -83,7 +332,7 @@ class TelemetryHub:
         self.engine_info = {
             "model_name": model_name,
             "draft_mode": args.draft,
-            "max_ctx": args.max_ctx,
+            "max_ctx": args.max_ctx or 0,
             "prefix_cache_mb": args.prefix_cache_mb or 0,
             "endpoint": f"http://{host_disp}:{args.port}/v1",
             "console_url": f"http://{host_disp}:{args.port}/",
@@ -95,7 +344,7 @@ class TelemetryHub:
             "ptx_path": "",
             "vram_tier": "",
             "mode_label": "Lossless-UD-IQ4_XS",
-            "kv_mode": "Q4_0" if args.kv_q4 else ("Q8_0" if args.kv_q8 else "FP16"),
+            "kv_mode": "Q4_0" if args.kv_q4 else ("Q8_0" if args.kv_q8 else "Auto"),
             "sparse_qsa": f"K_top={args.qsa_sparse}" if args.qsa_sparse else "Auto",
             "ple_gib": 0.0,
             "weights_gib": 0.0,
@@ -114,6 +363,32 @@ class TelemetryHub:
             "power_w": 0.0,
             "power_limit_w": 0.0,
             "sm_clock_mhz": 0.0,
+        }
+        self.setup_info = {
+            "models_dir": str(MODELS_DIR),
+            "disk_free_gb": get_disk_free_gb(str(MODELS_DIR)),
+            "missing_reason": "",
+            "gguf_files": [],
+            "pack_files": [],
+            "tokenizers": [],
+            "saved_config": load_saved_config(),
+            "current_paths": {},
+        }
+        self.download = {
+            "active": False,
+            "stage": "idle",
+            "current_file": "",
+            "file_idx": 0,
+            "file_total": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "file_downloaded_bytes": 0,
+            "file_total_bytes": 0,
+            "speed_mb_s": 0.0,
+            "eta_s": 0.0,
+            "mirror": "hf-mirror",
+            "target_dir": str(MODELS_DIR),
+            "error": "",
         }
         self.active_gen = None
         self.sparkline = collections.deque(maxlen=64)
@@ -293,9 +568,38 @@ class TelemetryHub:
                 self.engine_info["graph_nodes"] = int(m.group(1))
                 self.load_stage = {"step": 5, "total": 5, "label": "CUDA Graph 捕获完成，预热中", "detail": clean}
 
+    def mark_setup(self, reason: str, scanned: dict = None, current_paths: dict = None):
+        with self.lock:
+            self.state = "setup"
+            self.error_msg = ""
+            if scanned:
+                self.setup_info.update({
+                    "models_dir": scanned.get("models_dir", str(MODELS_DIR)),
+                    "disk_free_gb": scanned.get("disk_free_gb", get_disk_free_gb(str(MODELS_DIR))),
+                    "gguf_files": scanned.get("gguf_files", []),
+                    "pack_files": scanned.get("pack_files", []),
+                    "tokenizers": scanned.get("tokenizers", []),
+                    "saved_config": scanned.get("saved_config", load_saved_config()),
+                })
+            self.setup_info["missing_reason"] = reason
+            if current_paths is not None:
+                self.setup_info["current_paths"] = dict(current_paths)
+            self.load_stage = {"step": 0, "total": 5, "label": "等待首次模型配置", "detail": reason}
+
+    def mark_loading(self, detail: str = "正在启动引擎进程"):
+        with self.lock:
+            self.state = "loading"
+            self.error_msg = ""
+            self.load_stage = {"step": 0, "total": 5, "label": "正在启动引擎进程", "detail": detail}
+
+    def update_download(self, **kwargs):
+        with self.lock:
+            self.download.update(kwargs)
+
     def mark_ready(self, mode_info: str, df2_ready: bool, prefix_cache_mb: int = None):
         with self.lock:
             self.state = "ready"
+            self.error_msg = ""
             self.ready_at = time.time()
             self.engine_info["dflash2_ready"] = df2_ready
             if prefix_cache_mb is not None:
@@ -390,6 +694,15 @@ class TelemetryHub:
 
     def snapshot(self) -> dict:
         with self.lock:
+            tot_gb = (self.gpu["vram_total_mb"] / 1024.0) if self.gpu.get("available") else 0.0
+            used_gb = (self.gpu["vram_used_mb"] / 1024.0) if self.gpu.get("available") else 0.0
+            free_gb = max(0.0, tot_gb - used_gb)
+            rec_tier, rec_desc = recommend_vram_tier(free_gb, tot_gb)
+            setup_snap = dict(self.setup_info)
+            setup_snap["recommended_tier"] = rec_tier
+            setup_snap["recommended_desc"] = rec_desc
+            setup_snap["vram_free_gb"] = round(free_gb, 2)
+            setup_snap["vram_total_gb"] = round(tot_gb, 2)
             return {
                 "ts": time.time(),
                 "uptime_s": round(time.time() - self.started_at, 1),
@@ -398,12 +711,303 @@ class TelemetryHub:
                 "load_stage": dict(self.load_stage),
                 "engine": dict(self.engine_info),
                 "gpu": dict(self.gpu),
+                "setup": setup_snap,
+                "download": dict(self.download),
                 "active_gen": dict(self.active_gen) if self.active_gen else None,
                 "sparkline": list(self.sparkline),
                 "history": list(self.history),
                 "totals": dict(self.totals),
                 "logs": list(self.logs)[-40:],
             }
+
+
+class ModelDownloader:
+    """Zero-dependency resumable HTTP Range downloader + automatic DFlash2 packer."""
+
+    def __init__(self, hub: TelemetryHub, worker: "Sm75Worker"):
+        self.hub = hub
+        self.worker = worker
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._thread = None
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def cancel(self) -> dict:
+        self._cancel.set()
+        self.hub.update_download(stage="cancelling")
+        return {"ok": True, "message": "正在暂停下载，已下载分片已保留（支持断点续传）"}
+
+    def build_plan(self, target_dir: pathlib.Path, mirror: str, include_dflash2: bool,
+                   custom_files: list = None) -> list:
+        if custom_files:
+            return list(custom_files)
+        base = MIRROR_BASES.get(mirror, MIRROR_BASES["hf-mirror"])
+        items = []
+        for f in OFFICIAL_MODEL_FILES:
+            items.append({
+                "role": f["role"],
+                "filename": f["filename"],
+                "url": f"{base}/{f['repo_path']}",
+                "size": int(f["size"]),
+            })
+        if include_dflash2:
+            pack_path = target_dir / DFLASH2_PACK_NAME
+            if not pack_path.is_file():
+                for f in OFFICIAL_DFLASH2_FILES:
+                    items.append({
+                        "role": f["role"],
+                        "filename": f["filename"],
+                        "url": f"{base}/{f['repo_path']}",
+                        "size": int(f["size"]),
+                    })
+        # Only download tokenizer if neither bundled nor target_dir already has it
+        has_tok = (
+            (target_dir / "tokenizer.json").is_file()
+            or (MODELS_DIR / "tokenizer.json").is_file()
+            or (ROOT_DIR / "tokenizer.json").is_file()
+        )
+        if not has_tok:
+            items.append({
+                "role": OFFICIAL_TOKENIZER_FILE["role"],
+                "filename": OFFICIAL_TOKENIZER_FILE["filename"],
+                "url": f"{base}/{OFFICIAL_TOKENIZER_FILE['repo_path']}",
+                "size": int(OFFICIAL_TOKENIZER_FILE["size"]),
+            })
+        return items
+
+    def start(self, target_dir_str: str = "", mirror: str = "hf-mirror",
+              include_dflash2: bool = True, auto_boot: bool = True,
+              custom_files: list = None, min_free_gb: float = None) -> tuple:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return (False, "已有模型下载任务正在进行中")
+            target_dir = pathlib.Path(target_dir_str).expanduser() if target_dir_str else MODELS_DIR
+            if not target_dir.is_absolute():
+                target_dir = (ROOT_DIR / target_dir).resolve()
+            plan = self.build_plan(target_dir, mirror, include_dflash2, custom_files=custom_files)
+
+            # Disk space pre-check (accounts for already-downloaded bytes + .part files)
+            remaining_bytes = 0
+            for item in plan:
+                final_p = target_dir / item["filename"]
+                part_p = target_dir / (item["filename"] + ".part")
+                exp = int(item.get("size", 0))
+                if final_p.is_file() and (exp <= 0 or final_p.stat().st_size == exp):
+                    continue
+                done_part = part_p.stat().st_size if part_p.is_file() else 0
+                if exp > 0:
+                    remaining_bytes += max(0, exp - done_part)
+            need_gb = min_free_gb if min_free_gb is not None else (
+                max(0.0, (remaining_bytes / (1024 ** 3)) + 2.5) if remaining_bytes > 0 else 0.0
+            )
+            free_gb = get_disk_free_gb(str(target_dir))
+            if need_gb > 0.05 and free_gb > 0.0 and free_gb < need_gb:
+                msg = (
+                    f"目标目录可用空间不足：{target_dir} 仅剩 {free_gb:.1f} GiB，"
+                    f"完成本次下载与打包至少需要 {need_gb:.1f} GiB，请更换其他磁盘目录。"
+                )
+                self.hub.update_download(active=False, stage="error", error=msg, target_dir=str(target_dir))
+                return (False, msg)
+
+            self._cancel.clear()
+            total_bytes = sum(max(0, int(x.get("size", 0))) for x in plan)
+            self.hub.update_download(
+                active=True,
+                stage="downloading",
+                current_file=plan[0]["filename"] if plan else "",
+                file_idx=1 if plan else 0,
+                file_total=len(plan),
+                downloaded_bytes=0,
+                total_bytes=total_bytes,
+                file_downloaded_bytes=0,
+                file_total_bytes=int(plan[0].get("size", 0)) if plan else 0,
+                speed_mb_s=0.0,
+                eta_s=0.0,
+                mirror=mirror,
+                target_dir=str(target_dir),
+                error="",
+            )
+            self._thread = threading.Thread(
+                target=self._run,
+                args=(target_dir, mirror, include_dflash2, auto_boot, plan),
+                daemon=True,
+            )
+            self._thread.start()
+            return (True, "下载任务已启动")
+
+    def _download_one(self, item: dict, target_dir: pathlib.Path,
+                      prior_bytes: int, total_bytes: int, idx: int, total_files: int):
+        fname = item["filename"]
+        url = item["url"]
+        expected = int(item.get("size", 0))
+        final_p = target_dir / fname
+        part_p = target_dir / (fname + ".part")
+
+        if final_p.is_file() and (expected <= 0 or final_p.stat().st_size == expected):
+            fsize = final_p.stat().st_size
+            self.hub.update_download(
+                current_file=fname, file_idx=idx, file_total=total_files,
+                downloaded_bytes=prior_bytes + fsize,
+                file_downloaded_bytes=fsize, file_total_bytes=fsize,
+            )
+            return final_p, fsize
+
+        max_retries = 6
+        attempt = 0
+        while True:
+            if self._cancel.is_set():
+                raise InterruptedError("cancelled")
+            offset = part_p.stat().st_size if part_p.is_file() else 0
+            if expected > 0 and offset > expected:
+                part_p.unlink(missing_ok=True)
+                offset = 0
+            if expected > 0 and offset == expected:
+                os.replace(part_p, final_p)
+                return final_p, expected
+
+            headers = {"User-Agent": "qwen4-omni/20.1"}
+            if offset > 0:
+                headers["Range"] = f"bytes={offset}-"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    status = getattr(resp, "status", 200)
+                    clen = resp.headers.get("Content-Length")
+                    file_tot = expected
+                    if status == 206:
+                        mode = "ab"
+                        if file_tot <= 0 and clen and clen.isdigit():
+                            file_tot = offset + int(clen)
+                    else:
+                        # Server ignored Range header; restart cleanly from 0
+                        mode = "wb"
+                        offset = 0
+                        if file_tot <= 0 and clen and clen.isdigit():
+                            file_tot = int(clen)
+
+                    t_win = time.time()
+                    b_win = 0
+                    cur = offset
+                    self.hub.update_download(
+                        current_file=fname, file_idx=idx, file_total=total_files,
+                        downloaded_bytes=prior_bytes + cur,
+                        total_bytes=max(total_bytes, prior_bytes + file_tot),
+                        file_downloaded_bytes=cur, file_total_bytes=file_tot,
+                    )
+                    with open(part_p, mode) as fh:
+                        while True:
+                            if self._cancel.is_set():
+                                fh.flush()
+                                raise InterruptedError("cancelled")
+                            chunk = resp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            n = len(chunk)
+                            cur += n
+                            b_win += n
+                            now = time.time()
+                            dt = now - t_win
+                            if dt >= 0.4:
+                                spd = (b_win / dt) / (1024 * 1024)
+                                eff_tot = max(total_bytes, prior_bytes + file_tot)
+                                rem = max(0, eff_tot - (prior_bytes + cur))
+                                eta = (rem / (spd * 1024 * 1024)) if spd > 0.01 else 0.0
+                                self.hub.update_download(
+                                    downloaded_bytes=prior_bytes + cur,
+                                    total_bytes=eff_tot,
+                                    file_downloaded_bytes=cur,
+                                    file_total_bytes=file_tot,
+                                    speed_mb_s=round(spd, 2),
+                                    eta_s=round(eta, 1),
+                                )
+                                t_win = now
+                                b_win = 0
+                    if expected > 0 and cur != expected:
+                        raise IOError(f"incomplete download for {fname}: got {cur} / {expected} bytes")
+                    os.replace(part_p, final_p)
+                    self.hub.update_download(
+                        downloaded_bytes=prior_bytes + cur,
+                        file_downloaded_bytes=cur,
+                        file_total_bytes=max(file_tot, cur),
+                    )
+                    return final_p, cur
+            except InterruptedError:
+                raise
+            except urllib.error.HTTPError as he:
+                if he.code == 416 and expected > 0 and part_p.is_file() and part_p.stat().st_size == expected:
+                    os.replace(part_p, final_p)
+                    return final_p, expected
+                attempt += 1
+                if attempt > max_retries:
+                    raise RuntimeError(f"下载 {fname} 失败 (HTTP {he.code}): {he.reason}")
+                time.sleep(min(16, 2 ** attempt))
+            except Exception as e:
+                attempt += 1
+                if attempt > max_retries:
+                    raise RuntimeError(f"下载 {fname} 失败: {e}")
+                time.sleep(min(16, 2 ** attempt))
+
+    def _run(self, target_dir: pathlib.Path, mirror: str, include_dflash2: bool,
+             auto_boot: bool, plan: list):
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            total_bytes = sum(max(0, int(x.get("size", 0))) for x in plan)
+            prior_bytes = 0
+            downloaded = {}
+            for i, item in enumerate(plan, start=1):
+                path, sz = self._download_one(item, target_dir, prior_bytes, total_bytes, i, len(plan))
+                downloaded[item["role"]] = path
+                prior_bytes += sz
+
+            # Auto-pack DFlash2 safetensors -> .pack and clean up temporary 754 MiB safetensors
+            pack_path = target_dir / DFLASH2_PACK_NAME
+            if include_dflash2 and not pack_path.is_file() and "df2_weights" in downloaded and "df2_cfg" in downloaded:
+                self.hub.update_download(
+                    stage="packing",
+                    current_file=DFLASH2_PACK_NAME,
+                    speed_mb_s=0.0,
+                    eta_s=0.0,
+                )
+                packer = ROOT_DIR / "scripts" / "dflash2_pack.py"
+                if not packer.is_file():
+                    raise RuntimeError(f"DFlash2 打包脚本缺失: {packer}")
+                tmp_pack = target_dir / (DFLASH2_PACK_NAME + ".tmp")
+                p = subprocess.run(
+                    [sys.executable, str(packer), str(downloaded["df2_weights"]),
+                     str(downloaded["df2_cfg"]), str(tmp_pack), "--q4_0", "--q4_0-selector"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                if p.returncode != 0 or not tmp_pack.is_file():
+                    raise RuntimeError(f"DFlash2 打包失败 (exit={p.returncode}): {(p.stdout or '')[-300:]}")
+                os.replace(tmp_pack, pack_path)
+                # Clean up temporary raw safetensors & config to save ~754 MiB disk
+                for role in ("df2_weights", "df2_cfg"):
+                    try:
+                        downloaded[role].unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+            self.hub.update_download(active=False, stage="done", speed_mb_s=0.0, eta_s=0.0, error="")
+
+            if auto_boot and "gguf1" in downloaded:
+                tok_p = downloaded.get("tokenizer")
+                tok_str = str(tok_p) if tok_p else resolve_tokenizer_path(self.worker.args)
+                cfg_data = {
+                    "gguf": str(downloaded["gguf1"]),
+                    "draft_pack": str(pack_path) if pack_path.is_file() else "",
+                    "tokenizer": tok_str,
+                    "cache_dir": str(ROOT_DIR / ".sm75cache"),
+                }
+                self.worker.reconfigure_and_boot(cfg_data)
+        except InterruptedError:
+            self.hub.update_download(active=False, stage="cancelled", speed_mb_s=0.0, eta_s=0.0, error="")
+        except Exception as e:
+            self.hub.update_download(active=False, stage="error", speed_mb_s=0.0, eta_s=0.0, error=str(e))
+            print(f"[download] ERROR: {e}", file=sys.stderr, flush=True)
 
 
 class Sm75Worker:
@@ -417,6 +1021,7 @@ class Sm75Worker:
         self.proc = None
         self.tok = None
         self.is_demo = bool(args.ui_demo)
+        self._boot_gen = 0
 
         if args.crazy:
             self.model_name = "qwen4-35b-a3b-sm75-crazy"
@@ -436,24 +1041,109 @@ class Sm75Worker:
             self.df2_ready = True
             return
 
-        self._boot_thread = threading.Thread(target=self._boot_engine, daemon=True)
+        eff = resolve_effective_paths(self.args)
+        if not eff["gguf"] or not os.path.isfile(eff["gguf"]) or not eff["tokenizer"] or not os.path.isfile(eff["tokenizer"]):
+            reason = "未检测到本地 Qwen4-35B-A3B 模型文件，请通过下方一键下载或手动指定本地 GGUF 路径。"
+            if eff["gguf"] and os.path.isfile(eff["gguf"]) and (not eff["tokenizer"] or not os.path.isfile(eff["tokenizer"])):
+                reason = "已检测到 GGUF 模型，但缺少 tokenizer.json，请指定分词器路径或点击一键补齐。"
+            self.hub.mark_setup(reason, scanned=eff["scanned"], current_paths={
+                "gguf": eff["gguf"], "draft_pack": eff["draft_pack"],
+                "tokenizer": eff["tokenizer"], "cache_dir": eff["cache_dir"] or "",
+            })
+            print(f"[server] Setup mode active: {reason}", flush=True)
+            return
+
+        self._boot_thread = threading.Thread(target=self._boot_engine, args=(self._boot_gen,), daemon=True)
         self._boot_thread.start()
 
-    def _boot_engine(self):
+    def _stop_proc(self):
+        proc = self.proc
+        self.proc = None
+        self.ready = False
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def reconfigure_and_boot(self, cfg_data: dict) -> tuple:
+        gguf = str(cfg_data.get("gguf") or "").strip()
+        if not gguf or not os.path.isfile(gguf):
+            return (False, f"模型 GGUF 文件不存在: {gguf}")
+        draft_pack = str(cfg_data.get("draft_pack") or "").strip()
+        if draft_pack and not os.path.isfile(draft_pack):
+            return (False, f"DFlash2 加速包文件不存在: {draft_pack}")
+        tok = str(cfg_data.get("tokenizer") or "").strip()
+        if not tok:
+            # Auto-discover tokenizer next to gguf or in bundled models/
+            gp = pathlib.Path(gguf).resolve()
+            for c in (gp.parent / "tokenizer.json", MODELS_DIR / "tokenizer.json", ROOT_DIR / "tokenizer.json"):
+                if c.is_file():
+                    tok = str(c)
+                    break
+        if not tok or not os.path.isfile(tok):
+            return (False, f"找不到 tokenizer.json（请放入 ./models/tokenizer.json 或手动指定）: {tok}")
+
+        saved = load_saved_config()
+        saved["gguf"] = str(pathlib.Path(gguf).resolve())
+        saved["draft_pack"] = str(pathlib.Path(draft_pack).resolve()) if draft_pack else ""
+        saved["tokenizer"] = str(pathlib.Path(tok).resolve())
+        if "cache_dir" in cfg_data and cfg_data["cache_dir"] is not None:
+            saved["cache_dir"] = str(cfg_data["cache_dir"]).strip()
+        elif not saved.get("cache_dir"):
+            saved["cache_dir"] = str(ROOT_DIR / ".sm75cache")
+        if "prefer_lossless" in cfg_data:
+            saved["prefer_lossless"] = bool(cfg_data["prefer_lossless"])
+        if "max_ctx" in cfg_data:
+            mc = cfg_data["max_ctx"]
+            saved["max_ctx"] = int(mc) if (mc is not None and str(mc).strip() != "" and int(mc) > 0) else None
+        save_config(saved)
+
+        with self.lock:
+            self._boot_gen += 1
+            gen = self._boot_gen
+            self._stop_proc()
+            self.args.gguf = saved["gguf"]
+            self.args.trunk = ""
+            self.args.ple = ""
+            self.args.draft_pack = saved["draft_pack"]
+            self.args.no_dflash2 = (not bool(saved["draft_pack"])) or bool(cfg_data.get("no_dflash2", False))
+            self.args.tokenizer = saved["tokenizer"]
+            if saved.get("cache_dir"):
+                self.args.cache = saved["cache_dir"]
+            if "prefer_lossless" in cfg_data:
+                self.args.prefer_lossless = bool(cfg_data["prefer_lossless"])
+            if "max_ctx" in cfg_data:
+                self.args.max_ctx = saved["max_ctx"]
+            self.hub.mark_loading("配置已保存，正在拉起推理引擎...")
+            self._boot_thread = threading.Thread(target=self._boot_engine, args=(gen,), daemon=True)
+            self._boot_thread.start()
+        return (True, "配置已保存，引擎启动中")
+
+    def _boot_engine(self, boot_gen: int = 0):
         try:
             from tokenizers import Tokenizer
-            tok_path = resolve_tokenizer_path(self.args)
+            eff = resolve_effective_paths(self.args)
+            tok_path = eff["tokenizer"]
             if not tok_path or not os.path.isfile(tok_path):
                 raise RuntimeError(f"Tokenizer file not found: {tok_path!r} (pass --tokenizer /path/to/tokenizer.json)")
             self.tok = Tokenizer.from_file(tok_path)
 
             args = self.args
-            model_path = args.gguf or args.trunk
+            model_path = eff["gguf"]
             if not model_path or not os.path.isfile(model_path):
                 raise RuntimeError(
                     f"Model GGUF not found: {model_path!r} "
                     "(pass --gguf /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)"
                 )
+            if not os.path.isfile(args.engine):
+                raise RuntimeError(f"Engine binary not found: {args.engine!r}")
+            eff_ctx = eff["max_ctx"]
             cmd = [
                 args.engine,
                 "--serve",
@@ -462,16 +1152,17 @@ class Sm75Worker:
                 "--draft-cap", str(args.draft_cap),
                 "--cursor-cap", str(args.cursor_cap),
                 "--draft-conf", str(args.draft_conf),
-                "--max-ctx", str(args.max_ctx),
+                "--max-ctx", str(eff_ctx if eff_ctx is not None else 0),
             ]
-            if args.ple:
-                cmd.extend(["--ple", args.ple])
-            if args.no_dflash2:
+            if eff["ple"]:
+                cmd.extend(["--ple", eff["ple"]])
+            if args.no_dflash2 or not eff["draft_pack"]:
                 cmd.append("--no-dflash2")
-            elif args.draft_pack:
-                cmd.extend(["--draft-pack", args.draft_pack])
-            if args.cache:
-                cmd.extend(["--cache", args.cache])
+            else:
+                cmd.extend(["--draft-pack", eff["draft_pack"]])
+            if eff["cache_dir"]:
+                os.makedirs(eff["cache_dir"], exist_ok=True)
+                cmd.extend(["--cache", eff["cache_dir"]])
             if args.prefix_cache_mb is not None:
                 cmd.extend(["--prefix-cache-mb", str(args.prefix_cache_mb)])
             if args.crazy:
@@ -512,7 +1203,7 @@ class Sm75Worker:
                 cmd.append("--no-auto-vram")
             if args.vram_cap_gb is not None:
                 cmd.extend(["--vram-cap-gb", str(args.vram_cap_gb)])
-            if args.prefer_lossless:
+            if eff["prefer_lossless"]:
                 cmd.append("--prefer-lossless")
             if args.no_cpu_moe:
                 cmd.append("--no-cpu-moe")
@@ -582,6 +1273,8 @@ class Sm75Worker:
             while True:
                 line = self.proc.stdout.readline()
                 if not line:
+                    if boot_gen != self._boot_gen:
+                        return
                     raise RuntimeError("qwen4-sm75 exited before READY (check engine logs)")
                 line = line.strip()
                 if line.startswith("READY"):
@@ -603,19 +1296,14 @@ class Sm75Worker:
                     print(f"[server] Engine READY ({line})", flush=True)
                     break
         except Exception as e:
+            if boot_gen != self._boot_gen:
+                return
             self.hub.mark_error(str(e))
             print(f"[server] ERROR: {e}", file=sys.stderr, flush=True)
 
     def close(self):
         self.hub.stop()
-        try:
-            if self.proc and self.proc.poll() is None:
-                self.proc.stdin.write("QUIT\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
-        except Exception:
-            if self.proc:
-                self.proc.kill()
+        self._stop_proc()
 
     def generate_stream(self, prompt_ids, max_tokens, draft_mode="default", stop_eos=True,
                         temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, repetition_penalty=1.0, seed=None,
@@ -697,7 +1385,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def make_handler(worker: Sm75Worker, hub: TelemetryHub, shutdown_event: threading.Event):
+def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloader, shutdown_event: threading.Event):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -743,6 +1431,11 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, shutdown_event: threadin
                 self._send_html(WEB_CONSOLE_PATH)
             elif route == "/api/status":
                 self._send_json(200, hub.snapshot())
+            elif route == "/api/scan_models":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                extra_dir = (qs.get("dir") or [""])[0].strip()
+                res = scan_models(extra_dir=extra_dir)
+                self._send_json(200, res)
             elif route == "/api/events":
                 self.close_connection = True
                 self.send_response(200)
@@ -757,7 +1450,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, shutdown_event: threadin
                         payload = f"data: {json.dumps(snap, ensure_ascii=False)}\n\n".encode("utf-8")
                         self.wfile.write(payload)
                         self.wfile.flush()
-                        shutdown_event.wait(0.35 if snap["active_gen"] else 1.2)
+                        shutdown_event.wait(0.35 if (snap["active_gen"] or snap["download"]["active"]) else 1.2)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
             elif route == "/health":
@@ -789,11 +1482,32 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, shutdown_event: threadin
                 self._send_json(400, {"error": f"bad json: {e}"})
                 return
 
+            route = self.path.split("?", 1)[0]
+            if route == "/api/configure":
+                ok, msg = worker.reconfigure_and_boot(req if isinstance(req, dict) else {})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+            elif route == "/api/download/start":
+                if not isinstance(req, dict):
+                    req = {}
+                ok, msg = downloader.start(
+                    target_dir_str=str(req.get("target_dir") or "").strip(),
+                    mirror=str(req.get("mirror") or "hf-mirror").strip(),
+                    include_dflash2=bool(req.get("include_dflash2", True)),
+                    auto_boot=bool(req.get("auto_boot", True)),
+                    custom_files=req.get("test_files") if isinstance(req.get("test_files"), list) else None,
+                    min_free_gb=float(req["min_free_gb"]) if req.get("min_free_gb") is not None else None,
+                )
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+            elif route == "/api/download/cancel":
+                self._send_json(200, downloader.cancel())
+                return
+
             if not worker.ready:
                 self._send_json(503, {"error": f"Engine is not ready yet (state={hub.state})."})
                 return
 
-            route = self.path.split("?", 1)[0]
             if route == "/v1/chat/completions":
                 if worker.is_demo:
                     self._handle_demo_chat(req)
@@ -931,7 +1645,8 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, shutdown_event: threadin
             if not prompt_ids:
                 self._send_json(400, {"error": "empty prompt"})
                 return
-            rem_ctx = max(1, int(worker.args.max_ctx) - len(prompt_ids) - 1)
+            eff_ctx_limit = int(hub.engine_info.get("max_ctx") or worker.args.max_ctx or 65536)
+            rem_ctx = max(1, eff_ctx_limit - len(prompt_ids) - 1)
             if req_max is None or int(req_max) <= 0:
                 max_tokens = rem_ctx
             else:
@@ -1140,8 +1855,13 @@ def main():
     ap.add_argument("--draft-cap", type=int, default=8)
     ap.add_argument("--cursor-cap", type=int, default=16)
     ap.add_argument("--draft-conf", type=float, default=0.35)
-    ap.add_argument("--max-ctx", type=int, default=4096)
-    ap.add_argument("--cache", default=None)
+    ap.add_argument("--max-ctx", type=int, default=None, help="Context window override (default: Auto-VRAM optimal)")
+    ap.add_argument("--cache", default=None, help="Persistent .sm75cache directory (default: ./.sm75cache)")
+    ap.add_argument("--no-cache", action="store_true", help="Disable persistent .sm75cache")
+    ap.add_argument("--download-models", action="store_true", help="Download official GGUF (+DFlash2) before starting")
+    ap.add_argument("--download-only", action="store_true", help="Download models and exit without starting server")
+    ap.add_argument("--mirror", default="hf-mirror", choices=["hf-mirror", "huggingface"], help="Model download source")
+    ap.add_argument("--models-dir", default=str(MODELS_DIR), help="Target directory for --download-models")
     ap.add_argument("--prefix-cache-mb", type=int, default=2048)
     ap.add_argument("--crazy", action="store_true")
     ap.add_argument("--crazy-v7", action="store_true")
@@ -1194,7 +1914,40 @@ def main():
     shutdown_event = threading.Event()
     hub = TelemetryHub(args, model_name="qwen4-35b-a3b-sm75", is_demo=args.ui_demo)
     worker = Sm75Worker(args, hub)
-    httpd = MonitorHTTPServer((args.host, args.port), make_handler(worker, hub, shutdown_event))
+    downloader = ModelDownloader(hub, worker)
+
+    if args.download_models or args.download_only:
+        ok, msg = downloader.start(
+            target_dir_str=args.models_dir,
+            mirror=args.mirror,
+            include_dflash2=(not args.no_dflash2),
+            auto_boot=(not args.download_only),
+        )
+        if not ok:
+            print(f"[download] ERROR: {msg}", file=sys.stderr, flush=True)
+            sys.exit(1)
+        print(f"[download] Started ({args.mirror} -> {args.models_dir})...", flush=True)
+        while downloader.is_active():
+            dl = hub.snapshot()["download"]
+            tot = max(1, dl["total_bytes"])
+            pct = (dl["downloaded_bytes"] / tot) * 100.0
+            print(
+                f"\r[download] [{dl['file_idx']}/{dl['file_total']}] {dl['current_file']} "
+                f"{pct:5.1f}% ({dl['speed_mb_s']:.1f} MB/s, ETA {int(dl['eta_s'])}s)   ",
+                end="", flush=True,
+            )
+            time.sleep(1.0)
+        print("", flush=True)
+        dl = hub.snapshot()["download"]
+        if dl["stage"] != "done":
+            print(f"[download] FAILED: {dl.get('error') or dl['stage']}", file=sys.stderr, flush=True)
+            sys.exit(1)
+        print("[download] All model files ready.", flush=True)
+        if args.download_only:
+            worker.close()
+            return
+
+    httpd = MonitorHTTPServer((args.host, args.port), make_handler(worker, hub, downloader, shutdown_event))
 
     open_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
     console_url = f"http://{open_host}:{args.port}/"

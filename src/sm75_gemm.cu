@@ -2370,7 +2370,7 @@ __global__ void __launch_bounds__(128) k_moe_swiglu_quant(
 
 template <Sm75Format FMT_E, bool MAX8, Sm75Format FMT_SH>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__global__ void __launch_bounds__(64, 8) k_moe_grouped_dn_q4k(
+__global__ void __launch_bounds__(64, (!MAX8) ? 6 : 8) k_moe_grouped_dn_q4k(
 #else
 __global__ void __launch_bounds__(64, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FMT_SH == Sm75Format::Q4K) ? 8 : 16) k_moe_grouped_dn_q4k(
 #endif
@@ -6389,7 +6389,7 @@ __global__ void __launch_bounds__(576, 2) k_moe_t1_dn_combine_inject_k2(
 
 template <Sm75Format FMT_E, bool MAX8, Sm75Format FMT_SH>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__global__ void __launch_bounds__(128, ((!MAX8) || (FMT_E == Sm75Format::MIXED_IQ3_IQ2)) ? 4 : 8) k_moe_grouped_gu_swiglu_quant_iq4xs(
+__global__ void __launch_bounds__(128, (!MAX8) ? 3 : ((FMT_E == Sm75Format::MIXED_IQ3_IQ2) ? 4 : 8)) k_moe_grouped_gu_swiglu_quant_iq4xs(
 #else
 __global__ void __launch_bounds__(128, (FMT_E == Sm75Format::MIXED_IQ3_IQ2 && FMT_SH == Sm75Format::Q4K) ? 4 : 8) k_moe_grouped_gu_swiglu_quant_iq4xs(
 #endif

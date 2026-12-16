@@ -61,11 +61,15 @@ inline void probe_host_ram_gb(double& tot_gb, double& avail_gb) {
 }
 
 inline std::string find_default_imat(const std::string& exe_dir) {
-    const std::string cands[4] = {
+    const std::string cands[8] = {
         exe_dir + "qwen4_v10.imat",
+        exe_dir + "models/qwen4_v10.imat",
         std::string("qwen4_v10.imat"),
+        std::string("models/qwen4_v10.imat"),
         exe_dir + "qwen4_v7.imat",
+        exe_dir + "models/qwen4_v7.imat",
         std::string("qwen4_v7.imat"),
+        std::string("models/qwen4_v7.imat"),
     };
     for (const auto& c : cands) {
         std::ifstream f(c, std::ios::binary);
@@ -195,11 +199,13 @@ inline bool apply_vram_planner(EngineConfig& cfg,
         }
     } else if (vf >= 29.0) {
         // >= 29.0 GiB (A100 40G/80G, PG199 32G, RTX 5090 32G): 100% GPU Lossless
+        if (!cfg.user_set_ctx && cfg.max_ctx <= 0) cfg.max_ctx = 262144;
         if (!cfg.user_set_kv && cfg.max_ctx >= 32768) {
             cfg.kv_qmode = (cfg.max_ctx >= 524288 && vf < 34.0) ? 2 : 1;
         }
     } else if (vf >= 22.5) {
         // 22.5 - 28.9 GiB (RTX 3090 24G, RTX 4090 24G): 100% GPU Lossless + Q8_0 KV for long ctx
+        if (!cfg.user_set_ctx && cfg.max_ctx <= 0) cfg.max_ctx = 262144;
         if (!cfg.user_set_kv && cfg.max_ctx >= 16384) {
             cfg.kv_qmode = 1;
         }
@@ -208,8 +214,13 @@ inline bool apply_vram_planner(EngineConfig& cfg,
         }
     } else if (vf >= 19.5) {
         // 19.5 - 22.4 GiB (RTX 2080 Ti 22G Golden Path): preserve V19 Zenith exact defaults!
+        if (!cfg.user_set_ctx && cfg.max_ctx <= 0) {
+            cfg.max_ctx = 262144;
+            if (!cfg.user_set_kv) cfg.kv_qmode = 1;
+        }
     } else if (vf >= 14.0) {
         // 14.0 - 19.4 GiB (RTX 4080 / 5070 Ti / 5080 / 4060 Ti 16G): Lossless + CPU AVX-VNNI Cold Experts
+        if (!cfg.user_set_ctx && cfg.max_ctx <= 0) cfg.max_ctx = 65536;
         if (!cfg.user_set_kv) {
             cfg.kv_qmode = 1;
         }
@@ -236,6 +247,7 @@ inline bool apply_vram_planner(EngineConfig& cfg,
     } else {
         // 10.0 - 13.9 GiB (RTX 3060 / 4070 / 3080 Ti 12G): Adaptive IQ3_S or Lossless + Cold Experts (up to 75%)
         rep.recommend_shared_df2_head = true;
+        if (!cfg.user_set_ctx && cfg.max_ctx <= 0) cfg.max_ctx = 65536;
         if (!cfg.user_set_kv) {
             cfg.kv_qmode = 1;
         }

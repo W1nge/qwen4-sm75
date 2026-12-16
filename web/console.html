@@ -149,6 +149,7 @@
     .status-readout[data-state="demo"] { color: var(--ok); }
     .status-readout[data-state="generating"] { color: var(--accent); }
     .status-readout[data-state="loading"] { color: var(--warn); }
+    .status-readout[data-state="setup"] { color: var(--accent); }
     .status-readout[data-state="error"] { color: var(--err); }
 
     .text-action {
@@ -223,6 +224,179 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    /* First-Run Model Setup Wizard (porcelain architectural card, zero modal clutter) */
+    .setup-card {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 24px 26px;
+      margin-bottom: 24px;
+    }
+    .setup-card.visible { display: block; }
+    .setup-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .setup-head h2 {
+      margin: 0;
+      font-size: 1.125rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .setup-hw-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 24px;
+      padding: 12px 16px;
+      background: var(--surface-subtle);
+      border-radius: 8px;
+      font-size: var(--text-sm);
+      margin-bottom: 18px;
+    }
+    .setup-hw-item strong { color: var(--ink); font-weight: 600; }
+    .setup-hw-item span { color: var(--ink-muted); }
+    .setup-grid {
+      display: grid;
+      grid-template-columns: 1.2fr 1.8fr;
+      gap: 14px 18px;
+      margin-bottom: 14px;
+    }
+    .setup-field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
+    .setup-input, .setup-select {
+      width: 100%;
+      padding: 9px 12px;
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      outline: none;
+      transition: border-color 140ms var(--ease);
+    }
+    .setup-select { font-family: var(--font-sans); }
+    .setup-input:focus, .setup-select:focus { border-color: var(--accent); }
+    .setup-check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--text-sm);
+      color: var(--ink);
+      margin-bottom: 16px;
+      cursor: pointer;
+    }
+    .setup-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    .btn-primary, .btn-secondary {
+      appearance: none;
+      border-radius: 7px;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      padding: 9px 18px;
+      cursor: pointer;
+      transition: opacity 150ms var(--ease), background-color 150ms var(--ease);
+    }
+    .btn-primary {
+      border: 0;
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+    .btn-primary:hover { opacity: 0.92; }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-secondary {
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+    }
+    .btn-secondary:hover { background: var(--surface-subtle); }
+    .dl-box {
+      display: none;
+      margin-top: 16px;
+      padding: 14px 16px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    .dl-box.visible { display: block; }
+    .dl-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      font-size: var(--text-sm);
+      margin-bottom: 8px;
+    }
+    .dl-meta {
+      margin-top: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .setup-msg {
+      margin-top: 10px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .setup-msg.err { color: var(--err); }
+    .setup-msg.ok { color: var(--ok); }
+    .setup-manual {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+    }
+    .setup-manual summary {
+      cursor: pointer;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink);
+      user-select: none;
+    }
+    .setup-manual-body {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .setup-cand-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .cand-chip {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--surface-subtle);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .cand-chip:hover { border-color: var(--accent); color: var(--accent); }
+    @media (max-width: 720px) {
+      .setup-grid { grid-template-columns: 1fr; }
     }
 
     /* Primary 4-column Instrument Strip (flat architectural grid, no nested boxes) */
@@ -794,12 +968,98 @@
 
       <div class="top-actions">
         <span id="stateText" class="status-readout" data-state="loading">连接中</span>
+        <button id="setupToggleBtn" class="text-action" type="button">模型设置</button>
         <button id="themeBtn" class="text-action" type="button">深色</button>
       </div>
     </div>
   </header>
 
   <main class="main">
+    <!-- First-Run Setup Wizard & Model Settings -->
+    <section id="setupCard" class="setup-card" aria-live="polite">
+      <div class="setup-head">
+        <h2>模型配置向导（V20 全架构零门槛引导）</h2>
+        <button id="setupCloseBtn" class="text-action" type="button" hidden>收起</button>
+      </div>
+      <div class="setup-hw-strip tnum">
+        <div class="setup-hw-item"><span>检测到显卡：</span><strong id="setupGpuName">检测中...</strong></div>
+        <div class="setup-hw-item"><span>V20 推荐档位：</span><strong id="setupRecTier">自动计算中</strong></div>
+        <div class="setup-hw-item"><span>目标磁盘剩余：</span><strong id="setupDiskFree">-</strong></div>
+      </div>
+
+      <div class="setup-grid">
+        <label class="setup-field">
+          下载源
+          <select id="dlMirror" class="setup-select">
+            <option value="hf-mirror" selected>国内镜像 (hf-mirror.com，推荐)</option>
+            <option value="huggingface">HuggingFace 官方 (huggingface.co)</option>
+          </select>
+        </label>
+        <label class="setup-field">
+          模型保存目录（主模型约 29.8 GiB，建议至少留 34 GiB 空间）
+          <input id="dlTargetDir" class="setup-input" type="text" placeholder="models" />
+        </label>
+      </div>
+
+      <label class="setup-check">
+        <input id="dlIncludeDf2" type="checkbox" checked />
+        同时下载并自动打包 DFlash2 推测加速模型（+754 MB 临时 / 212 MB 成品，解码速度翻倍）
+      </label>
+
+      <div class="setup-actions">
+        <button id="dlStartBtn" class="btn-primary" type="button">一键下载模型并自动启动</button>
+        <button id="dlCancelBtn" class="btn-secondary" type="button" hidden>暂停取消（支持断点续传）</button>
+        <button id="scanDirBtn" class="btn-secondary" type="button">检测磁盘与扫描已有文件</button>
+      </div>
+
+      <div id="dlBox" class="dl-box">
+        <div class="dl-head tnum">
+          <strong id="dlTitle">准备下载...</strong>
+          <span id="dlStep">0 / 0</span>
+        </div>
+        <div class="meter-track"><div id="dlFill" class="meter-fill"></div></div>
+        <div class="dl-meta tnum">
+          <span id="dlBytes">0.00 / 0.00 GiB</span>
+          <span id="dlSpeed">0.0 MB/s · 剩余 --</span>
+        </div>
+      </div>
+
+      <div id="setupMsg" class="setup-msg"></div>
+
+      <details id="setupManual" class="setup-manual">
+        <summary>已有本地权重？手动指定 GGUF / DFlash2 路径或重新扫描</summary>
+        <div class="setup-manual-body">
+          <div id="candWrap" class="setup-cand-list"></div>
+          <label class="setup-field">
+            主模型 GGUF 路径（选择 *-00001-of-00002.gguf，引擎自动挂载 00002 PLE 分片）
+            <input id="cfgGguf" class="setup-input" type="text" placeholder="例如 D:\models\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" />
+          </label>
+          <label class="setup-field">
+            DFlash2 加速包路径（*.pack，可选；留空则使用裸模型 + Suffix Cursor）
+            <input id="cfgPack" class="setup-input" type="text" placeholder="例如 D:\models\qwen4-dflash2-q4-selector.pack" />
+          </label>
+          <div class="setup-grid">
+            <label class="setup-field">
+              Tokenizer 路径（留空自动查找内置 models/tokenizer.json）
+              <input id="cfgTok" class="setup-input" type="text" placeholder="留空自动探测" />
+            </label>
+            <label class="setup-field">
+              上下文窗口（留空自动按显存最优：12–16G→64K，22G+→262K）
+              <input id="cfgMaxCtx" class="setup-input tnum" type="number" min="0" step="1024" placeholder="自动最优" />
+            </label>
+          </div>
+          <label class="setup-check">
+            <input id="cfgPreferLossless" type="checkbox" />
+            12 GB 显卡强制使用 Lossless 无损权重 + CPU 冷专家协同（AVX-VNNI 主机已默认开启）
+          </label>
+          <div class="setup-actions">
+            <button id="cfgSaveBtn" class="btn-primary" type="button">保存并启动引擎</button>
+            <button id="cfgRescanBtn" class="btn-secondary" type="button">重新扫描目录</button>
+          </div>
+        </div>
+      </details>
+    </section>
+
     <!-- Loading / Error Status Bar -->
     <section id="bootBar" class="boot-bar" aria-live="polite">
       <div class="boot-head">
@@ -1071,6 +1331,7 @@
 
   <script>
     const STATE_LABELS = {
+      setup: '待配置',
       loading: '加载中',
       ready: '运行就绪',
       generating: '生成中',
@@ -1079,6 +1340,8 @@
     };
 
     let lastSnap = null;
+    let setupForceOpen = false;
+    let setupInitialized = false;
     let waveHover = -1;
     let chatMessages = [];
     let isStreaming = false;
@@ -1169,6 +1432,61 @@
         $('bootDetail').textContent = snap.state === 'error' ? snap.error_msg : (st.detail || '正在初始化 CUDA 上下文...');
       } else {
         bootBar.classList.remove('visible');
+      }
+
+      // First-run Setup Wizard & Downloader telemetry
+      const setup = snap.setup || {};
+      const dl = snap.download || {};
+      const showSetup = (snap.state === 'setup') || setupForceOpen || !!dl.active;
+      $('setupCard').classList.toggle('visible', showSetup);
+      $('setupCloseBtn').hidden = (snap.state === 'setup');
+      if (showSetup) {
+        const gName = (gpu.name || eng.gpu_label || '检测中').replace(/^NVIDIA\s+/i, '');
+        const gMem = gpu.vram_total_mb ? ` (${fmtNum(gpu.vram_total_mb / 1024, 1)} GiB)` : '';
+        $('setupGpuName').textContent = gName + gMem;
+        $('setupRecTier').textContent = setup.recommended_tier
+          ? `${setup.recommended_tier} · ${setup.recommended_desc || ''}`
+          : '等待检测';
+        if (!setupInitialized) {
+          setupInitialized = true;
+          if (!$('dlTargetDir').value && setup.models_dir) $('dlTargetDir').value = setup.models_dir;
+          if (setup.disk_free_gb) $('setupDiskFree').textContent = `${fmtNum(setup.disk_free_gb, 1)} GiB`;
+          const cur = setup.current_paths || {};
+          const sv = setup.saved_config || {};
+          if (!$('cfgGguf').value) $('cfgGguf').value = cur.gguf || sv.gguf || (setup.gguf_files && setup.gguf_files[0] ? setup.gguf_files[0].path : '');
+          if (!$('cfgPack').value) $('cfgPack').value = cur.draft_pack || sv.draft_pack || (setup.pack_files && setup.pack_files[0] ? setup.pack_files[0].path : '');
+          if (!$('cfgTok').value) $('cfgTok').value = cur.tokenizer || sv.tokenizer || '';
+          if (sv.max_ctx) $('cfgMaxCtx').value = String(sv.max_ctx);
+          $('cfgPreferLossless').checked = !!sv.prefer_lossless;
+          renderSetupCandidates(setup);
+        }
+        const dlActive = !!dl.active;
+        $('dlStartBtn').disabled = dlActive;
+        $('dlCancelBtn').hidden = !dlActive;
+        const showDlBox = dlActive || dl.stage === 'packing' || dl.stage === 'cancelled' || dl.stage === 'error' || dl.stage === 'done';
+        $('dlBox').classList.toggle('visible', showDlBox);
+        if (showDlBox) {
+          const totB = Math.max(1, dl.total_bytes || 0);
+          const doneB = dl.downloaded_bytes || 0;
+          const pct = dl.stage === 'done' ? 100 : Math.min(100, (doneB / totB) * 100);
+          $('dlFill').style.width = pct.toFixed(1) + '%';
+          $('dlFill').style.backgroundColor = dl.stage === 'error' ? 'var(--err)' : (dl.stage === 'done' ? 'var(--ok)' : 'var(--accent)');
+          if (dl.stage === 'packing') {
+            $('dlTitle').textContent = '正在将 DFlash2 safetensors 打包为 .pack（约 5 秒）...';
+          } else if (dl.stage === 'done') {
+            $('dlTitle').textContent = '模型下载与打包完成，正在自动启动引擎...';
+          } else if (dl.stage === 'cancelled') {
+            $('dlTitle').textContent = '已暂停下载（已保留 .part 分片，再次点击即可断点续传）';
+          } else if (dl.stage === 'error') {
+            $('dlTitle').textContent = '下载异常：' + (dl.error || '请重试');
+          } else {
+            $('dlTitle').textContent = `正在下载 ${dl.current_file || ''}`;
+          }
+          $('dlStep').textContent = dl.file_total ? `${dl.file_idx || 0} / ${dl.file_total} (${pct.toFixed(1)}%)` : `${pct.toFixed(1)}%`;
+          $('dlBytes').textContent = `${fmtNum(doneB / 1073741824, 2)} / ${fmtNum((dl.total_bytes || 0) / 1073741824, 2)} GiB`;
+          const etaStr = dl.eta_s > 0 ? (dl.eta_s >= 60 ? `${Math.floor(dl.eta_s / 60)} 分 ${Math.round(dl.eta_s % 60)} 秒` : `${Math.round(dl.eta_s)} 秒`) : '--';
+          $('dlSpeed').textContent = dlActive ? `${fmtNum(dl.speed_mb_s || 0, 1)} MB/s · 预计剩余 ${etaStr}` : (dl.mirror || '');
+        }
       }
 
       // KPI 1: Throughput
@@ -1672,6 +1990,137 @@ for chunk in resp:
         activeAbort = null;
         $('sendBtn').disabled = false;
         $('stopBtn').hidden = true;
+      }
+    });
+
+    // Setup Wizard interactions
+    function setSetupMsg(text, kind = '') {
+      const el = $('setupMsg');
+      el.textContent = text || '';
+      el.className = 'setup-msg' + (kind ? ' ' + kind : '');
+    }
+
+    function renderSetupCandidates(data) {
+      const wrap = $('candWrap');
+      if (!wrap) return;
+      wrap.innerHTML = '';
+      (data.gguf_files || []).forEach(f => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cand-chip';
+        b.textContent = `GGUF: ${f.name} (${f.size_gb} GiB${f.has_ple_shard ? '' : ', 缺 00002'})`;
+        b.addEventListener('click', () => { $('cfgGguf').value = f.path; setSetupMsg('已填入 GGUF 路径', 'ok'); });
+        wrap.appendChild(b);
+      });
+      (data.pack_files || []).forEach(f => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cand-chip';
+        b.textContent = `DFlash2: ${f.name} (${f.size_mb} MiB)`;
+        b.addEventListener('click', () => { $('cfgPack').value = f.path; setSetupMsg('已填入 DFlash2 路径', 'ok'); });
+        wrap.appendChild(b);
+      });
+    }
+
+    async function rescanModels(extraDir = '') {
+      try {
+        const q = extraDir ? ('?dir=' + encodeURIComponent(extraDir)) : '';
+        const res = await fetch('/api/scan_models' + q);
+        const data = await res.json();
+        if (data.disk_free_gb !== undefined) {
+          $('setupDiskFree').textContent = `${fmtNum(data.disk_free_gb, 1)} GiB`;
+        }
+        renderSetupCandidates(data);
+        if (data.gguf_files && data.gguf_files.length && !$('cfgGguf').value) {
+          $('cfgGguf').value = data.gguf_files[0].path;
+        }
+        if (data.pack_files && data.pack_files.length && !$('cfgPack').value) {
+          $('cfgPack').value = data.pack_files[0].path;
+        }
+        setSetupMsg(`扫描完成：发现 ${(data.gguf_files || []).length} 个 GGUF、${(data.pack_files || []).length} 个 DFlash2 包（目标盘余 ${fmtNum(data.disk_free_gb || 0, 1)} GiB）`, 'ok');
+      } catch (e) {
+        setSetupMsg('扫描失败：' + e.message, 'err');
+      }
+    }
+
+    $('setupToggleBtn').addEventListener('click', () => {
+      setupForceOpen = !setupForceOpen;
+      if (lastSnap) renderSnapshot(lastSnap);
+      if (setupForceOpen) rescanModels($('dlTargetDir').value.trim());
+    });
+    $('setupCloseBtn').addEventListener('click', () => {
+      setupForceOpen = false;
+      if (lastSnap) renderSnapshot(lastSnap);
+    });
+    $('scanDirBtn').addEventListener('click', () => rescanModels($('dlTargetDir').value.trim()));
+    $('cfgRescanBtn').addEventListener('click', () => rescanModels($('dlTargetDir').value.trim()));
+    $('dlTargetDir').addEventListener('blur', () => {
+      if ($('dlTargetDir').value.trim()) rescanModels($('dlTargetDir').value.trim());
+    });
+
+    $('dlStartBtn').addEventListener('click', async () => {
+      setSetupMsg('正在校验磁盘空间并启动下载...', '');
+      try {
+        const res = await fetch('/api/download/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target_dir: $('dlTargetDir').value.trim(),
+            mirror: $('dlMirror').value,
+            include_dflash2: $('dlIncludeDf2').checked,
+            auto_boot: true,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setSetupMsg(data.message || data.error || '启动下载失败', 'err');
+        } else {
+          setSetupMsg(data.message || '下载已启动', 'ok');
+        }
+      } catch (e) {
+        setSetupMsg('请求失败：' + e.message, 'err');
+      }
+    });
+
+    $('dlCancelBtn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/download/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const data = await res.json();
+        setSetupMsg(data.message || '正在暂停...', '');
+      } catch (e) {
+        setSetupMsg('取消请求失败：' + e.message, 'err');
+      }
+    });
+
+    $('cfgSaveBtn').addEventListener('click', async () => {
+      const gguf = $('cfgGguf').value.trim();
+      if (!gguf) {
+        setSetupMsg('请先填写主模型 GGUF 文件路径', 'err');
+        return;
+      }
+      setSetupMsg('正在校验路径并重启推理引擎...', '');
+      try {
+        const maxCtxRaw = $('cfgMaxCtx').value.trim();
+        const res = await fetch('/api/configure', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            gguf,
+            draft_pack: $('cfgPack').value.trim(),
+            tokenizer: $('cfgTok').value.trim(),
+            prefer_lossless: $('cfgPreferLossless').checked,
+            max_ctx: maxCtxRaw ? Number(maxCtxRaw) : null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setSetupMsg(data.message || data.error || '配置校验失败', 'err');
+        } else {
+          setupForceOpen = false;
+          setSetupMsg(data.message || '配置已保存，正在加载引擎...', 'ok');
+        }
+      } catch (e) {
+        setSetupMsg('提交失败：' + e.message, 'err');
       }
     });
 

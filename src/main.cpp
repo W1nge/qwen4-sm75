@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -1570,6 +1571,110 @@ static void print_usage() {
         "  --serve               persistent stdin/stdout worker mode for server.py / bench\n");
 }
 
+static std::string find_auto_imat(const std::string& exe_dir) {
+    const std::string cands[] = {
+        exe_dir + "qwen4_v10.imat",
+        exe_dir + "models/qwen4_v10.imat",
+        std::string("qwen4_v10.imat"),
+        std::string("models/qwen4_v10.imat"),
+        exe_dir + "qwen4_v7.imat",
+        exe_dir + "models/qwen4_v7.imat",
+        std::string("qwen4_v7.imat"),
+        std::string("models/qwen4_v7.imat"),
+    };
+    for (const auto& c : cands) {
+        std::ifstream ff(c, std::ios::binary);
+        if (ff.good()) return c;
+    }
+    return std::string();
+}
+
+static bool ends_with_icase(const std::string& s, const std::string& suf) {
+    if (s.size() < suf.size()) return false;
+    const size_t off = s.size() - suf.size();
+    for (size_t i = 0; i < suf.size(); ++i) {
+        char a = s[off + i], b = suf[i];
+        if (a >= 'A' && a <= 'Z') a = char(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = char(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static std::string find_auto_gguf(const std::string& exe_dir) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> dirs;
+    if (!exe_dir.empty()) {
+        dirs.push_back(fs::path(exe_dir) / "models");
+        dirs.push_back(fs::path(exe_dir));
+    }
+    dirs.push_back(fs::path("models"));
+    dirs.push_back(fs::path("."));
+
+    std::string fallback_gguf;
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        if (!fs::exists(d, ec) || !fs::is_directory(d, ec)) continue;
+        std::vector<std::string> files;
+        for (const auto& ent : fs::directory_iterator(d, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            std::string p = ent.path().string();
+            if (ends_with_icase(p, ".gguf")) files.push_back(p);
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& p : files) {
+            if (ends_with_icase(p, "-00001-of-00002.gguf")) return p;
+        }
+        if (fallback_gguf.empty()) {
+            for (const auto& p : files) {
+                if (!ends_with_icase(p, "-00002-of-00002.gguf")) {
+                    fallback_gguf = p;
+                    break;
+                }
+            }
+        }
+    }
+    if (!fallback_gguf.empty()) return fallback_gguf;
+    if (const char* env_p = std::getenv("QWEN4_GGUF")) {
+        if (*env_p) {
+            std::ifstream f(env_p, std::ios::binary);
+            if (f.good()) return std::string(env_p);
+        }
+    }
+    return std::string();
+}
+
+static std::string find_auto_draft_pack(const std::string& exe_dir) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> dirs;
+    if (!exe_dir.empty()) {
+        dirs.push_back(fs::path(exe_dir) / "models");
+        dirs.push_back(fs::path(exe_dir));
+    }
+    dirs.push_back(fs::path("models"));
+    dirs.push_back(fs::path("."));
+
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        if (!fs::exists(d, ec) || !fs::is_directory(d, ec)) continue;
+        std::vector<std::string> files;
+        for (const auto& ent : fs::directory_iterator(d, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            std::string p = ent.path().string();
+            if (ends_with_icase(p, ".pack")) files.push_back(p);
+        }
+        std::sort(files.begin(), files.end());
+        if (!files.empty()) return files.front();
+    }
+    if (const char* env_p = std::getenv("QWEN4_DRAFT_PACK")) {
+        if (*env_p) {
+            std::ifstream f(env_p, std::ios::binary);
+            if (f.good()) return std::string(env_p);
+        }
+    }
+    return std::string();
+}
+
 int main(int argc, char** argv) {
     EngineConfig cfg;
     {
@@ -1577,14 +1682,9 @@ int main(int argc, char** argv) {
         size_t sl = exe_p.find_last_of("/\\");
         cfg.exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
     }
-#ifdef _WIN32
-    cfg.trunk_gguf = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\converted\trunk40.gguf)";
-    cfg.ple_gguf   = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\models\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf)";
-    std::string draft_pack = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase3-dflash2-sm75\draft\qwen4-dflash2-q4-selector.pack)";
-#else
     std::string draft_pack;
-#endif
     bool user_set_ple = false;
+    bool user_disabled_dflash2 = false;
 
     DraftMode draft_mode = DraftMode::HYBRID;
     int draft_cap = 8;
@@ -1621,13 +1721,17 @@ int main(int argc, char** argv) {
             cfg.ple_gguf = (v == "none" || v == "off" || v == "-") ? std::string() : v;
             user_set_ple = true;
         }
-        else if (a == "--draft-pack" && i + 1 < argc) draft_pack = argv[++i];
-        else if (a == "--no-dflash2") draft_pack.clear();
+        else if (a == "--draft-pack" && i + 1 < argc) { draft_pack = argv[++i]; user_disabled_dflash2 = false; }
+        else if (a == "--no-dflash2") { draft_pack.clear(); user_disabled_dflash2 = true; }
         else if (a == "--draft" && i + 1 < argc) draft_mode = parse_draft_mode(argv[++i]);
         else if (a == "--draft-cap" && i + 1 < argc) draft_cap = std::atoi(argv[++i]);
         else if (a == "--cursor-cap" && i + 1 < argc) cursor_cap = std::atoi(argv[++i]);
         else if (a == "--draft-conf" && i + 1 < argc) draft_conf = (float)std::atof(argv[++i]);
-        else if (a == "--max-ctx" && i + 1 < argc) { cfg.max_ctx = std::atoi(argv[++i]); cfg.user_set_ctx = true; }
+        else if (a == "--max-ctx" && i + 1 < argc) {
+            int v = std::atoi(argv[++i]);
+            if (v <= 0) { cfg.max_ctx = 0; cfg.user_set_ctx = false; }
+            else { cfg.max_ctx = v; cfg.user_set_ctx = true; }
+        }
         else if ((a == "--cache" || a == "--cache-dir") && i + 1 < argc) cfg.cache_dir = argv[++i];
         else if (a == "--turbo") { cfg.user_set_mode = true; cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 1; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_topk = 7; }
         else if (a == "--extreme") { cfg.user_set_mode = true; cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true; cfg.moe_topk = 6; }
@@ -1635,19 +1739,7 @@ int main(int argc, char** argv) {
             cfg.user_set_mode = true;
             cfg.gdn_fp16 = true; cfg.core_lm_head = true; cfg.dense_qmode = 2; cfg.w4_hc = true; cfg.w4_lm = true;
             cfg.moe_topk = 6; cfg.moe_topk_mid = 0; cfg.moe_drop_w = 0.0f; cfg.moe_fwht = true;
-            std::string im_cand;
-            if (!cfg.moe_imatrix.empty()) {
-                im_cand = cfg.moe_imatrix;
-            } else {
-                std::string exe_p = argv[0] ? std::string(argv[0]) : std::string();
-                size_t sl = exe_p.find_last_of("/\\");
-                std::string exe_dir = (sl != std::string::npos) ? exe_p.substr(0, sl + 1) : std::string();
-                for (const std::string& cand : {exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
-                                                exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
-                    std::ifstream ff(cand, std::ios::binary);
-                    if (ff.good()) { im_cand = cand; break; }
-                }
-            }
+            std::string im_cand = !cfg.moe_imatrix.empty() ? cfg.moe_imatrix : find_auto_imat(cfg.exe_dir);
             if (!im_cand.empty()) {
                 cfg.moe_imatrix = im_cand;
                 cfg.moe_qmode   = 4; // Odyssey Canto V champion: H_32 FWHT + L0..3,36..39 4-bit + mid-32 Top-40% IQ3S / 60% IQ2S!
@@ -1730,11 +1822,7 @@ int main(int argc, char** argv) {
             cfg.cold_exp_ram_pct = std::clamp(std::atoi(argv[++i]), 0, 75);
             cfg.user_set_cold = true;
             if (cfg.cold_exp_ram_pct > 0 && cfg.moe_imatrix.empty()) {
-                for (const std::string& cand : {cfg.exe_dir + "qwen4_v10.imat", std::string("qwen4_v10.imat"),
-                                                cfg.exe_dir + "qwen4_v7.imat",  std::string("qwen4_v7.imat")}) {
-                    std::ifstream ff(cand, std::ios::binary);
-                    if (ff.good()) { cfg.moe_imatrix = cand; break; }
-                }
+                cfg.moe_imatrix = find_auto_imat(cfg.exe_dir);
             }
         }
         else if (a == "--no-auto-vram") cfg.auto_vram = false;
@@ -1791,9 +1879,26 @@ int main(int argc, char** argv) {
     }
 
     if (cfg.trunk_gguf.empty()) {
-        std::fprintf(stderr, "ERROR: no model specified. Pass --gguf <Qwen4-35B-A3B-...-00001-of-00002.gguf> (or --trunk <path>).\n");
+        cfg.trunk_gguf = find_auto_gguf(cfg.exe_dir);
+        if (!cfg.trunk_gguf.empty()) {
+            std::fprintf(stderr, "[qwen4-sm75] Auto-detected GGUF model: %s\n", cfg.trunk_gguf.c_str());
+        }
+    }
+    if (cfg.trunk_gguf.empty()) {
+        std::fprintf(stderr,
+            "ERROR: No Qwen4-35B-A3B GGUF model found.\n"
+            "  1) Place both GGUF shards (*-00001-of-00002.gguf & *-00002-of-00002.gguf) in ./models/\n"
+            "  2) Or set environment variable QWEN4_GGUF=<path-to-00001-of-00002.gguf>\n"
+            "  3) Or pass --gguf <path-to-00001-of-00002.gguf>\n"
+            "  Tip: Launch Start-Qwen4.cmd (Windows) or ./start.sh (Linux) to download models via the Web Setup Wizard.\n\n");
         print_usage();
         return 1;
+    }
+    if (!user_disabled_dflash2 && draft_pack.empty()) {
+        draft_pack = find_auto_draft_pack(cfg.exe_dir);
+        if (!draft_pack.empty()) {
+            std::fprintf(stderr, "[qwen4-sm75] Auto-detected DFlash2 pack: %s\n", draft_pack.c_str());
+        }
     }
     if (!user_set_ple) {
         const std::string s1 = "-00001-of-00002.gguf";

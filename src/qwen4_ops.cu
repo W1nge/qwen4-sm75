@@ -1961,7 +1961,11 @@ __global__ void __launch_bounds__(256, 2) k_gdn_wy_prep(
 // Kernel 2 v2/V20: Dynamic 1-Wave GDN WY State Propagation (CB_PER_HEAD=2 -> 64 CTAs on 68-SM, CB_PER_HEAD=4 -> 128 CTAs on >=96-SM!)
 // S_f32 100% IN REGISTERS (s_reg[4/2][8]), uint4 16B coalesced loads, ZERO wy_Q/wy_K DRAM traffic!
 template <bool FP16_STATE, int CB_PER_HEAD = 2>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(256, (CB_PER_HEAD == 4) ? 2 : 1) k_gdn_wy_state_norm_quant(
+#else
 __global__ void __launch_bounds__(256) k_gdn_wy_state_norm_quant(
+#endif
     void* __restrict__ state_v,
     const float* __restrict__ qkv,
     const float* __restrict__ qkvz,

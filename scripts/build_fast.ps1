@@ -9,10 +9,50 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    $nvcc = "E:\strata-setup\cuda-portable\bin\nvcc.exe"
-    $cuobjdump = "E:\strata-setup\cuda-portable\bin\cuobjdump.exe"
-    if (-not (Test-Path $nvcc)) { $nvcc = "nvcc.exe" }
+    # Auto-detect CUDA (QWEN4_CUDA_HOME -> CUDA_PATH -> PATH -> portable fallback)
+    $nvcc = $null
+    $cuobjdump = $null
+    $cudaBins = @()
+    if ($env:QWEN4_CUDA_HOME) { $cudaBins += (Join-Path $env:QWEN4_CUDA_HOME "bin") }
+    if ($env:CUDA_PATH)       { $cudaBins += (Join-Path $env:CUDA_PATH "bin") }
+    $nvccCmd = Get-Command nvcc.exe -ErrorAction SilentlyContinue
+    if ($nvccCmd)             { $cudaBins += (Split-Path -Parent $nvccCmd.Source) }
+    $cudaBins += "E:\strata-setup\cuda-portable\bin"
+    foreach ($b in $cudaBins) {
+        if (-not $nvcc -and (Test-Path (Join-Path $b "nvcc.exe"))) {
+            $nvcc = Join-Path $b "nvcc.exe"
+            $cuobjdump = Join-Path $b "cuobjdump.exe"
+            break
+        }
+    }
+    if (-not $nvcc) { throw "nvcc.exe not found. Install CUDA Toolkit 12.4+ or set CUDA_PATH." }
     if (-not (Test-Path $cuobjdump)) { $cuobjdump = "cuobjdump.exe" }
+
+    # Auto-detect MSVC vcvars64.bat (QWEN4_VCVARS -> vswhere -> standard VS 2022/2019 -> portable fallback)
+    $vcvars = $env:QWEN4_VCVARS
+    if (-not ($vcvars -and (Test-Path $vcvars))) {
+        $vcvars = $null
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+            $vsInst = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($vsInst) {
+                $cand = Join-Path $vsInst "VC\Auxiliary\Build\vcvars64.bat"
+                if (Test-Path $cand) { $vcvars = $cand }
+            }
+        }
+    }
+    if (-not $vcvars) {
+        $vcCands = @(
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+        )
+        foreach ($c in $vcCands) { if (Test-Path $c) { $vcvars = $c; break } }
+    }
+    if (-not $vcvars) { throw "vcvars64.bat not found. Install Visual Studio BuildTools or set QWEN4_VCVARS." }
 
     # Detect CUDA version for dynamic Fatbin gencode generation
     $verOut = (& $nvcc --version 2>&1) -join "`n"
@@ -103,7 +143,7 @@ try {
             } else {
                 "-O3 -std=c++17 -Xcompiler /O2 -Xcompiler /arch:AVX2 -Xcompiler /utf-8 -c `"$s`" -o `"$o`""
             }
-            $cmdLine = "call C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && `"$nvcc`" $flags"
+            $cmdLine = "call `"$vcvars`" >nul && `"$nvcc`" $flags"
             $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "$cmdLine > `"$log`" 2>&1" -PassThru -NoNewWindow
             $null = $p.Handle
             $jobs += @{ Proc = $p; Src = $s; Log = $log; IsCu = $isCu }
@@ -149,7 +189,7 @@ try {
     $objArgs = ($objs | ForEach-Object { "`"$_`"" }) -join " "
     $linkLog = Join-Path $objDir "link.log"
     Write-Host "[build_fast] Linking $Out [$archDesc]..."
-    cmd /c "call C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && `"$nvcc`" $gencodeStr $objArgs -o `"$Out`"" > $linkLog 2>&1
+    cmd /c "call `"$vcvars`" >nul && `"$nvcc`" $gencodeStr $objArgs -o `"$Out`"" > $linkLog 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[build_fast] LINK FAILED:" -ForegroundColor Red
         Get-Content $linkLog -Tail 40
