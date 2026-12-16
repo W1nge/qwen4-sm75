@@ -4,8 +4,40 @@
 #include "cpu_moe.hpp"
 
 #include <immintrin.h>
+#ifdef _WIN32
 #include <intrin.h>
 #include <windows.h>
+#define Q4_FORCEINLINE __forceinline
+#define Q4_NOINLINE    __declspec(noinline)
+static inline void* q4_aligned_alloc(size_t n, size_t a) { return _aligned_malloc(n, a); }
+static inline void  q4_aligned_free(void* p) { _aligned_free(p); }
+static inline void  q4_rw_barrier() { _ReadWriteBarrier(); }
+#else
+#include <cpuid.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdlib.h>
+#define Q4_FORCEINLINE __attribute__((always_inline)) inline
+#define Q4_NOINLINE    __attribute__((noinline))
+static inline void* q4_aligned_alloc(size_t n, size_t a) {
+    void* p = nullptr;
+    return (posix_memalign(&p, a, n) == 0) ? p : nullptr;
+}
+static inline void  q4_aligned_free(void* p) { free(p); }
+static inline void  q4_rw_barrier() { asm volatile("" ::: "memory"); }
+#endif
+
+#if defined(_MSC_VER) || (defined(__AVXVNNI__) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)))
+#define Q4_HAS_AVXVNNI 1
+static Q4_FORCEINLINE __m256i q4_dpbusd_avx(__m256i acc, __m256i a, __m256i b) {
+    return _mm256_dpbusd_avx_epi32(acc, a, b);
+}
+#else
+#define Q4_HAS_AVXVNNI 0
+static Q4_FORCEINLINE __m256i q4_dpbusd_avx(__m256i acc, __m256i a, __m256i b) {
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), _mm256_set1_epi16(1)));
+}
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -24,11 +56,11 @@ alignas(32) static constexpr int8_t kIQ4NL_S8[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
-static __forceinline int32_t sum127_block32(const int8_t* x, bool use_vnni) {
+static Q4_FORCEINLINE int32_t sum127_block32(const int8_t* x, bool use_vnni) {
     __m256i x8 = _mm256_load_si256(reinterpret_cast<const __m256i*>(x));
     __m256i d32;
     if (use_vnni) {
-        d32 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(127), x8);
+        d32 = q4_dpbusd_avx(_mm256_setzero_si256(), _mm256_set1_epi8(127), x8);
     } else {
         __m256i p16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), x8);
         d32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(127));
@@ -40,7 +72,7 @@ static __forceinline int32_t sum127_block32(const int8_t* x, bool use_vnni) {
 }
 
 // Full 256-bit lane-parallel 4-row horizontal sum -> ONLY 1 cross-lane vextracti128 instead of 4!
-static __forceinline __m128i hsum4_256(__m256i a0, __m256i a1, __m256i a2, __m256i a3) {
+static Q4_FORCEINLINE __m128i hsum4_256(__m256i a0, __m256i a1, __m256i a2, __m256i a3) {
     __m256i p01 = _mm256_add_epi32(_mm256_unpacklo_epi32(a0, a1), _mm256_unpackhi_epi32(a0, a1));
     __m256i p23 = _mm256_add_epi32(_mm256_unpacklo_epi32(a2, a3), _mm256_unpackhi_epi32(a2, a3));
     __m256i h   = _mm256_add_epi32(_mm256_unpacklo_epi64(p01, p23), _mm256_unpackhi_epi64(p01, p23));
@@ -49,7 +81,7 @@ static __forceinline __m128i hsum4_256(__m256i a0, __m256i a1, __m256i a2, __m25
 
 // Dedicated ultra-lean m=1 IQ4_XS GU kernel (zero spills, 1x cross-lane op, tiny I-cache footprint!)
 template <bool USE_VNNI>
-static __declspec(noinline) void eval_gu_tile4_m1(const CpuGuTile4& __restrict T,
+static Q4_NOINLINE void eval_gu_tile4_m1(const CpuGuTile4& __restrict T,
                                                   const int8_t* __restrict xp,
                                                   const float* __restrict xdp,
                                                   const int32_t* __restrict sp,
@@ -89,10 +121,10 @@ static __declspec(noinline) void eval_gu_tile4_m1(const CpuGuTile4& __restrict T
 
             __m256i d0, d1, d2, d3;
             if constexpr (USE_VNNI) {
-                d0 = _mm256_dpbusd_avx_epi32(z, w0, x8);
-                d1 = _mm256_dpbusd_avx_epi32(z, w1, x8);
-                d2 = _mm256_dpbusd_avx_epi32(z, w2, x8);
-                d3 = _mm256_dpbusd_avx_epi32(z, w3, x8);
+                d0 = q4_dpbusd_avx(z, w0, x8);
+                d1 = q4_dpbusd_avx(z, w1, x8);
+                d2 = q4_dpbusd_avx(z, w2, x8);
+                d3 = q4_dpbusd_avx(z, w3, x8);
             } else {
                 d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x8, w0)), ones16);
                 d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x8, w1)), ones16);
@@ -109,7 +141,7 @@ static __declspec(noinline) void eval_gu_tile4_m1(const CpuGuTile4& __restrict T
 
 // Multi-token (m = 2..16) IQ4_XS GU kernel: unpacks w0..w3 ONCE across ALL m tokens (L1-resident acc!)
 template <bool USE_VNNI>
-static __declspec(noinline) void eval_gu_tile4_multi(const CpuGuTile4& __restrict T,
+static Q4_NOINLINE void eval_gu_tile4_multi(const CpuGuTile4& __restrict T,
                                                      const int8_t* const* __restrict x_ptrs,
                                                      const float* const* __restrict xd_ptrs,
                                                      const int32_t* const* __restrict s127_ptrs,
@@ -146,10 +178,10 @@ static __declspec(noinline) void eval_gu_tile4_multi(const CpuGuTile4& __restric
                 __m256i x8 = _mm256_load_si256(reinterpret_cast<const __m256i*>(x_ptrs[t] + off));
                 __m256i d0, d1, d2, d3;
                 if constexpr (USE_VNNI) {
-                    d0 = _mm256_dpbusd_avx_epi32(z, w0, x8);
-                    d1 = _mm256_dpbusd_avx_epi32(z, w1, x8);
-                    d2 = _mm256_dpbusd_avx_epi32(z, w2, x8);
-                    d3 = _mm256_dpbusd_avx_epi32(z, w3, x8);
+                    d0 = q4_dpbusd_avx(z, w0, x8);
+                    d1 = q4_dpbusd_avx(z, w1, x8);
+                    d2 = q4_dpbusd_avx(z, w2, x8);
+                    d3 = q4_dpbusd_avx(z, w3, x8);
                 } else {
                     d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x8, w0)), ones16);
                     d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x8, w1)), ones16);
@@ -167,7 +199,7 @@ static __declspec(noinline) void eval_gu_tile4_multi(const CpuGuTile4& __restric
 
 // Dedicated ultra-lean m=1 Q4_K DN kernel (zero spills, 1x cross-lane op!)
 template <bool USE_VNNI>
-static __declspec(noinline) void eval_dn_range_m1(const CpuDnTile4* __restrict dn_exp,
+static Q4_NOINLINE void eval_dn_range_m1(const CpuDnTile4* __restrict dn_exp,
                                                   const CpuDnBlk* __restrict xb,
                                                   float* __restrict y_out,
                                                   int t4_start, int t4_end) {
@@ -209,10 +241,10 @@ static __declspec(noinline) void eval_dn_range_m1(const CpuDnTile4* __restrict d
                 __m256i x8 = _mm256_load_si256(reinterpret_cast<const __m256i*>(b.q));
                 __m256i d0, d1, d2, d3;
                 if constexpr (USE_VNNI) {
-                    d0 = _mm256_dpbusd_avx_epi32(z, q0, x8);
-                    d1 = _mm256_dpbusd_avx_epi32(z, q1, x8);
-                    d2 = _mm256_dpbusd_avx_epi32(z, q2, x8);
-                    d3 = _mm256_dpbusd_avx_epi32(z, q3, x8);
+                    d0 = q4_dpbusd_avx(z, q0, x8);
+                    d1 = q4_dpbusd_avx(z, q1, x8);
+                    d2 = q4_dpbusd_avx(z, q2, x8);
+                    d3 = q4_dpbusd_avx(z, q3, x8);
                 } else {
                     d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q0, x8), ones16);
                     d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1, x8), ones16);
@@ -230,7 +262,7 @@ static __declspec(noinline) void eval_dn_range_m1(const CpuDnTile4* __restrict d
 
 // Multi-token (m = 2..16) Q4_K DN kernel: unpacks q0..q3 ONCE across ALL m tokens!
 template <bool USE_VNNI>
-static __declspec(noinline) void eval_dn_range_multi(const CpuDnTile4* __restrict dn_exp,
+static Q4_NOINLINE void eval_dn_range_multi(const CpuDnTile4* __restrict dn_exp,
                                                      const CpuDnBlk* const* __restrict xb_ptrs,
                                                      float* const* __restrict y_ptrs,
                                                      int m, int t4_start, int t4_end) {
@@ -272,10 +304,10 @@ static __declspec(noinline) void eval_dn_range_multi(const CpuDnTile4* __restric
                     __m256i x8 = _mm256_load_si256(reinterpret_cast<const __m256i*>(b.q));
                     __m256i d0, d1, d2, d3;
                     if constexpr (USE_VNNI) {
-                        d0 = _mm256_dpbusd_avx_epi32(z, q0, x8);
-                        d1 = _mm256_dpbusd_avx_epi32(z, q1, x8);
-                        d2 = _mm256_dpbusd_avx_epi32(z, q2, x8);
-                        d3 = _mm256_dpbusd_avx_epi32(z, q3, x8);
+                        d0 = q4_dpbusd_avx(z, q0, x8);
+                        d1 = q4_dpbusd_avx(z, q1, x8);
+                        d2 = q4_dpbusd_avx(z, q2, x8);
+                        d3 = q4_dpbusd_avx(z, q3, x8);
                     } else {
                         d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q0, x8), ones16);
                         d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1, x8), ones16);
@@ -294,7 +326,7 @@ static __declspec(noinline) void eval_dn_range_multi(const CpuDnTile4* __restric
 }
 
 // Exact SwiGLU + AVX2-vectorized Q8_1 quantization into 1 cache-line-isolated CpuDnBlk!
-static __forceinline void swiglu_quant32(const float g[32], const float u[32], CpuDnBlk& out) {
+static Q4_FORCEINLINE void swiglu_quant32(const float g[32], const float u[32], CpuDnBlk& out) {
     alignas(32) float v[32];
     for (int k = 0; k < 32; ++k) {
         v[k] = (g[k] / (1.0f + std::exp(-g[k]))) * u[k];
@@ -369,8 +401,8 @@ void CpuColdMoeEngine::destroy() {
                          (unsigned long long)stat_pf_reqs_, stat_pf_ns_ * 1e-6, (stat_pf_ns_ * 1e-6) / std::max<uint64_t>(1, stat_pf_reqs_));
         }
     }
-    if (gu_tiles_) { _aligned_free(gu_tiles_); gu_tiles_ = nullptr; }
-    if (dn_tiles_) { _aligned_free(dn_tiles_); dn_tiles_ = nullptr; }
+    if (gu_tiles_) { q4_aligned_free(gu_tiles_); gu_tiles_ = nullptr; }
+    if (dn_tiles_) { q4_aligned_free(dn_tiles_); dn_tiles_ = nullptr; }
     mb_ = nullptr;
     n_cold_tot_ = 0;
     ram_bytes_ = 0;
@@ -381,13 +413,24 @@ bool CpuColdMoeEngine::init(CpuMoeMailbox* h_mailbox, const std::vector<uint8_t>
     mb_ = h_mailbox;
     last_seq_ = 0;
 
+#if Q4_HAS_AVXVNNI
+#ifdef _MSC_VER
     int ci[4] = {};
     __cpuidex(ci, 7, 1);
     has_vnni_ = ((ci[0] & (1 << 4)) != 0);
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) has_vnni_ = ((eax & (1u << 4)) != 0);
+    else has_vnni_ = false;
+#endif
+#else
+    has_vnni_ = false;
+#endif
 
     // Discover physical P-cores (8P for zero-straggler decode) + up to 8 E-cores (for 16C compute-bound prefill!)
     pcore_masks_.clear();
     ecore_masks_.clear();
+#ifdef _WIN32
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     std::vector<uint8_t> buf(len);
@@ -417,6 +460,13 @@ bool CpuColdMoeEngine::init(CpuMoeMailbox* h_mailbox, const std::vector<uint8_t>
         if (cap == 0) pcore_masks_.push_back(1ULL);
         else pcore_masks_.assign(allcores.begin(), allcores.begin() + cap);
     }
+#else
+    unsigned int hc = std::max(1u, std::thread::hardware_concurrency());
+    unsigned int np = std::min(8u, hc);
+    for (unsigned int c = 0; c < np; ++c) pcore_masks_.push_back((uint64_t)c);
+    unsigned int ne = (hc > np + 2) ? std::min(8u, hc - np - 2) : 0u;
+    for (unsigned int c = 0; c < ne; ++c) ecore_masks_.push_back((uint64_t)(np + c));
+#endif
     n_threads_ = (int)pcore_masks_.size();
     n_ecores_  = (int)ecore_masks_.size();
 
@@ -434,8 +484,8 @@ bool CpuColdMoeEngine::init(CpuMoeMailbox* h_mailbox, const std::vector<uint8_t>
 
     const size_t gu_bytes = (size_t)n_cold_tot_ * kGuTilesPerExp * sizeof(CpuGuTile4);
     const size_t dn_bytes = (size_t)n_cold_tot_ * kDnTilesPerExp * sizeof(CpuDnTile4);
-    gu_tiles_ = reinterpret_cast<CpuGuTile4*>(_aligned_malloc(gu_bytes, 64));
-    dn_tiles_ = reinterpret_cast<CpuDnTile4*>(_aligned_malloc(dn_bytes, 64));
+    gu_tiles_ = reinterpret_cast<CpuGuTile4*>(q4_aligned_alloc(gu_bytes, 64));
+    dn_tiles_ = reinterpret_cast<CpuDnTile4*>(q4_aligned_alloc(dn_bytes, 64));
     if (!gu_tiles_ || !dn_tiles_) {
         err = "Failed allocating CPU AVX-VNNI cold expert slabs";
         destroy();
@@ -850,8 +900,13 @@ void CpuColdMoeEngine::process_mailbox_request() {
 }
 
 void CpuColdMoeEngine::pcore_worker_loop(int ti) {
+#ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)pcore_masks_[ti]);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#else
+    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET((int)pcore_masks_[ti], &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+#endif
     threads_ready_.fetch_add(1, std::memory_order_release);
 
     uint32_t my_gen = 0;
@@ -903,8 +958,13 @@ void CpuColdMoeEngine::pcore_worker_loop(int ti) {
 }
 
 void CpuColdMoeEngine::ecore_worker_loop(int ei) {
+#ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)ecore_masks_[ei]);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#else
+    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET((int)ecore_masks_[ei], &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+#endif
     threads_ready_.fetch_add(1, std::memory_order_release);
 
     uint32_t my_gen = 0;
@@ -941,8 +1001,13 @@ void CpuColdMoeEngine::ecore_worker_loop(int ei) {
 }
 
 void CpuColdMoeEngine::coordinator_loop() {
+#ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)pcore_masks_[0]);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#else
+    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET((int)pcore_masks_[0], &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+#endif
     threads_ready_.fetch_add(1, std::memory_order_release);
     auto last_act = std::chrono::steady_clock::now();
     uint32_t idle_spins = 0;
@@ -959,7 +1024,7 @@ void CpuColdMoeEngine::coordinator_loop() {
         }
 
         const uint32_t seq = mb_->req_seq;
-        _ReadWriteBarrier();
+        q4_rw_barrier();
         if (seq != last_seq_) {
             _mm_lfence();
             last_seq_ = seq;
@@ -970,7 +1035,7 @@ void CpuColdMoeEngine::coordinator_loop() {
             stat_cpu_ns_ += dt;
             if (nt_req >= 16) { stat_pf_reqs_++; stat_pf_ns_ += dt; }
             _mm_sfence();
-            _ReadWriteBarrier();
+            q4_rw_barrier();
             mb_->ack_seq = seq;
             _mm_sfence();
             last_act = std::chrono::steady_clock::now();

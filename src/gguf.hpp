@@ -77,7 +77,11 @@ public:
 
 private:
     std::string path_;
+#ifdef _WIN32
     void* win_handle_ = nullptr; // HANDLE
+#else
+    int posix_fd_ = -1;
+#endif
     uint64_t file_size_ = 0;
     uint64_t data_offset_ = 0;
     std::vector<GgufTensor> tensors_;

@@ -51,10 +51,15 @@ private:
     size_t row_bytes_ = 72; // (128 / 32) * 18
     size_t table_bytes_ = 0;
 
-    // Either full VirtualAlloc RAM buffer OR memory-mapped view
+    // Either full VirtualAlloc/mmap RAM buffer OR memory-mapped view
     uint8_t* ram_buf_ = nullptr;
+#ifdef _WIN32
     void* win_file_ = nullptr;
     void* win_map_ = nullptr;
+#else
+    int posix_fd_ = -1;
+    size_t map_size_ = 0;
+#endif
     const uint8_t* map_base_ = nullptr;
     const uint8_t* data_ptr_ = nullptr; // points to start of tensor data in RAM or mmap
 

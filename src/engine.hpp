@@ -41,7 +41,7 @@ struct EngineConfig {
     float moe_drop_w = 0.0f;  // optional per-token min normalized weight cutoff for ranks 4..top_k-1 (0=off)
     bool use_graphs = true;
     int max_spec_T = 8;       // captured verify widths 1..max_spec_T (up to 16)
-    int prefill_chunk = 816; // Odyssey Canto III: 68-SM 1-Wave Exact-T24 816t (34x24 -> 68 QSA NW=12 CTAs = 1.000 wave, -53 MiB slab!)
+    int prefill_chunk = 0;   // 0=auto: 816 on 68-SM TU102 (1.000 wave), 1296 on 108-SM GA100/A100 (1.000 wave)!
     int coop_hc_mode = 5;     // Odyssey Canto I: 0=off, 1=v1 T1..3, 2=v1 T1..16, 3=v1 T4..16, 5=v2-512t T1..3 + L1-cached T>=4 (optimal!)
     int commit_mode = 2;      // v7 Pillar 3c: 0=async s_sh_, 1=high/low priority streams, 2=serial on s_ (fastest!)
     int kv_qmode = 0;         // v7 Pillar 4: QSA KV cache format: 0=FP16 (lossless), 1=Q8_0 (-47%), 2=Q4_0 asym (-69%)
@@ -259,8 +259,8 @@ private:
     static constexpr int QSA_ROT = 64;
     static constexpr float ROPE_THETA = 10000000.0f;
     static constexpr int MAX_T = 16;
-    static constexpr int PREFILL_T = 1088;     // v13: 68 SMs x 16 = 1088 (default chunk 816 = exact 1.000 NW=12 QSA wave!)
-    static constexpr int PREFILL_SUB_T = 816;  // v15 Canto VIII: Single-pass 816t GDN & PLE (2x less GDN weight reads, -120 launches!)
+    static constexpr int PREFILL_T = 1536;     // Supports 816 (68-SM TU102), 1296 (108-SM GA100 A100/PG199), 1536 (128-SM AD102)!
+    static constexpr int PREFILL_SUB_T = 1296; // Single-pass GDN & PLE up to 1296t (A100 1.000 wave, 2080 Ti caps at 816t!)
 
     EngineConfig cfg_;
     PleRamTable ple_ram_;

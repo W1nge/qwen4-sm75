@@ -1502,9 +1502,11 @@ static bool run_generation(
 static void print_usage() {
     std::fprintf(stderr,
         "Usage: qwen4-sm75 [options]\n"
-        "  --trunk <path>        trunk40.gguf path\n"
-        "  --ple <path>          PLE IQ4_NL gguf path\n"
+        "  --gguf <path>         standard Unsloth/llama.cpp Qwen4 GGUF (auto-detects -00002-of-00002.gguf PLE shard!)\n"
+        "  --trunk <path>        trunk40.gguf or standard shard-1 GGUF path\n"
+        "  --ple <path>          PLE IQ4_NL gguf path ('none' to disable)\n"
         "  --draft-pack <path>   DFlash2 DF2P pack path\n"
+        "  --no-dflash2          disable DFlash2 draft model\n"
         "  --draft <mode>        none | dflash2 | cursor | hybrid (default: hybrid)\n"
         "  --draft-cap <4|8>     DFlash2 verify width cap (default: 8)\n"
         "  --cursor-cap <8|16>   Suffix/Edit cursor verify width cap (default: 16)\n"
@@ -1553,7 +1555,7 @@ static void print_usage() {
         "  --w4a8                legacy extreme W4A8 dense quantization\n"
         "  --no-graphs           disable CUDA graphs\n"
         "  --no-pf128            disable v7 Pillar 1 T=128 TC prefill (use T=16 fallback)\n"
-        "  --prefill-chunk <int> v7 Pillar 1 prefill chunk size (16..128, default 128)\n"
+        "  --prefill-chunk <int> prefill chunk size (0=auto: 816 on 68-SM, 1296 on 108-SM A100, 1536 on 128-SM)\n"
         "  --no-ple-ram          use mmap instead of full RAM for PLE\n"
         "  --prompt-ids <csv>    comma-separated prompt token IDs\n"
         "  --eos-ids <csv>       comma-separated EOS token IDs (optional)\n"
@@ -1566,9 +1568,14 @@ static void print_usage() {
 
 int main(int argc, char** argv) {
     EngineConfig cfg;
+#ifdef _WIN32
     cfg.trunk_gguf = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\converted\trunk40.gguf)";
     cfg.ple_gguf   = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase2-ud-iq4xs\models\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf)";
     std::string draft_pack = R"(C:\Users\Winge\Documents\Strata-Extreme-Optimization\phase3-dflash2-sm75\draft\qwen4-dflash2-q4-selector.pack)";
+#else
+    std::string draft_pack;
+#endif
+    bool user_set_ple = false;
 
     DraftMode draft_mode = DraftMode::HYBRID;
     int draft_cap = 8;
@@ -1599,9 +1606,14 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--trunk" && i + 1 < argc) cfg.trunk_gguf = argv[++i];
-        else if (a == "--ple" && i + 1 < argc) cfg.ple_gguf = argv[++i];
+        if ((a == "--trunk" || a == "--gguf" || a == "--model") && i + 1 < argc) cfg.trunk_gguf = argv[++i];
+        else if (a == "--ple" && i + 1 < argc) {
+            std::string v = argv[++i];
+            cfg.ple_gguf = (v == "none" || v == "off" || v == "-") ? std::string() : v;
+            user_set_ple = true;
+        }
         else if (a == "--draft-pack" && i + 1 < argc) draft_pack = argv[++i];
+        else if (a == "--no-dflash2") draft_pack.clear();
         else if (a == "--draft" && i + 1 < argc) draft_mode = parse_draft_mode(argv[++i]);
         else if (a == "--draft-cap" && i + 1 < argc) draft_cap = std::atoi(argv[++i]);
         else if (a == "--cursor-cap" && i + 1 < argc) cursor_cap = std::atoi(argv[++i]);
@@ -1764,6 +1776,24 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_ids = parse_csv_ids(argv[++i]);
         else if (a == "--eos-ids" && i + 1 < argc) eos_ids = parse_csv_ids(argv[++i]);
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+    }
+
+    if (cfg.trunk_gguf.empty()) {
+        std::fprintf(stderr, "ERROR: no model specified. Pass --gguf <Qwen4-35B-A3B-...-00001-of-00002.gguf> (or --trunk <path>).\n");
+        print_usage();
+        return 1;
+    }
+    if (!user_set_ple) {
+        const std::string s1 = "-00001-of-00002.gguf";
+        const size_t pos1 = cfg.trunk_gguf.rfind(s1);
+        if (pos1 != std::string::npos && pos1 + s1.size() == cfg.trunk_gguf.size()) {
+            std::string cand_ple = cfg.trunk_gguf.substr(0, pos1) + "-00002-of-00002.gguf";
+            std::ifstream fple(cand_ple, std::ios::binary);
+            if (fple.good()) {
+                cfg.ple_gguf = cand_ple;
+                std::fprintf(stderr, "[qwen4-sm75] Auto-detected PLE shard: %s\n", cfg.ple_gguf.c_str());
+            }
+        }
     }
 
     // v11 Pillar 0: Unified 32 GiB Host-RAM + 22 GiB VRAM Coordinator
@@ -2050,7 +2080,7 @@ int main(int argc, char** argv) {
     }
 
     if (profile_pf_pos >= 0) {
-        eng.profile_prefill(cfg.prefill_chunk, profile_pf_pos);
+        eng.profile_prefill(eng.config().prefill_chunk, profile_pf_pos);
         return 0;
     }
 

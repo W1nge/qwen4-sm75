@@ -1,0 +1,1690 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>qwen4-sm75 监视台</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #F5F6F4;
+      --surface: #FFFFFF;
+      --surface-subtle: #ECEEEB;
+      --ink: #11151B;
+      --ink-muted: #525B67;
+      --line: #DCE0E5;
+      --accent: #1456D9;
+      --accent-ink: #FFFFFF;
+      --accent-soft: rgba(20, 86, 217, 0.09);
+      --ok: #0C7E4B;
+      --warn: #A8570A;
+      --err: #C42525;
+
+      --font-sans: 'Inter', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+
+      --text-h2: 1.125rem;
+      --text-body: 0.9375rem;
+      --text-sm: 0.8125rem;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg: #0D1014;
+      --surface: #141920;
+      --surface-subtle: #1B222C;
+      --ink: #EAEEF3;
+      --ink-muted: #93A0AE;
+      --line: #252E3A;
+      --accent: #4C8BF5;
+      --accent-ink: #0B0F14;
+      --accent-soft: rgba(76, 139, 245, 0.14);
+      --ok: #26B573;
+      --warn: #E59B38;
+      --err: #EF5B5B;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+    }
+
+    .tnum { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); }
+
+    /* Top Header: single compact architectural bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-inner {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 58px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      min-width: 0;
+    }
+    .wordmark {
+      font-size: 1.1875rem;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    .brand-hw {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Connected Segmented Navigation (non-button rail) */
+    .seg-rail {
+      display: inline-flex;
+      align-items: center;
+      background: var(--surface-subtle);
+      padding: 3px;
+      border-radius: 8px;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .seg-tab {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      padding: 6px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 160ms var(--ease), background-color 160ms var(--ease);
+    }
+    .seg-tab:hover { color: var(--ink); }
+    .seg-tab[aria-selected="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+    .status-readout {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    .status-readout[data-state="ready"],
+    .status-readout[data-state="demo"] { color: var(--ok); }
+    .status-readout[data-state="generating"] { color: var(--accent); }
+    .status-readout[data-state="loading"] { color: var(--warn); }
+    .status-readout[data-state="error"] { color: var(--err); }
+
+    .text-action {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      padding: 4px 2px;
+      cursor: pointer;
+      transition: color 160ms var(--ease);
+    }
+    .text-action:hover { color: var(--ink); }
+
+    /* Main Sheet */
+    .main {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 24px 48px;
+    }
+
+    .view { display: none; }
+    .view.active { display: block; }
+
+    /* Startup progress banner (only visible while loading or error) */
+    .boot-bar {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 18px 20px;
+      margin-bottom: 24px;
+    }
+    .boot-bar.visible { display: block; }
+    .boot-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .boot-title {
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .boot-step {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .meter-track {
+      width: 100%;
+      height: 5px;
+      background: var(--surface-subtle);
+      border-radius: 99px;
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 99px;
+      transition: width 220ms var(--ease), background-color 220ms var(--ease);
+    }
+    .boot-detail {
+      margin-top: 8px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Primary 4-column Instrument Strip (flat architectural grid, no nested boxes) */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .kpi-cell {
+      padding: 20px 22px;
+      border-right: 1px solid var(--line);
+      min-width: 0;
+    }
+    .kpi-cell:last-child { border-right: 0; }
+    .kpi-label {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      font-weight: 500;
+      margin-bottom: 8px;
+    }
+    .kpi-value {
+      font-size: clamp(1.75rem, 2.5vw, 2.15rem);
+      font-weight: 600;
+      letter-spacing: -0.035em;
+      line-height: 1.1;
+      color: var(--ink);
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .kpi-unit {
+      font-size: var(--text-sm);
+      font-weight: 500;
+      letter-spacing: 0;
+      color: var(--ink-muted);
+    }
+    .kpi-sub {
+      margin-top: 10px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kpi-meter {
+      margin-top: 10px;
+      height: 4px;
+      background: var(--surface-subtle);
+      border-radius: 99px;
+      overflow: hidden;
+    }
+    .kpi-meter-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 220ms var(--ease);
+    }
+
+    /* Asymmetric 7:5 Workspace Split */
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      gap: 24px;
+      margin-top: 24px;
+      align-items: start;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 22px 24px;
+      min-width: 0;
+    }
+    .panel-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    h2 {
+      margin: 0;
+      font-size: var(--text-h2);
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .panel-meta {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    /* Oscilloscope Canvas */
+    .chart-wrap {
+      position: relative;
+      width: 100%;
+      height: 228px;
+    }
+    #waveCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: crosshair;
+    }
+    .chart-tip {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: var(--text-sm);
+      color: var(--ink);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 140ms var(--ease);
+    }
+    .chart-tip.show { opacity: 1; }
+
+    /* Draft vs Verify Ratio Bar */
+    .ratio-block {
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--line);
+    }
+    .ratio-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 4px 12px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      margin-bottom: 8px;
+    }
+    .ratio-head > span,
+    .ratio-head > strong {
+      white-space: nowrap;
+    }
+    .ratio-head strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .ratio-track {
+      display: flex;
+      width: 100%;
+      height: 8px;
+      background: var(--surface-subtle);
+      border-radius: 4px;
+      overflow: hidden;
+      gap: 2px;
+    }
+    .ratio-draft {
+      background: var(--ok);
+      height: 100%;
+      transition: width 220ms var(--ease);
+    }
+    .ratio-verify {
+      background: var(--accent);
+      height: 100%;
+      transition: width 220ms var(--ease);
+    }
+
+    /* Clean Hardware Spec Key-Value List */
+    .spec-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .spec-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 16px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--line);
+      font-size: var(--text-sm);
+    }
+    .spec-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .spec-row:first-child { padding-top: 0; }
+    .spec-key { color: var(--ink-muted); flex-shrink: 0; }
+    .spec-val {
+      color: var(--ink);
+      font-weight: 500;
+      text-align: right;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* History Table */
+    .table-section { margin-top: 24px; }
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--text-sm);
+    }
+    th {
+      text-align: left;
+      font-weight: 500;
+      color: var(--ink-muted);
+      padding: 0 12px 12px 0;
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+    th.num, td.num { text-align: right; padding-right: 0; padding-left: 14px; }
+    td {
+      padding: 12px 12px 12px 0;
+      border-bottom: 1px solid var(--line);
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr { transition: background-color 140ms var(--ease); }
+    tbody tr:hover { background: var(--surface-subtle); }
+    .speed-strong { font-weight: 600; color: var(--accent); }
+    .empty-row {
+      text-align: center;
+      color: var(--ink-muted);
+      padding: 28px 0;
+    }
+
+    /* Raw Logs Drawer */
+    .logs-details {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+    }
+    .logs-details summary {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      cursor: pointer;
+      font-weight: 500;
+      list-style: none;
+    }
+    .logs-details summary::-webkit-details-marker { display: none; }
+    .logs-pre {
+      margin: 12px 0 0;
+      padding: 14px 16px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      line-height: 1.5;
+      color: var(--ink-muted);
+      max-height: 220px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Playground View */
+    .chat-layout {
+      max-width: 980px;
+      margin: 0 auto;
+    }
+    .chat-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 14px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 18px;
+    }
+    .control-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 14px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .control-group label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .control-select {
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+    }
+    .adv-params {
+      margin-top: -8px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    .adv-params summary {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      cursor: pointer;
+      user-select: none;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .adv-params summary::-webkit-details-marker { display: none; }
+    .adv-params summary:hover { color: var(--ink); }
+    .adv-body {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .param-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px 16px;
+    }
+    .param-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .param-input {
+      width: 100%;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 6px 10px;
+      outline: none;
+      transition: border-color 140ms var(--ease);
+    }
+    .param-input:focus { border-color: var(--accent); }
+    .sys-prompt-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .sys-prompt-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+    .sys-prompt-row textarea {
+      width: 100%;
+      resize: vertical;
+      min-height: 54px;
+      max-height: 160px;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      line-height: 1.5;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 8px 10px;
+      outline: none;
+      transition: border-color 140ms var(--ease);
+    }
+    .sys-prompt-row textarea:focus { border-color: var(--accent); }
+    .btn-secondary {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      padding: 9px 14px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 160ms var(--ease), color 160ms var(--ease);
+    }
+    .btn-secondary:hover { border-color: var(--err); color: var(--err); }
+    .btn-secondary[hidden] { display: none; }
+    .chat-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      min-height: 300px;
+      margin-bottom: 20px;
+    }
+    .chat-empty {
+      padding: 48px 16px;
+      text-align: center;
+      color: var(--ink-muted);
+      font-size: var(--text-body);
+    }
+    .msg {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .msg-role {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+    .msg-body {
+      font-size: var(--text-body);
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-width: 68ch;
+    }
+    .msg-user .msg-body {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px 16px;
+      align-self: flex-start;
+    }
+    .think-box {
+      border-left: 2px solid var(--line);
+      padding-left: 14px;
+      margin: 2px 0 6px;
+      max-width: 68ch;
+    }
+    .think-box summary {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      cursor: pointer;
+      font-weight: 500;
+    }
+    .think-content {
+      margin-top: 6px;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg-metrics {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      margin-top: 4px;
+    }
+    .composer {
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .composer textarea {
+      flex: 1;
+      border: 0;
+      outline: none;
+      resize: none;
+      background: transparent;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      line-height: 1.5;
+      min-height: 44px;
+      max-height: 180px;
+    }
+    .btn-primary {
+      appearance: none;
+      border: 0;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      padding: 9px 18px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+    }
+    .btn-primary:hover { opacity: 0.9; }
+    .btn-primary:active { transform: translateY(1px); }
+    .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* API Guide View */
+    .guide-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 24px;
+    }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 10px;
+    }
+    .code-block {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      line-height: 1.55;
+      color: var(--ink);
+      overflow-x: auto;
+    }
+
+    @media (max-width: 960px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-cell:nth-child(2) { border-right: 0; }
+      .kpi-cell:nth-child(1), .kpi-cell:nth-child(2) { border-bottom: 1px solid var(--line); }
+      .workspace-grid { grid-template-columns: 1fr; }
+      .guide-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 640px) {
+      .topbar-inner {
+        padding: 10px 16px;
+        height: auto;
+        flex-wrap: wrap;
+        row-gap: 10px;
+      }
+      .brand-hw { display: none; }
+      .seg-rail { order: 3; width: 100%; justify-content: space-between; }
+      .seg-tab { flex: 1; text-align: center; padding: 6px 8px; }
+      .main { padding: 16px 16px 36px; }
+      .kpi-cell { padding: 16px; }
+      .kpi-sub { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.4; }
+      .panel { padding: 18px 16px; }
+      .param-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="wordmark">qwen4-sm75</span>
+        <span id="hwLabel" class="brand-hw">正在检测设备...</span>
+      </div>
+
+      <nav class="seg-rail" role="tablist" aria-label="视图切换">
+        <button class="seg-tab" role="tab" data-view="monitor" aria-selected="true">监视台</button>
+        <button class="seg-tab" role="tab" data-view="chat" aria-selected="false">对话测试</button>
+        <button class="seg-tab" role="tab" data-view="api" aria-selected="false">接入指南</button>
+      </nav>
+
+      <div class="top-actions">
+        <span id="stateText" class="status-readout" data-state="loading">连接中</span>
+        <button id="themeBtn" class="text-action" type="button">深色</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- Loading / Error Status Bar -->
+    <section id="bootBar" class="boot-bar" aria-live="polite">
+      <div class="boot-head">
+        <span id="bootTitle" class="boot-title">正在加载引擎</span>
+        <span id="bootStep" class="boot-step tnum">0 / 5</span>
+      </div>
+      <div class="meter-track"><div id="bootFill" class="meter-fill"></div></div>
+      <div id="bootDetail" class="boot-detail">等待引擎输出启动日志...</div>
+    </section>
+
+    <!-- VIEW 1: Live Monitor -->
+    <section id="view-monitor" class="view active">
+      <div class="kpi-grid">
+        <div class="kpi-cell">
+          <div class="kpi-label">生成吞吐</div>
+          <div class="kpi-value tnum">
+            <span id="kpiTokS">0.0</span>
+            <span class="kpi-unit">tok/s</span>
+          </div>
+          <div id="kpiTokSub" class="kpi-sub tnum">等待首条推理请求</div>
+        </div>
+
+        <div class="kpi-cell">
+          <div class="kpi-label">推测接受率</div>
+          <div class="kpi-value tnum">
+            <span id="kpiAcc">0.00</span>
+            <span class="kpi-unit">tok/轮</span>
+          </div>
+          <div id="kpiAccSub" class="kpi-sub tnum">Draft / Verify 延迟待采集</div>
+        </div>
+
+        <div class="kpi-cell">
+          <div class="kpi-label">显存占用</div>
+          <div class="kpi-value tnum">
+            <span id="kpiVram">0.0</span>
+            <span id="kpiVramUnit" class="kpi-unit">/ 0 GiB</span>
+          </div>
+          <div class="kpi-meter"><div id="vramBar" class="kpi-meter-fill"></div></div>
+          <div id="kpiGpuSub" class="kpi-sub tnum">等待 GPU 遥测</div>
+        </div>
+
+        <div class="kpi-cell">
+          <div class="kpi-label">上下文窗口</div>
+          <div class="kpi-value tnum">
+            <span id="kpiCtx">0K</span>
+            <span id="kpiKvTag" class="kpi-unit">KV</span>
+          </div>
+          <div id="kpiCtxSub" class="kpi-sub tnum">CUDA Graph 待捕获</div>
+        </div>
+      </div>
+
+      <div class="workspace-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>实时吞吐波形</h2>
+            <span id="waveMeta" class="panel-meta tnum">峰值 0.0 tok/s</span>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="waveCanvas"></canvas>
+            <div id="waveTip" class="chart-tip tnum"></div>
+          </div>
+          <div class="ratio-block">
+            <div class="ratio-head">
+              <span>推测解码单轮耗时拆解</span>
+              <strong id="ratioText" class="tnum">Draft 0.00 ms / Verify 0.00 ms</strong>
+            </div>
+            <div class="ratio-track">
+              <div id="ratioDraft" class="ratio-draft" style="width: 10%"></div>
+              <div id="ratioVerify" class="ratio-verify" style="width: 90%"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>引擎运行状态</h2>
+            <button id="copyApiInline" class="text-action" type="button">复制 API 地址</button>
+          </div>
+          <ul class="spec-list">
+            <li class="spec-row"><span class="spec-key">计算设备</span><span id="specGpu" class="spec-val">检测中</span></li>
+            <li class="spec-row"><span class="spec-key">权重精度</span><span id="specMode" class="spec-val">Lossless-UD-IQ4_XS</span></li>
+            <li class="spec-row"><span class="spec-key">权重 / PLE 内存</span><span id="specMem" class="spec-val tnum">-</span></li>
+            <li class="spec-row"><span class="spec-key">注意力与稀疏</span><span id="specSparse" class="spec-val">-</span></li>
+            <li class="spec-row"><span class="spec-key">DFlash2 草稿</span><span id="specDf2" class="spec-val">-</span></li>
+            <li class="spec-row"><span class="spec-key">CUDA Graph</span><span id="specGraph" class="spec-val tnum">-</span></li>
+            <li class="spec-row"><span class="spec-key">累计生成</span><span id="specTotals" class="spec-val tnum">0 次 · 0 tokens</span></li>
+          </ul>
+          <details class="logs-details">
+            <summary>查看引擎底层日志</summary>
+            <pre id="rawLogs" class="logs-pre">等待日志输出...</pre>
+          </details>
+        </div>
+      </div>
+
+      <div class="panel table-section">
+        <div class="panel-head">
+          <h2>最近请求记录</h2>
+          <span id="histCount" class="panel-meta tnum">0 条记录</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>模式</th>
+                <th class="num">输入词数</th>
+                <th class="num">输出词数</th>
+                <th class="num">预填速度</th>
+                <th class="num">生成速度</th>
+                <th class="num">接受率</th>
+                <th class="num">Draft / Verify</th>
+                <th class="num">Prefix 命中</th>
+              </tr>
+            </thead>
+            <tbody id="histBody">
+              <tr><td colspan="9" class="empty-row">暂无推理记录，切换到“对话测试”或通过 OpenAI API 发送请求后实时显示。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: Interactive Streaming Playground -->
+    <section id="view-chat" class="view">
+      <div class="chat-layout panel">
+        <div class="panel-head">
+          <h2>流式对话测试</h2>
+          <div class="top-actions">
+            <span id="chatStatus" class="panel-meta tnum"></span>
+            <span id="chatCtxUsage" class="panel-meta tnum">上下文上限 256K</span>
+            <button id="clearChatBtn" class="text-action" type="button">清空会话</button>
+          </div>
+        </div>
+        <div class="chat-controls">
+          <div class="control-group">
+            <label><input id="optThink" type="checkbox" checked /> 思考过程</label>
+            <label>
+              推理强度
+              <select id="optEffort" class="control-select">
+                <option value="" selected>默认</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+            <label>
+              解码模式
+              <select id="optDraft" class="control-select">
+                <option value="default">跟随启动</option>
+                <option value="hybrid">Hybrid</option>
+                <option value="dflash2">仅 DFlash2</option>
+                <option value="cursor">仅 Cursor</option>
+                <option value="none">Bare T=1</option>
+              </select>
+            </label>
+            <label>
+              最大输出
+              <select id="optMaxTok" class="control-select">
+                <option id="optMaxCtxOpt" value="0" selected>上下文上限 (262,144)</option>
+                <option value="131072">131,072 tokens</option>
+                <option value="65536">65,536 tokens</option>
+                <option value="32768">32,768 tokens</option>
+                <option value="16384">16,384 tokens</option>
+                <option value="8192">8,192 tokens</option>
+                <option value="4096">4,096 tokens</option>
+                <option value="2048">2,048 tokens</option>
+              </select>
+            </label>
+            <label>
+              采样预设
+              <select id="optPreset" class="control-select">
+                <option value="recommended" selected>推荐采样 (T=0.6)</option>
+                <option value="greedy">精准贪婪 (T=0)</option>
+                <option value="creative">创意发散 (T=0.85)</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <details class="adv-params">
+          <summary>
+            <span>高级采样与系统提示词</span>
+            <span id="advSummary" class="tnum">Temp 0.60 · Top-P 0.95 · Top-K 20 · Min-P 0.00 · Rep 1.00</span>
+          </summary>
+          <div class="adv-body">
+            <div class="param-grid">
+              <label class="param-field">
+                Temperature (0 = 贪婪)
+                <input id="optTemp" class="param-input tnum" type="number" min="0" max="2" step="0.05" value="0.6" />
+              </label>
+              <label class="param-field">
+                Top-P
+                <input id="optTopP" class="param-input tnum" type="number" min="0" max="1" step="0.01" value="0.95" />
+              </label>
+              <label class="param-field">
+                Top-K (0 = 关闭)
+                <input id="optTopK" class="param-input tnum" type="number" min="0" max="128" step="1" value="20" />
+              </label>
+              <label class="param-field">
+                Min-P
+                <input id="optMinP" class="param-input tnum" type="number" min="0" max="1" step="0.01" value="0" />
+              </label>
+              <label class="param-field">
+                重复惩罚 (Rep Penalty)
+                <input id="optRep" class="param-input tnum" type="number" min="1" max="2" step="0.05" value="1" />
+              </label>
+              <label class="param-field">
+                随机种子 Seed (留空随机)
+                <input id="optSeed" class="param-input tnum" type="number" min="0" step="1" placeholder="自动" />
+              </label>
+            </div>
+            <div class="sys-prompt-row">
+              <div class="sys-prompt-head">
+                <label for="optSysPrompt">系统提示词 (System Prompt，可选)</label>
+                <button id="resetParamsBtn" class="text-action" type="button">恢复推荐参数</button>
+              </div>
+              <textarea id="optSysPrompt" rows="2" placeholder="留空不注入 system 消息；可自定义角色设定或输出格式要求..."></textarea>
+            </div>
+          </div>
+        </details>
+
+        <div id="chatFeed" class="chat-feed">
+          <div class="chat-empty">直接输入问题测试长上下文与推理吞吐，最大输出默认直通完整上下文窗口，所有请求同步记录到监视台。</div>
+        </div>
+
+        <form id="chatForm" class="composer">
+          <textarea id="chatInput" rows="1" placeholder="输入提示词，按 Enter 发送，Shift+Enter 换行..."></textarea>
+          <button id="stopBtn" class="btn-secondary" type="button" hidden>停止</button>
+          <button id="sendBtn" class="btn-primary" type="submit">发送</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- VIEW 3: OpenAI API Guide -->
+    <section id="view-api" class="view">
+      <div class="guide-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>客户端快速接入</h2>
+          </div>
+          <ul class="spec-list">
+            <li class="spec-row"><span class="spec-key">Base URL</span><span id="apiBaseUrl" class="spec-val mono">http://127.0.0.1:8080/v1</span></li>
+            <li class="spec-row"><span class="spec-key">Model ID</span><span id="apiModelId" class="spec-val mono">qwen4-35b-a3b-sm75</span></li>
+            <li class="spec-row"><span class="spec-key">API Key</span><span class="spec-val mono">sk-local (任意非空值)</span></li>
+            <li class="spec-row"><span class="spec-key">兼容客户端</span><span class="spec-val">Cherry Studio / OpenWebUI / Cursor / Cline</span></li>
+          </ul>
+        </div>
+
+        <div class="panel">
+          <div class="code-head">
+            <h2>Python OpenAI SDK</h2>
+            <button id="copyPyBtn" class="text-action" type="button">复制代码</button>
+          </div>
+          <pre id="codePy" class="code-block"></pre>
+        </div>
+
+        <div class="panel" style="grid-column: 1 / -1;">
+          <div class="code-head">
+            <h2>命令行 curl 流式测试</h2>
+            <button id="copyCurlBtn" class="text-action" type="button">复制命令</button>
+          </div>
+          <pre id="codeCurl" class="code-block"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const STATE_LABELS = {
+      loading: '加载中',
+      ready: '运行就绪',
+      generating: '生成中',
+      error: '启动异常',
+      demo: '演示预览'
+    };
+
+    let lastSnap = null;
+    let waveHover = -1;
+    let chatMessages = [];
+    let isStreaming = false;
+    let activeAbort = null;
+    let lastChatTotalTokens = 0;
+
+    const $ = id => document.getElementById(id);
+    const canvas = $('waveCanvas');
+    function css(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+
+    // Theme management
+    function applyTheme(theme) {
+      document.documentElement.setAttribute('data-theme', theme);
+      $('themeBtn').textContent = theme === 'dark' ? '日间' : '深色';
+      try { localStorage.setItem('q4_theme', theme); } catch (_) {}
+      drawWave();
+    }
+    (function initTheme() {
+      let saved = 'light';
+      try { saved = localStorage.getItem('q4_theme') || 'light'; } catch (_) {}
+      applyTheme(saved);
+    })();
+    $('themeBtn').addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme');
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    });
+
+    // Tab switching
+    const tabs = Array.from(document.querySelectorAll('.seg-tab'));
+    tabs.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.view;
+        tabs.forEach(t => t.setAttribute('aria-selected', String(t === btn)));
+        document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${target}`));
+        if (target === 'monitor') requestAnimationFrame(drawWave);
+      });
+    });
+
+    function fmtNum(v, digits = 1) {
+      return Number.isFinite(v) ? v.toFixed(digits) : '0.0';
+    }
+    function fmtK(n) {
+      if (!n) return '0';
+      if (n >= 1024) return Math.round(n / 1024) + 'K';
+      return String(n);
+    }
+    function fmtTime(ts) {
+      const d = new Date(ts * 1000);
+      return d.toTimeString().slice(0, 8);
+    }
+
+    function copyText(text, btn) {
+      navigator.clipboard.writeText(text).then(() => {
+        const prev = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = prev; }, 1400);
+      }).catch(() => {});
+    }
+
+    function renderSnapshot(snap) {
+      lastSnap = snap;
+      const eng = snap.engine || {};
+      const gpu = snap.gpu || {};
+      const hist = snap.history || [];
+      const latest = hist.length ? hist[hist.length - 1] : null;
+      const ag = snap.active_gen;
+
+      // Top bar
+      const stEl = $('stateText');
+      stEl.dataset.state = snap.state;
+      stEl.textContent = STATE_LABELS[snap.state] || snap.state;
+
+      const gpuShort = (eng.gpu_label || gpu.name || '本地 GPU').replace(/^NVIDIA\s+/i, '');
+      const archStr = eng.arch ? ` · ${eng.arch}` : '';
+      const smStr = eng.sm_count ? ` (${eng.sm_count} SM)` : '';
+      $('hwLabel').textContent = `${gpuShort}${archStr}${smStr}`;
+
+      // Boot progress bar
+      const bootBar = $('bootBar');
+      if (snap.state === 'loading' || snap.state === 'error') {
+        bootBar.classList.add('visible');
+        const st = snap.load_stage || { step: 0, total: 5, label: '加载中', detail: '' };
+        $('bootTitle').textContent = snap.state === 'error' ? '引擎启动失败' : st.label;
+        $('bootStep').textContent = snap.state === 'error' ? '请检查日志' : `${st.step} / ${st.total}`;
+        const pct = snap.state === 'error' ? 100 : Math.max(8, Math.round((st.step / Math.max(1, st.total)) * 100));
+        $('bootFill').style.width = pct + '%';
+        $('bootFill').style.backgroundColor = snap.state === 'error' ? 'var(--err)' : 'var(--accent)';
+        $('bootDetail').textContent = snap.state === 'error' ? snap.error_msg : (st.detail || '正在初始化 CUDA 上下文...');
+      } else {
+        bootBar.classList.remove('visible');
+      }
+
+      // KPI 1: Throughput
+      if (ag && ag.phase === 'decode' && ag.live_tok_s > 0) {
+        $('kpiTokS').textContent = fmtNum(ag.live_tok_s, 1);
+        $('kpiTokSub').textContent = `实时流式生成 · 已输出 ${ag.generated_tokens} 词 · 首字 ${ag.ttft_ms} ms`;
+      } else if (ag && ag.phase === 'prefill') {
+        $('kpiTokS').textContent = '...';
+        $('kpiTokSub').textContent = `正在预填 ${ag.prompt_tokens.toLocaleString()} tokens`;
+      } else if (latest) {
+        $('kpiTokS').textContent = fmtNum(latest.tok_s, 1);
+        $('kpiTokSub').textContent = `最近预填 ${latest.pp_tok_s.toLocaleString()} tok/s · 耗时 ${latest.pp_ms} ms`;
+      } else {
+        $('kpiTokS').textContent = '0.0';
+        $('kpiTokSub').textContent = '等待首条推理请求';
+      }
+
+      // KPI 2: Acceptance rate
+      if (latest) {
+        $('kpiAcc').textContent = fmtNum(latest.avg_acc, 2);
+        $('kpiAccSub').textContent = `Draft ${fmtNum(latest.draft_ms, 2)} ms · Verify ${fmtNum(latest.ver_ms, 2)} ms`;
+      }
+
+      // KPI 3: GPU VRAM
+      if (gpu.available && gpu.vram_total_mb > 0) {
+        const usedG = gpu.vram_used_mb / 1024;
+        const totG = gpu.vram_total_mb / 1024;
+        const pct = Math.min(100, Math.round((gpu.vram_used_mb / gpu.vram_total_mb) * 100));
+        $('kpiVram').textContent = fmtNum(usedG, 1);
+        $('kpiVramUnit').textContent = `/ ${fmtNum(totG, 1)} GiB`;
+        $('vramBar').style.width = pct + '%';
+        $('kpiGpuSub').textContent = `利用 ${Math.round(gpu.util_pct)}% · ${Math.round(gpu.power_w)}\u00A0W · ${Math.round(gpu.temp_c)}\u00A0°C`;
+      } else if (eng.weights_gib > 0) {
+        const est = eng.weights_gib + eng.kv_gib + (eng.dflash2_mib / 1024);
+        $('kpiVram').textContent = fmtNum(est, 1);
+        $('kpiVramUnit').textContent = 'GiB (引擎)';
+        $('vramBar').style.width = '54%';
+        $('kpiGpuSub').textContent = `权重 ${eng.weights_gib} GiB · KV ${eng.kv_gib} GiB`;
+      }
+
+      // KPI 4: Context & Graph
+      $('kpiCtx').textContent = fmtK(eng.max_ctx);
+      $('kpiKvTag').textContent = eng.kv_mode || 'KV';
+      const gStr = eng.graph_nodes ? `CUDA Graph ${eng.graph_nodes} 节点` : '等待 Graph 捕获';
+      const pcStr = eng.prefix_cache_mb ? `Prefix ${eng.prefix_cache_mb} MiB` : 'Prefix 未启用';
+      $('kpiCtxSub').textContent = `${gStr} · ${pcStr}`;
+      if (eng.max_ctx) {
+        $('optMaxCtxOpt').textContent = `上下文上限 (${eng.max_ctx.toLocaleString()})`;
+        $('chatCtxUsage').textContent = lastChatTotalTokens > 0
+          ? `上下文 ${lastChatTotalTokens.toLocaleString()} / ${fmtK(eng.max_ctx)}`
+          : `上下文上限 ${fmtK(eng.max_ctx)}`;
+      }
+
+      // Spec panel
+      $('specGpu').textContent = `${gpuShort}${archStr}${smStr}`;
+      $('specMode').textContent = eng.mode_label || 'Lossless-UD-IQ4_XS';
+      const memParts = [];
+      if (eng.weights_gib) memParts.push(`GPU ${eng.weights_gib} GiB`);
+      if (eng.ple_gib) memParts.push(`PLE ${eng.ple_gib} GiB`);
+      $('specMem').textContent = memParts.length ? memParts.join(' / ') : '-';
+      $('specSparse').textContent = `${eng.kv_mode || 'Q8_0'} · ${eng.sparse_qsa || 'Dense'}`;
+      $('specDf2').textContent = eng.dflash2_ready
+        ? `已启用${eng.dflash2_mib ? ` (${Math.round(eng.dflash2_mib)} MiB)` : ''}`
+        : '未加载';
+      $('specGraph').textContent = eng.graph_nodes
+        ? `${eng.graph_nodes} 节点${eng.prefill_chunk ? ` · Prefill ${eng.prefill_chunk}` : ''}`
+        : '-';
+      const tot = snap.totals || {};
+      $('specTotals').textContent = `${tot.requests || 0} 次 · ${(tot.generated_tokens || 0).toLocaleString()} tokens`;
+
+      $('waveMeta').textContent = `峰值 ${fmtNum(tot.peak_tok_s || 0, 1)} tok/s`;
+
+      // Draft vs Verify bar
+      if (latest && (latest.draft_ms > 0 || latest.ver_ms > 0)) {
+        const sum = latest.draft_ms + latest.ver_ms;
+        const dp = sum > 0 ? Math.max(4, Math.round((latest.draft_ms / sum) * 100)) : 10;
+        $('ratioDraft').style.width = dp + '%';
+        $('ratioVerify').style.width = (100 - dp) + '%';
+        $('ratioText').textContent = `Draft ${fmtNum(latest.draft_ms, 2)} ms (${dp}%) / Verify ${fmtNum(latest.ver_ms, 2)} ms`;
+      }
+
+      // Logs
+      if (snap.logs && snap.logs.length) {
+        $('rawLogs').textContent = snap.logs.join('\n');
+      }
+
+      // History table (newest first)
+      $('histCount').textContent = `${hist.length} 条记录`;
+      if (hist.length) {
+        $('histBody').innerHTML = hist.slice().reverse().map(r => `
+          <tr>
+            <td class="tnum">${fmtTime(r.ts)}</td>
+            <td>${r.mode || 'hybrid'}</td>
+            <td class="num tnum">${r.prompt_tokens.toLocaleString()}</td>
+            <td class="num tnum">${r.n_gen.toLocaleString()}</td>
+            <td class="num tnum">${r.pp_tok_s ? r.pp_tok_s.toLocaleString() + ' t/s' : '-'}</td>
+            <td class="num tnum speed-strong">${fmtNum(r.tok_s, 1)} t/s</td>
+            <td class="num tnum">${fmtNum(r.avg_acc, 2)}</td>
+            <td class="num tnum">${fmtNum(r.draft_ms, 2)} / ${fmtNum(r.ver_ms, 2)} ms</td>
+            <td class="num tnum">${r.prefix_hit ? r.prefix_hit.toLocaleString() : '0'}</td>
+          </tr>
+        `).join('');
+      }
+
+      // API Guide dynamic snippets
+      const base = eng.endpoint || 'http://127.0.0.1:8080/v1';
+      const mid = eng.model_name || 'qwen4-35b-a3b-sm75';
+      $('apiBaseUrl').textContent = base;
+      $('apiModelId').textContent = mid;
+      $('codePy').textContent =
+`from openai import OpenAI
+
+client = OpenAI(
+    base_url="${base}",
+    api_key="sk-local",
+)
+resp = client.chat.completions.create(
+    model="${mid}",
+    messages=[
+        {"role": "user", "content": "解释一下 CUDA Graph"}
+    ],
+    stream=True,
+)
+for chunk in resp:
+    delta = chunk.choices[0].delta
+    if delta.content:
+        print(delta.content, end="", flush=True)`;
+
+      $('codeCurl').textContent =
+`curl ${base}/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${mid}","stream":true,"messages":[{"role":"user","content":"Hello"}]}'`;
+
+      drawWave();
+    }
+
+    // Oscilloscope Canvas Chart
+    function drawWave() {
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = Math.round(rect.width);
+      const H = Math.round(rect.height);
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      const lineC = css('--line');
+      const mutedC = css('--ink-muted');
+      const accentC = css('--accent');
+      const surfaceC = css('--surface');
+
+      const pts = (lastSnap && lastSnap.sparkline) ? lastSnap.sparkline : [];
+      const pad = { top: 16, right: 14, bottom: 26, left: 46 };
+      const pW = W - pad.left - pad.right;
+      const pH = H - pad.top - pad.bottom;
+
+      const maxVal = Math.max(100, ...pts.map(p => p.tok_s || 0));
+      const yMax = Math.ceil(maxVal / 100) * 100;
+      const yStep = yMax <= 200 ? 50 : (yMax <= 400 ? 100 : Math.ceil(yMax / 4 / 50) * 50);
+
+      ctx.font = '13px ' + css('--font-sans');
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+
+      for (let v = 0; v <= yMax; v += yStep) {
+        const y = Math.round(pad.top + pH * (1 - v / yMax)) + 0.5;
+        ctx.strokeStyle = lineC;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(W - pad.right, y);
+        ctx.stroke();
+
+        ctx.fillStyle = mutedC;
+        ctx.fillText(String(v), pad.left - 8, y);
+      }
+
+      if (!pts.length) {
+        ctx.fillStyle = mutedC;
+        ctx.textAlign = 'center';
+        ctx.fillText('发起推理后自动绘制实时吞吐曲线', pad.left + pW / 2, pad.top + pH / 2);
+        return;
+      }
+
+      const xFor = i => pts.length === 1 ? pad.left + pW / 2 : pad.left + (pW * i) / (pts.length - 1);
+      const yFor = v => pad.top + pH * (1 - v / yMax);
+
+      // Gradient fill
+      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + pH);
+      grad.addColorStop(0, accentC);
+      grad.addColorStop(1, 'transparent');
+      ctx.save();
+      ctx.globalAlpha = 0.12;
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      pts.forEach((p, i) => {
+        const x = xFor(i), y = yFor(p.tok_s);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.lineTo(xFor(pts.length - 1), yFor(0));
+      ctx.lineTo(xFor(0), yFor(0));
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Waveform line
+      ctx.strokeStyle = accentC;
+      ctx.lineWidth = 2.4;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      pts.forEach((p, i) => {
+        const x = xFor(i), y = yFor(p.tok_s);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      // Points
+      pts.forEach((p, i) => {
+        const x = xFor(i), y = yFor(p.tok_s);
+        const isH = i === waveHover;
+        if (pts.length <= 20 || isH || i === pts.length - 1) {
+          ctx.fillStyle = accentC;
+          ctx.strokeStyle = surfaceC;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(x, y, isH ? 5 : 3.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      });
+
+      // X axis endpoints
+      ctx.fillStyle = mutedC;
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'left';
+      ctx.fillText(fmtTime(pts[0].t / 1000), pad.left, pad.top + pH + 8);
+      if (pts.length > 1) {
+        ctx.textAlign = 'right';
+        ctx.fillText(fmtTime(pts[pts.length - 1].t / 1000), W - pad.right, pad.top + pH + 8);
+      }
+    }
+
+    canvas.addEventListener('mousemove', e => {
+      const pts = (lastSnap && lastSnap.sparkline) ? lastSnap.sparkline : [];
+      if (!pts.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const padL = 46, pW = rect.width - padL - 14;
+      let idx = pts.length === 1 ? 0 : Math.round(((mx - padL) / pW) * (pts.length - 1));
+      idx = Math.max(0, Math.min(pts.length - 1, idx));
+      waveHover = idx;
+      const p = pts[idx];
+      $('waveTip').textContent = `${fmtTime(p.t / 1000)} · ${fmtNum(p.tok_s, 1)} tok/s`;
+      $('waveTip').classList.add('show');
+      drawWave();
+    });
+    canvas.addEventListener('mouseleave', () => {
+      waveHover = -1;
+      $('waveTip').classList.remove('show');
+      drawWave();
+    });
+
+    // Copy buttons
+    $('copyApiInline').addEventListener('click', () => copyText($('apiBaseUrl').textContent, $('copyApiInline')));
+    $('copyPyBtn').addEventListener('click', () => copyText($('codePy').textContent, $('copyPyBtn')));
+    $('copyCurlBtn').addEventListener('click', () => copyText($('codeCurl').textContent, $('copyCurlBtn')));
+
+    // Streaming Chat Playground
+    function appendMessage(role, initialText = '') {
+      const feed = $('chatFeed');
+      const empty = feed.querySelector('.chat-empty');
+      if (empty) empty.remove();
+      const wrap = document.createElement('div');
+      wrap.className = `msg msg-${role}`;
+      const rEl = document.createElement('div');
+      rEl.className = 'msg-role';
+      rEl.textContent = role === 'user' ? '用户' : 'Qwen4-35B-A3B';
+      wrap.appendChild(rEl);
+
+      let thinkDetails = null, thinkPre = null;
+      if (role === 'assistant') {
+        thinkDetails = document.createElement('details');
+        thinkDetails.className = 'think-box';
+        thinkDetails.style.display = 'none';
+        const sum = document.createElement('summary');
+        sum.textContent = '思考过程';
+        thinkPre = document.createElement('div');
+        thinkPre.className = 'think-content';
+        thinkDetails.appendChild(sum);
+        thinkDetails.appendChild(thinkPre);
+        wrap.appendChild(thinkDetails);
+      }
+
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      body.textContent = initialText;
+      wrap.appendChild(body);
+
+      const meta = document.createElement('div');
+      meta.className = 'msg-metrics tnum';
+      wrap.appendChild(meta);
+
+      feed.appendChild(wrap);
+      return { wrap, body, thinkDetails, thinkPre, meta };
+    }
+
+    // Sampling presets & live summary
+    const SAMPLING_PRESETS = {
+      recommended: { temp: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0, rep: 1.0 },
+      greedy:      { temp: 0.0, top_p: 1.0,  top_k: 0,  min_p: 0.0, rep: 1.0 },
+      creative:    { temp: 0.85, top_p: 0.95, top_k: 40, min_p: 0.05, rep: 1.05 },
+    };
+
+    function updateAdvSummary() {
+      const t = Number($('optTemp').value) || 0;
+      const tp = Number($('optTopP').value);
+      const tk = Number($('optTopK').value) || 0;
+      const mp = Number($('optMinP').value) || 0;
+      const rp = Number($('optRep').value) || 1;
+      const seedStr = $('optSeed').value.trim();
+      const parts = [
+        `Temp ${t.toFixed(2)}`,
+        `Top-P ${(Number.isFinite(tp) ? tp : 1).toFixed(2)}`,
+        `Top-K ${tk}`,
+        `Min-P ${mp.toFixed(2)}`,
+        `Rep ${rp.toFixed(2)}`,
+      ];
+      if (seedStr) parts.push(`Seed ${seedStr}`);
+      $('advSummary').textContent = parts.join(' · ');
+    }
+
+    function applySamplingPreset(key) {
+      const p = SAMPLING_PRESETS[key];
+      if (!p) return;
+      $('optTemp').value = String(p.temp);
+      $('optTopP').value = String(p.top_p);
+      $('optTopK').value = String(p.top_k);
+      $('optMinP').value = String(p.min_p);
+      $('optRep').value = String(p.rep);
+      updateAdvSummary();
+    }
+
+    $('optPreset').addEventListener('change', () => {
+      if ($('optPreset').value !== 'custom') applySamplingPreset($('optPreset').value);
+    });
+    ['optTemp', 'optTopP', 'optTopK', 'optMinP', 'optRep', 'optSeed'].forEach(id => {
+      $(id).addEventListener('input', () => {
+        $('optPreset').value = 'custom';
+        updateAdvSummary();
+      });
+    });
+    $('resetParamsBtn').addEventListener('click', () => {
+      $('optPreset').value = 'recommended';
+      $('optEffort').value = '';
+      $('optMaxTok').value = '0';
+      $('optSeed').value = '';
+      $('optSysPrompt').value = '';
+      applySamplingPreset('recommended');
+    });
+    updateAdvSummary();
+
+    $('clearChatBtn').addEventListener('click', () => {
+      if (isStreaming) return;
+      chatMessages = [];
+      lastChatTotalTokens = 0;
+      $('chatFeed').innerHTML = '<div class="chat-empty">直接输入问题测试长上下文与推理吞吐，最大输出默认直通完整上下文窗口，所有请求同步记录到监视台。</div>';
+      $('chatStatus').textContent = '';
+      const maxCtx = (lastSnap && lastSnap.engine && lastSnap.engine.max_ctx) || 262144;
+      $('chatCtxUsage').textContent = `上下文上限 ${fmtK(maxCtx)}`;
+    });
+
+    $('stopBtn').addEventListener('click', () => {
+      if (activeAbort) activeAbort.abort();
+    });
+
+    $('chatInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        $('chatForm').requestSubmit();
+      }
+    });
+
+    $('chatForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      if (isStreaming) return;
+      const input = $('chatInput');
+      const text = input.value.trim();
+      if (!text) return;
+
+      input.value = '';
+      chatMessages.push({ role: 'user', content: text });
+      appendMessage('user', text);
+      const asst = appendMessage('assistant', '');
+
+      isStreaming = true;
+      activeAbort = new AbortController();
+      $('sendBtn').disabled = true;
+      $('stopBtn').hidden = false;
+      $('chatStatus').textContent = '正在生成...';
+
+      const sysText = $('optSysPrompt').value.trim();
+      const payloadMessages = sysText
+        ? [{ role: 'system', content: sysText }, ...chatMessages]
+        : chatMessages;
+      const selectedMax = Number($('optMaxTok').value) || 0;
+      const seedRaw = $('optSeed').value.trim();
+      const reqBody = {
+        model: (lastSnap && lastSnap.engine && lastSnap.engine.model_name) || 'qwen4-35b-a3b-sm75',
+        messages: payloadMessages,
+        stream: true,
+        enable_thinking: $('optThink').checked,
+        draft_mode: $('optDraft').value,
+        temperature: Math.max(0, Number($('optTemp').value) || 0),
+        top_p: Math.min(1, Math.max(0, Number($('optTopP').value) || 1)),
+        top_k: Math.max(0, Math.round(Number($('optTopK').value) || 0)),
+        min_p: Math.min(1, Math.max(0, Number($('optMinP').value) || 0)),
+        repetition_penalty: Math.max(1, Number($('optRep').value) || 1),
+      };
+      if (selectedMax > 0) reqBody.max_tokens = selectedMax;
+      const effort = $('optEffort').value;
+      if (effort) reqBody.reasoning_effort = effort;
+      if (seedRaw !== '') reqBody.seed = Number(seedRaw);
+
+      let fullAns = '';
+      let fullThink = '';
+      try {
+        const res = await fetch('/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: activeAbort.signal,
+          body: JSON.stringify(reqBody),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: res.statusText }));
+          throw new Error(err.error || `HTTP ${res.status}`);
+        }
+        const reader = res.body.getReader();
+        const dec = new TextDecoder('utf-8');
+        let buf = '';
+        let timings = null;
+        let usage = null;
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            const raw = line.slice(6).trim();
+            if (!raw || raw === '[DONE]') continue;
+            const obj = JSON.parse(raw);
+            if (obj.timings) timings = obj.timings;
+            if (obj.usage) usage = obj.usage;
+            const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
+            if (delta) {
+              if (delta.reasoning_content) {
+                fullThink += delta.reasoning_content;
+                asst.thinkDetails.style.display = 'block';
+                asst.thinkPre.textContent = fullThink;
+              }
+              if (delta.content) {
+                fullAns += delta.content;
+                asst.body.textContent = fullAns;
+              }
+            }
+          }
+        }
+        chatMessages.push({ role: 'assistant', content: fullAns });
+        if (usage && usage.total_tokens) {
+          lastChatTotalTokens = usage.total_tokens;
+          const maxCtx = (lastSnap && lastSnap.engine && lastSnap.engine.max_ctx) || 262144;
+          $('chatCtxUsage').textContent = `上下文 ${lastChatTotalTokens.toLocaleString()} / ${fmtK(maxCtx)}`;
+        }
+        if (timings) {
+          asst.meta.textContent = `${fmtNum(timings.tok_s, 1)} tok/s · 预填 ${fmtNum(timings.pp_ms, 1)} ms · 接受率 ${fmtNum(timings.avg_acc, 2)} · Draft ${fmtNum(timings.draft_ms, 2)} ms / Verify ${fmtNum(timings.ver_ms, 2)} ms`;
+          $('chatStatus').textContent = `${fmtNum(timings.tok_s, 1)} tok/s`;
+        } else {
+          $('chatStatus').textContent = '已完成';
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          if (fullAns) chatMessages.push({ role: 'assistant', content: fullAns });
+          asst.meta.textContent = '已手动停止生成';
+          $('chatStatus').textContent = '已停止';
+        } else {
+          asst.body.textContent = `请求失败: ${err.message}`;
+          $('chatStatus').textContent = '错误';
+        }
+      } finally {
+        isStreaming = false;
+        activeAbort = null;
+        $('sendBtn').disabled = false;
+        $('stopBtn').hidden = true;
+      }
+    });
+
+    // Live SSE connection + resilient reconnect
+    function connectTelemetry() {
+      fetch('/api/status').then(r => r.json()).then(renderSnapshot).catch(() => {});
+      const es = new EventSource('/api/events');
+      es.onmessage = ev => {
+        try { renderSnapshot(JSON.parse(ev.data)); } catch (_) {}
+      };
+      es.onerror = () => {
+        es.close();
+        setTimeout(connectTelemetry, 2000);
+      };
+    }
+
+    window.addEventListener('resize', drawWave);
+    connectTelemetry();
+  </script>
+</body>
+</html>

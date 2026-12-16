@@ -1,9 +1,25 @@
 #include "ple_ram.hpp"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <fstream>
+#include <sstream>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#define Q4_PLE_PREFETCH(p) _mm_prefetch((const char*)(p), _MM_HINT_T0)
+#else
+#define Q4_PLE_PREFETCH(p) __builtin_prefetch((const void*)(p), 0, 3)
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -103,6 +119,7 @@ PleRamTable::~PleRamTable() {
 }
 
 void PleRamTable::close() {
+#ifdef _WIN32
     if (ram_buf_) {
         VirtualFree(ram_buf_, 0, MEM_RELEASE);
         ram_buf_ = nullptr;
@@ -119,6 +136,21 @@ void PleRamTable::close() {
         CloseHandle((HANDLE)win_file_);
         win_file_ = nullptr;
     }
+#else
+    if (ram_buf_) {
+        ::munmap(ram_buf_, table_bytes_);
+        ram_buf_ = nullptr;
+    }
+    if (map_base_) {
+        ::munmap((void*)map_base_, map_size_);
+        map_base_ = nullptr;
+        map_size_ = 0;
+    }
+    if (posix_fd_ >= 0) {
+        ::close(posix_fd_);
+        posix_fd_ = -1;
+    }
+#endif
     data_ptr_ = nullptr;
 }
 
@@ -162,15 +194,37 @@ bool PleRamTable::init(const GgufFile& trunk, const std::string& ple_gguf_path, 
     pf.close();
 
     // Check available physical RAM
+    double avail_gib = 0.0;
+#ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
-    double avail_gib = (double)ms.ullAvailPhys / (1024.0 * 1024.0 * 1024.0);
+    avail_gib = (double)ms.ullAvailPhys / (1024.0 * 1024.0 * 1024.0);
+#else
+    {
+        std::ifstream mf("/proc/meminfo");
+        std::string line;
+        while (std::getline(mf, line)) {
+            if (line.rfind("MemAvailable:", 0) == 0) {
+                std::istringstream iss(line.substr(13));
+                uint64_t kb = 0;
+                if (iss >> kb) avail_gib = (double)kb / (1024.0 * 1024.0);
+                break;
+            }
+        }
+        if (avail_gib <= 0.0) {
+            long pages = sysconf(_SC_AVPHYS_PAGES);
+            long ps    = sysconf(_SC_PAGESIZE);
+            if (pages > 0 && ps > 0) avail_gib = (double)pages * (double)ps / (1024.0 * 1024.0 * 1024.0);
+        }
+    }
+#endif
     double need_gib  = (double)table_bytes_ / (1024.0 * 1024.0 * 1024.0);
 
     auto t0 = std::chrono::steady_clock::now();
-    // Require at least 1.0 GiB safety cushion after loading into VirtualAlloc RAM
+    // Require at least 0.8 GiB safety cushion after loading into RAM
     if (ram_resident && avail_gib >= need_gib + 0.8) {
+#ifdef _WIN32
         ram_buf_ = (uint8_t*)VirtualAlloc(nullptr, table_bytes_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (ram_buf_) {
             // Multi-threaded parallel sequential read from NVMe into RAM (saturates NVMe @ 2-3.5 GB/s!)
@@ -219,9 +273,60 @@ bool PleRamTable::init(const GgufFile& trunk, const std::string& ple_gguf_path, 
                          need_gib, secs, (table_bytes_ / 1e9) / std::max(secs, 1e-6));
             return true;
         }
+#else
+        void* buf = ::mmap(nullptr, table_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+            ::madvise(buf, table_bytes_, MADV_HUGEPAGE);
+#endif
+            ram_buf_ = (uint8_t*)buf;
+            int fd = ::open(ple_gguf_path.c_str(), O_RDONLY);
+            if (fd < 0) {
+                err = "Cannot reopen PLE file for RAM load";
+                close();
+                return false;
+            }
+            const int nthreads = 4;
+            std::vector<std::thread> threads;
+            std::atomic<bool> ok{true};
+            size_t chunk_per_t = (table_bytes_ + nthreads - 1) / nthreads;
+            for (int ti = 0; ti < nthreads; ++ti) {
+                size_t start = (size_t)ti * chunk_per_t;
+                size_t end = std::min(table_bytes_, start + chunk_per_t);
+                if (start >= end) continue;
+                threads.emplace_back([&, start, end]() {
+                    size_t pos = start;
+                    while (pos < end && ok.load(std::memory_order_relaxed)) {
+                        size_t req = std::min<size_t>(end - pos, 32ULL * 1024 * 1024);
+                        ssize_t got = ::pread(fd, ram_buf_ + pos, req, (off_t)(data_off + pos));
+                        if (got < 0) {
+                            if (errno == EINTR) continue;
+                            ok.store(false);
+                            return;
+                        }
+                        if (got == 0) { ok.store(false); return; }
+                        pos += (size_t)got;
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+            ::close(fd);
+            if (!ok.load()) {
+                err = "Failed reading PLE table into RAM";
+                close();
+                return false;
+            }
+            data_ptr_ = ram_buf_;
+            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[qwen4-sm75] PLE 100%% RAM-resident: %.2f GiB loaded in %.2f s (%.2f GB/s) — ZERO NVMe stalls!\n",
+                         need_gib, secs, (table_bytes_ / 1e9) / std::max(secs, 1e-6));
+            return true;
+        }
+#endif
     }
 
     // Fallback: memory-mapped file (works even if user has < 11.5 GiB free RAM!)
+#ifdef _WIN32
     HANDLE hf = CreateFileA(ple_gguf_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (hf == INVALID_HANDLE_VALUE) { err = "Failed opening PLE file for mmap"; return false; }
@@ -232,6 +337,19 @@ bool PleRamTable::init(const GgufFile& trunk, const std::string& ple_gguf_path, 
     win_file_ = hf;
     win_map_ = hm;
     map_base_ = (const uint8_t*)mv;
+#else
+    int fd = ::open(ple_gguf_path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "Failed opening PLE file for mmap"; return false; }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) { ::close(fd); err = "fstat failed for PLE"; return false; }
+    size_t fsz = (size_t)st.st_size;
+    void* mv = ::mmap(nullptr, fsz, PROT_READ, MAP_SHARED, fd, 0);
+    if (mv == MAP_FAILED) { ::close(fd); err = "mmap failed for PLE"; return false; }
+    ::madvise(mv, fsz, MADV_RANDOM);
+    posix_fd_ = fd;
+    map_size_ = fsz;
+    map_base_ = (const uint8_t*)mv;
+#endif
     data_ptr_ = map_base_ + data_off;
     std::fprintf(stderr, "[qwen4-sm75] PLE mmap fallback (avail RAM %.2f GiB < need %.2f GiB)\n", avail_gib, need_gib + 0.8);
     return true;
@@ -339,15 +457,15 @@ void PleRamTable::WorkerPool::run_slice(const uint8_t* dp, size_t rb, int hd,
     const int pre_end = std::min(i1, i0 + kPrefDist);
     for (int i = i0; i < pre_end; ++i) {
         const char* p = (const char*)(dp + (size_t)ids_p[i] * rb);
-        _mm_prefetch(p, _MM_HINT_T0);
-        _mm_prefetch(p + 64, _MM_HINT_T0);
+        Q4_PLE_PREFETCH(p);
+        Q4_PLE_PREFETCH(p + 64);
     }
     for (int i = i0; i < i1; ++i) {
         const int pi = i + kPrefDist;
         if (pi < i1) {
             const char* p = (const char*)(dp + (size_t)ids_p[pi] * rb);
-            _mm_prefetch(p, _MM_HINT_T0);
-            _mm_prefetch(p + 64, _MM_HINT_T0);
+            Q4_PLE_PREFETCH(p);
+            Q4_PLE_PREFETCH(p + 64);
         }
         const uint8_t* row = dp + (size_t)ids_p[i] * rb;
         dequant_iq4nl_128_fast(row, out_p + (size_t)i * hd);

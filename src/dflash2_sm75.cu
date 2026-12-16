@@ -31,6 +31,8 @@ struct Df2AllocCursor {
 
 constexpr int kDf2AttnChunks = 32;
 constexpr int kDf2TopBlocks  = 272; // 4 x 68 SMs = exact 4.000 waves = 100% SM occupancy (32 warps/SM) on TU102!
+constexpr int kDf2TopBlocksA = 432; // 4 x 108 SMs = exact 4.000 waves on GA100 (A100 / PG199)!
+static int g_df2_top_blocks  = kDf2TopBlocks;
 constexpr int kCoreVocabBase = 151936;
 constexpr int kCoreSpecStart = 248040;
 constexpr int kCoreSpecCount = 64;
@@ -142,7 +144,11 @@ __global__ void __launch_bounds__(256) k_df2_rms_quant(
 }
 
 // Fused block start: row 0 = anchor_emb, rows 1..7 = mask_emb -> d_h, plus layer-0 input_layernorm -> d_xn & qa_blk!
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(256, 2) k_df2_init_block_rms_quant(
+#else
 __global__ void __launch_bounds__(256) k_df2_init_block_rms_quant(
+#endif
     const float* __restrict__ anchor_emb, const float* __restrict__ mask_emb,
     const float* __restrict__ gamma, float* __restrict__ h_out, float* __restrict__ xn_out,
     int8_t* __restrict__ q_dp, int32_t* __restrict__ q_tc, float2* __restrict__ ds,
@@ -880,12 +886,13 @@ __global__ void __launch_bounds__(256) k_df2_topk_part(
     }
 }
 
-__global__ void __launch_bounds__(256) k_df2_topk_merge(
+template <int NBLK = kDf2TopBlocks>
+__global__ void __launch_bounds__(256, 2) k_df2_topk_merge(
     const float* __restrict__ cval, const int32_t* __restrict__ cidx,
     float* __restrict__ val, int32_t* __restrict__ tok,
     int en_cnt, int cjk_start, int cjk_cnt, int spec_start)
 {
-    constexpr int NC = kDf2TopBlocks * 16; // 3264 -> 13 elems/thread in registers!
+    constexpr int NC = NBLK * 16;
     constexpr int EPT = (NC + 255) / 256;
     __shared__ float wv[8];
     __shared__ int wi[8], wp[8];
@@ -1545,8 +1552,13 @@ bool Dflash2Sm75::init(const std::string& pack_path,
         d_hsel_     = c.take<float>(kDrafts * rank_);
         d_logits_   = nullptr; // fused away by df2_lm_topk16_sm75 (saves 4.3 MiB VRAM!)
         d_part_     = c.take<float>((size_t)kDf2AttnChunks * NH_ * kRows * 132);
-        d_top_cval_ = c.take<float>((size_t)kDrafts * kDf2TopBlocks * kTopK);
-        d_top_cidx_ = c.take<int32_t>((size_t)kDrafts * kDf2TopBlocks * kTopK);
+        {
+            int sm_c = 68;
+            cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, 0);
+            g_df2_top_blocks = (sm_c >= 100) ? kDf2TopBlocksA : kDf2TopBlocks;
+        }
+        d_top_cval_ = c.take<float>((size_t)kDrafts * kDf2TopBlocksA * kTopK);
+        d_top_cidx_ = c.take<int32_t>((size_t)kDrafts * kDf2TopBlocksA * kTopK);
         d_top_val_  = c.take<float>((size_t)kDrafts * kTopK);
         d_top_tok_  = c.take<int32_t>((size_t)kDrafts * kTopK);
         d_sel_sc_   = c.take<float>((size_t)kDrafts * kTopK);
@@ -1726,9 +1738,14 @@ bool Dflash2Sm75::record_block_ops(cudaStream_t st) {
     }
 
     int sk_sel = sm75_matmul_splitk(sel_proj_w_, qa_blk_, nullptr, d_hsel_, kDrafts, d_split_, st);
-    df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, kDf2TopBlocks, st);
-    k_df2_topk_merge<<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
-                                              draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+    df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, g_df2_top_blocks, st);
+    if (g_df2_top_blocks == kDf2TopBlocksA) {
+        k_df2_topk_merge<kDf2TopBlocksA><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                                  draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+    } else {
+        k_df2_topk_merge<kDf2TopBlocks><<<kDrafts, 256, 0, st>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                                 draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+    }
     const float* hp_src = (sk_sel > 1) ? d_split_ : d_hsel_;
     if (cb_is_q4_) {
         k_df2_select<true><<<1, 256, 0, st>>>(
@@ -1959,11 +1976,16 @@ void Dflash2Sm75::profile_stages(const float* d_taps_packed, int n_ctx, int anch
         k_df2_rms_quant_hiocc<<<dim3(N_ / 256, kRows), 256, 0, s_>>>(d_h_, d_ss_part_, layers_[1].d_in_ln, d_xn_, nullptr, qa_blk_.q_tc, qa_blk_.ds, N_, eps_, 0);
     }) * L_;
     double t_lm = ev_ms([&]() {
-        df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, kDf2TopBlocks, s_);
+        df2_lm_topk16_sm75(*lm_head_, qa_blk_, d_top_cval_, d_top_cidx_, g_df2_top_blocks, s_);
     });
     double t_topk = ev_ms([&]() {
-        k_df2_topk_merge<<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
-                                                  draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+        if (g_df2_top_blocks == kDf2TopBlocksA) {
+            k_df2_topk_merge<kDf2TopBlocksA><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                                      draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+        } else {
+            k_df2_topk_merge<kDf2TopBlocks><<<kDrafts, 256, 0, s_>>>(d_top_cval_, d_top_cidx_, d_top_val_, d_top_tok_,
+                                                                     draft_en_cnt_, draft_cjk_start_, draft_cjk_cnt_, kCoreSpecStart);
+        }
     });
     double t_sel = ev_ms([&]() {
         int sk_sel = sm75_matmul_splitk(sel_proj_w_, qa_blk_, nullptr, d_hsel_, kDrafts, d_split_, s_);

@@ -11,6 +11,8 @@ namespace q4sm75 {
 // Fused Qwen4-35B-A3B Device Operators (designed for ~220-node CUDA Graph!)
 // ============================================================================
 
+void op_set_gpu_sm_count(int sm_count);
+
 // 1. Broadcast initial token embeddings x0[T, D] -> R[T, 4, D]
 void op_embed_broadcast(const float* d_x0, float* d_R, int T, int D, cudaStream_t s);
 void op_embed_broadcast_norm_quant(const float* d_x0, float* d_R, const float* d_wnorm, float* d_xn,

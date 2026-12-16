@@ -8,6 +8,9 @@
 
 namespace q4sm75 {
 
+// Configure target GPU SM count (68 on RTX 2080 Ti, 108 on A100/PG199, 82 on 3090, 128 on 4090)
+void sm75_set_gpu_sm_count(int sm_count);
+
 // Quantized activation buffer holding BOTH DP4A (contiguous) & TC (m8n8k16 B-fragment) layouts
 struct QuantAct {
     int8_t*  q_dp = nullptr; // [T, K] contiguous int8 (for T=1..3 DP4A and MoE gather)
