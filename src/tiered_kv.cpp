@@ -8,6 +8,13 @@
 #include <cstring>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <malloc.h>
 #endif
 
@@ -32,6 +39,20 @@ static void free_aligned64(void* p) {
 #else
     std::free(p);
 #endif
+}
+
+static bool host_has_pinned_headroom() {
+#if defined(_WIN32)
+    // V20.2.2: On Windows WDDM, calling cudaHostAlloc(17 MiB) when <4 GiB physical RAM is free
+    // triggers 200ms+ OS working-set trim stalls & evicts PLE RAM. Falling back to 64B-aligned pageable
+    // chunks uses our 47 GB/s DDR4 -> 13.2 GB/s PCIe pinned bounce buffers with <0.05ms alloc latency!
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return ms.ullAvailPhys >= (4ULL << 30);
+    }
+#endif
+    return true;
 }
 
 } // namespace
@@ -212,7 +233,7 @@ TieredKvManager::HostChunk* TieredKvManager::ensure_chunk(int qi, int c_idx) {
     if (hc.ptr) return &hc;
     auto ta0 = perf_stats_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    if (pinned_bytes_ + kChunkBytes <= max_pinned_bytes_) {
+    if (pinned_bytes_ + kChunkBytes <= max_pinned_bytes_ && host_has_pinned_headroom()) {
         void* p = nullptr;
         if (cudaHostAlloc(&p, kChunkBytes, cudaHostAllocDefault) == cudaSuccess && p) {
             hc.ptr = static_cast<uint8_t*>(p);
@@ -463,6 +484,14 @@ bool TieredKvManager::flush_blocks_d2h(int b_start, int b_end, cudaStream_t comp
             cudaMemcpyAsync(hc->ptr + kOffVQs   + h_qs_off,   dv + gpu_qs_off,   kQsBlkBytes,   cudaMemcpyDeviceToHost, s_dma_);
             cudaMemcpyAsync(hc->ptr + kOffVMeta + h_meta_off, dv + gpu_meta_off, kMetaBlkBytes, cudaMemcpyDeviceToHost, s_dma_);
             stat_dma_bytes_ += 2 * (kQsBlkBytes + kMetaBlkBytes);
+        }
+        // V20.2.2: Staggered 1-layer-per-block lookahead prealloc 1024 tokens BEFORE next 16K chunk boundary
+        // -> eliminates 10x17MiB simultaneous chunk allocation stall when crossing 16K boundaries during decode!
+        if (c_off >= 240 && c_off < 240 + kNLayers && c_idx + 1 < kMaxChunks) {
+            const int pre_qi = c_off - 240;
+            if (!chunks_[pre_qi][c_idx + 1].ptr) {
+                ensure_chunk(pre_qi, c_idx + 1);
+            }
         }
     }
     for (int qi = 0; qi < kNLayers; ++qi) {

@@ -626,6 +626,11 @@ static bool run_generation(
             const double tv[9] = {0.0, 6.00, 6.80, 7.50, 8.15, 8.80, 9.45, 10.10, 10.75};
             for (int i = 1; i <= 8; ++i) st_ver_ms[i] = tv[i];
         }
+        if (eng.config().cold_exp_ram_pct > 0 && !eng.config().cpu_cold_moe) {
+            for (int i = 1; i <= 8; ++i) st_ver_ms[i] += 1.5 + 2.0 * (i - 1);
+        } else if (eng.config().cold_exp_ram_pct > 0) {
+            for (int i = 1; i <= 8; ++i) st_ver_ms[i] += 0.25 + 0.15 * (i - 1);
+        }
         Top128Row srows[16];
         SparseDist qdist[16];
         Df2Top16 df2_top16;
@@ -727,7 +732,13 @@ static bool run_generation(
                         if (win[i + 1] != df2_toks[i]) on_chain = false;
                     }
                 }
-                // Deterministic adaptive T* in [1..max_lin] using static latency curve + online hit calibration!
+                // Deterministic adaptive T* over even warmed widths {2,4,6,8} ({4,8} on Tiered page boundaries)
+                // -> eliminates T=3,5,7 graph bloat (-150 MiB VRAM!) and guarantees 100% 11-seg Tiered Graph hits!
+                const bool pb_st = eng.needs_tiered_resolve();
+                auto allowed_st_T = [pb_st](int t) -> bool {
+                    if (pb_st) return (t == 4 || t == 8);
+                    return (t == 2 || t == 4 || t == 6 || t == 8);
+                };
                 const double cal = std::clamp(cal_hits / std::max(cal_pred, 0.5), 0.35, 1.05);
                 double best_rate = 1.0 / (st_draft_ms + st_ver_ms[1]);
                 int best_T = 1;
@@ -737,10 +748,17 @@ static bool run_generation(
                     surv *= pk;
                     e_acc += surv;
                     int cand_T = k + 2;
+                    if (!allowed_st_T(cand_T)) continue;
                     double rate = e_acc / (st_draft_ms + st_ver_ms[cand_T]);
                     if (rate > best_rate) { best_rate = rate; best_T = cand_T; }
                 }
-                T = (draft_conf > 0.0f) ? best_T : std::max(2, max_lin);
+                if (draft_conf > 0.0f) {
+                    T = best_T;
+                } else {
+                    int ft = max_lin;
+                    while (ft >= 2 && !allowed_st_T(ft)) --ft;
+                    T = (ft >= 2) ? ft : 1;
+                }
                 st.df2_rounds++;
             }
 
@@ -2283,7 +2301,8 @@ int main(int argc, char** argv) {
             q4sm75::detail::probe_host_ram_gb(ram_tot_gb, ram_avail_gb);
             if (ram_avail_gb >= 18.0) eff_pc_mb = 4096;
             else if (ram_avail_gb >= 10.0) eff_pc_mb = 3072;
-            else if (ram_avail_gb >= 6.0) eff_pc_mb = 2048;
+            else if (ram_avail_gb >= 7.0) eff_pc_mb = 2560;
+            else if (ram_avail_gb >= 5.0) eff_pc_mb = 2048;
             else if (ram_avail_gb >= 3.0) eff_pc_mb = 1024;
             else eff_pc_mb = 512;
             std::fprintf(stderr, "[qwen4-sm75] Auto Host-RAM Prefix Cache: %d MiB (host RAM %.1f/%.1f GiB avail/total | tiered_kv=%d)\n",

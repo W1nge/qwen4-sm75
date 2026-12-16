@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """OpenAI-compatible HTTP/SSE server + live telemetry monitor console for Qwen4-35B-A3B SM75/SM80 Engine."""
 import argparse
+import array
 import collections
+import hashlib
 import json
 import os
 import pathlib
@@ -76,6 +78,7 @@ CTRL_ID_TO_STR = {
 }
 
 VALID_REASONING_EFFORTS = ("xhigh", "high", "low", "off")
+_EFFORT_RANK = {"off": 0, "low": 1, "high": 2, "xhigh": 3}
 
 MIRROR_BASES = {
     "hf-mirror": "https://hf-mirror.com",
@@ -339,8 +342,8 @@ def build_plain_tokenizer(tok_path: str):
     return tok_full, tok_plain
 
 
-def resolve_reasoning_effort(enable_thinking=None, reasoning_effort=None) -> str:
-    """Resolve official Qwen4 reasoning effort in {'xhigh', 'high', 'low', 'off'}."""
+def resolve_reasoning_effort(enable_thinking=None, reasoning_effort=None, cap_effort=None) -> str:
+    """Resolve official Qwen4 reasoning effort in {'xhigh', 'high', 'low', 'off'}, with optional server ceiling."""
     eff = None
     if reasoning_effort is not None and str(reasoning_effort).strip() != "":
         raw = str(reasoning_effort).strip().lower()
@@ -358,12 +361,155 @@ def resolve_reasoning_effort(enable_thinking=None, reasoning_effort=None) -> str
             eff = "high"
 
     if enable_thinking is False:
-        return "off"
-    if enable_thinking is True:
+        res = "off"
+    elif enable_thinking is True:
         if eff == "off":
-            return "off"
-        return eff if eff is not None else "high"
-    return eff if eff is not None else "high"
+            res = "off"
+        else:
+            res = eff if eff is not None else "high"
+    else:
+        res = eff if eff is not None else "high"
+
+    if cap_effort in ("low", "high") and _EFFORT_RANK.get(res, 2) > _EFFORT_RANK[cap_effort]:
+        res = cap_effort
+    return res
+
+
+def _norm_text_sig(text: str) -> str:
+    return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()
+
+
+def _canonicalize_tool_calls(tool_calls) -> tuple:
+    """Return (tuple_of_ids, canonical_sha256) invariant to JSON spacing and tool parameter key reordering."""
+    if not tool_calls:
+        return ((), "")
+    ids = []
+    norm = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        cid = tc.get("id")
+        if cid:
+            ids.append(str(cid))
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            name = str(fn.get("name", ""))
+            args = fn.get("arguments")
+        else:
+            name = str(tc.get("name", ""))
+            args = tc.get("arguments")
+            if args is None and "input" in tc:
+                args = tc.get("input")
+        if isinstance(args, str):
+            stripped = args.strip()
+            if not stripped:
+                args = {}
+            else:
+                try:
+                    parsed = json.loads(stripped)
+                    args = parsed if isinstance(parsed, dict) else {"value": parsed}
+                except Exception:
+                    args = {"raw": args}
+        elif args is None:
+            args = {}
+        norm.append((name, args))
+    if not norm:
+        return ((), "")
+    payload = json.dumps(norm, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return (tuple(ids), hashlib.sha256(payload.encode("utf-8")).hexdigest())
+
+
+class AssistantReplayCache:
+    """Thread-safe LRU cache of raw generated assistant token IDs (V20.2.2).
+    Prevents multi-turn prefix cache misses when agent clients (e.g. Claude Code) reorder tool parameter keys
+    or normalize whitespace between </think>, text, and <tool_call>, while strictly falling back to the Jinja
+    template whenever thinking/text/arguments are modified or cleared (e.g. clear_thinking).
+    """
+
+    def __init__(self, max_entries: int = 256, max_total_tokens: int = 2_000_000):
+        self.max_entries = max(1, int(max_entries))
+        self.max_total_tokens = max(1024, int(max_total_tokens))
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._total_tokens = 0
+        self._entries = collections.OrderedDict()  # entry_id -> dict
+        self._by_tool_ids = {}                     # tuple(tool_ids) -> entry_id
+        self._by_content = {}                      # (think_sig, text_sig, tool_sig) -> entry_id
+        self.hits = 0
+        self.misses = 0
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._by_tool_ids.clear()
+            self._by_content.clear()
+            self._total_tokens = 0
+
+    def _evict_entry_locked(self, eid: int):
+        ent = self._entries.pop(eid, None)
+        if ent is None:
+            return
+        self._total_tokens -= len(ent["ids"])
+        tids = ent["tool_ids"]
+        if tids and self._by_tool_ids.get(tids) == eid:
+            del self._by_tool_ids[tids]
+        ckey = ent["content_key"]
+        if self._by_content.get(ckey) == eid:
+            del self._by_content[ckey]
+
+    def record(self, raw_ids, reasoning: str, content_str: str, tool_calls, effort_off: bool = False):
+        body = list(raw_ids) if raw_ids else []
+        while body and body[-1] in EOS_IDS:
+            body.pop()
+        if effort_off:
+            after_think_open = [THINK_CLOSE_ID] + body
+        else:
+            after_think_open = body
+        if not after_think_open or len(after_think_open) > self.max_total_tokens:
+            return
+        packed = array.array("I", after_think_open)
+        think_sig = _norm_text_sig(reasoning)
+        text_sig = _norm_text_sig(content_str)
+        tool_ids, tool_sig = _canonicalize_tool_calls(tool_calls)
+        ckey = (think_sig, text_sig, tool_sig)
+        with self._lock:
+            self._seq += 1
+            eid = self._seq
+            self._entries[eid] = {
+                "ids": packed,
+                "think_sig": think_sig,
+                "text_sig": text_sig,
+                "tool_sig": tool_sig,
+                "tool_ids": tool_ids,
+                "content_key": ckey,
+            }
+            self._total_tokens += len(packed)
+            if tool_ids:
+                self._by_tool_ids[tool_ids] = eid
+            self._by_content[ckey] = eid
+            while len(self._entries) > self.max_entries or self._total_tokens > self.max_total_tokens:
+                old_eid = next(iter(self._entries))
+                if old_eid == eid:
+                    break
+                self._evict_entry_locked(old_eid)
+
+    def lookup(self, reasoning: str, content_str: str, tool_calls):
+        think_sig = _norm_text_sig(reasoning)
+        text_sig = _norm_text_sig(content_str)
+        tool_ids, tool_sig = _canonicalize_tool_calls(tool_calls)
+        ckey = (think_sig, text_sig, tool_sig)
+        with self._lock:
+            eid = self._by_tool_ids.get(tool_ids) if tool_ids else None
+            ent = self._entries.get(eid) if eid is not None else None
+            if ent is None or ent["content_key"] != ckey:
+                eid = self._by_content.get(ckey)
+                ent = self._entries.get(eid) if eid is not None else None
+            if ent is not None and ent["content_key"] == ckey:
+                self._entries.move_to_end(eid)
+                self.hits += 1
+                return ent["ids"]
+            self.misses += 1
+            return None
 
 
 def _render_content_segments(content) -> list:
@@ -537,9 +683,10 @@ def _reorder_tool_messages(messages: list) -> list:
 
 
 def render_chat_segments(messages, enable_thinking=None, reasoning_effort=None,
-                         tools=None, preserve_thinking=True, add_generation_prompt=True) -> list:
+                         tools=None, preserve_thinking=True, add_generation_prompt=True,
+                         replay_cache=None, cap_effort=None) -> list:
     """1:1 official Qwen4 GGUF chat template producing anti-injection control-ID + text segments."""
-    effort = resolve_reasoning_effort(enable_thinking=enable_thinking, reasoning_effort=reasoning_effort)
+    effort = resolve_reasoning_effort(enable_thinking=enable_thinking, reasoning_effort=reasoning_effort, cap_effort=cap_effort)
     keep_think = True if preserve_thinking is None else bool(preserve_thinking)
     segs = [IM_START_ID, f"system\nReasoning effort is set to {effort}."]
     if tools:
@@ -582,14 +729,20 @@ def render_chat_segments(messages, enable_thinking=None, reasoning_effort=None,
                 if isinstance(content_segs[-1], str):
                     content_segs[-1] = content_segs[-1].rstrip()
                 content_segs = [s for s in content_segs if s != ""]
-            segs.extend([IM_START_ID, "assistant\n", THINK_OPEN_ID])
-            if reasoning:
-                segs.append(reasoning)
-            segs.append(THINK_CLOSE_ID)
-            segs.extend(content_segs)
-            if m.get("tool_calls"):
-                segs.extend(_render_tool_calls_segments(m["tool_calls"]))
-            segs.extend([IM_END_ID, "\n"])
+            replayed_ids = None
+            if replay_cache is not None and all(isinstance(s, str) for s in content_segs):
+                replayed_ids = replay_cache.lookup(reasoning, "".join(content_segs), m.get("tool_calls") or [])
+            if replayed_ids is not None:
+                segs.extend([IM_START_ID, "assistant\n", THINK_OPEN_ID, ("raw_ids", replayed_ids), IM_END_ID, "\n"])
+            else:
+                segs.extend([IM_START_ID, "assistant\n", THINK_OPEN_ID])
+                if reasoning:
+                    segs.append(reasoning)
+                segs.append(THINK_CLOSE_ID)
+                segs.extend(content_segs)
+                if m.get("tool_calls"):
+                    segs.extend(_render_tool_calls_segments(m["tool_calls"]))
+                segs.extend([IM_END_ID, "\n"])
         elif role == "tool":
             segs.append(IM_START_ID)
             segs.append("tool\n")
@@ -616,7 +769,7 @@ def render_segments_to_str(segments: list) -> str:
     for s in segments:
         if isinstance(s, int):
             parts.append(CTRL_ID_TO_STR.get(s, ""))
-        elif s:
+        elif isinstance(s, str) and s:
             parts.append(s)
     return "".join(parts)
 
@@ -637,6 +790,9 @@ def encode_chat_segments(tok_plain, segments: list) -> list:
         if isinstance(seg, int):
             flush_text()
             ids.append(seg)
+        elif isinstance(seg, tuple) and len(seg) == 2 and seg[0] == "raw_ids":
+            flush_text()
+            ids.extend(seg[1])
         elif seg:
             text_buf.append(seg)
     flush_text()
@@ -841,7 +997,7 @@ def _extract_anthropic_tool_result_text(blk: dict) -> str:
     return txt
 
 
-def anthropic_to_internal(req: dict) -> dict:
+def anthropic_to_internal(req: dict, cap_effort=None) -> dict:
     """Convert native Anthropic /v1/messages request into internal Qwen4 chat representation."""
     messages = []
     # 1. System prompt (string or list of blocks)
@@ -966,7 +1122,7 @@ def anthropic_to_internal(req: dict) -> dict:
             enable_thinking = False
         elif ttype in ("enabled", "adaptive"):
             enable_thinking = True
-    effort = resolve_reasoning_effort(enable_thinking=enable_thinking, reasoning_effort=effort_in)
+    effort = resolve_reasoning_effort(enable_thinking=enable_thinking, reasoning_effort=effort_in, cap_effort=cap_effort)
 
     # 5. Stop sequences
     stops = req.get("stop_sequences")
@@ -1686,6 +1842,7 @@ class Sm75Worker:
         self.proc = None
         self.tok = None
         self.tok_plain = None
+        self.replay_cache = AssistantReplayCache()
         self.is_demo = bool(args.ui_demo)
         self._boot_gen = 0
 
@@ -1774,6 +1931,7 @@ class Sm75Worker:
             self._boot_gen += 1
             gen = self._boot_gen
             self._stop_proc()
+            self.replay_cache.clear()
             self.args.gguf = saved["gguf"]
             self.args.trunk = ""
             self.args.ple = ""
@@ -2594,10 +2752,12 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 stop_sequences = []
 
             guard_on = not bool(getattr(worker.args, "no_default_sampling_guard", False))
+            cap_effort = getattr(worker.args, "cap_effort", None)
             sp = resolve_sampling_params(req, guard_enabled=guard_on)
-            effort = resolve_reasoning_effort(enable_thinking=enable_thinking, reasoning_effort=reasoning_effort)
+            effort = resolve_reasoning_effort(enable_thinking=enable_thinking, reasoning_effort=reasoning_effort, cap_effort=cap_effort)
             eff_thinking = (effort != "off")
 
+            replay_cache = getattr(worker, "replay_cache", None)
             segments = render_chat_segments(
                 messages,
                 enable_thinking=enable_thinking,
@@ -2605,6 +2765,8 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 tools=tools if tools else None,
                 preserve_thinking=preserve_thinking,
                 add_generation_prompt=True,
+                replay_cache=replay_cache,
+                cap_effort=cap_effort,
             )
             prompt_ids = encode_chat_segments(worker.tok_plain, segments)
             if not prompt_ids:
@@ -2650,22 +2812,29 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                         cancel_flag[0] = True
 
                 tc_idx = 0
+                raw_gen_ids = []
+                rec_think = []
+                rec_text = []
+                rec_tcs = []
                 def emit_events(ev_list):
                     nonlocal tc_idx
                     for ev_type, ev_val in ev_list:
                         if ev_type == "thinking":
+                            rec_think.append(ev_val)
                             send_sse({
                                 "id": cid, "object": "chat.completion.chunk", "created": created,
                                 "model": worker.model_name,
                                 "choices": [{"index": 0, "delta": {"reasoning_content": ev_val}, "finish_reason": None}],
                             })
                         elif ev_type == "text":
+                            rec_text.append(ev_val)
                             send_sse({
                                 "id": cid, "object": "chat.completion.chunk", "created": created,
                                 "model": worker.model_name,
                                 "choices": [{"index": 0, "delta": {"content": ev_val}, "finish_reason": None}],
                             })
                         elif ev_type == "tool_call":
+                            rec_tcs.append(ev_val)
                             send_sse({
                                 "id": cid, "object": "chat.completion.chunk", "created": created,
                                 "model": worker.model_name,
@@ -2695,6 +2864,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                     seed=sp["seed"], req_id=cid, cancel_flag=cancel_flag,
                 ):
                     if kind == "tok":
+                        raw_gen_ids.append(val)
                         evs = parser.feed(val)
                         if evs:
                             emit_events(evs)
@@ -2706,6 +2876,11 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 rem_evs = parser.finish()
                 if rem_evs and not client_gone:
                     emit_events(rem_evs)
+                if replay_cache is not None and not client_gone and parser.stopped_by is None and raw_gen_ids:
+                    replay_cache.record(
+                        raw_gen_ids, "".join(rec_think), "".join(rec_text), rec_tcs,
+                        effort_off=(not eff_thinking),
+                    )
 
                 prefix_hit = int(stats.get("prefix_hit", 0))
                 if parser.tool_calls_emitted > 0:
@@ -2736,6 +2911,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 return
 
             # Non-streaming OpenAI /v1/chat/completions
+            raw_gen_ids = []
             think_parts = []
             text_parts = []
             tool_calls_out = []
@@ -2764,12 +2940,18 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 seed=sp["seed"], req_id=cid, cancel_flag=cancel_flag,
             ):
                 if kind == "tok":
+                    raw_gen_ids.append(val)
                     collect_events(parser.feed(val))
                     if parser.should_stop:
                         cancel_flag[0] = True
                 elif kind == "done":
                     stats = val
             collect_events(parser.finish())
+            if replay_cache is not None and parser.stopped_by is None and raw_gen_ids:
+                replay_cache.record(
+                    raw_gen_ids, "".join(think_parts), "".join(text_parts), tool_calls_out,
+                    effort_off=(not eff_thinking),
+                )
 
             prefix_hit = int(stats.get("prefix_hit", 0))
             full_text = "".join(text_parts)
@@ -2804,7 +2986,9 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
             if worker.is_demo or worker.tok_plain is None:
                 self._send_json(200, {"input_tokens": max(1, len(json.dumps(req)) // 4)})
                 return
-            conv = anthropic_to_internal(req)
+            cap_effort = getattr(worker.args, "cap_effort", None)
+            replay_cache = getattr(worker, "replay_cache", None)
+            conv = anthropic_to_internal(req, cap_effort=cap_effort)
             segments = render_chat_segments(
                 conv["messages"],
                 enable_thinking=conv["enable_thinking"],
@@ -2812,6 +2996,8 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 tools=conv["tools"] if conv["tools"] else None,
                 preserve_thinking=conv["preserve_thinking"],
                 add_generation_prompt=True,
+                replay_cache=replay_cache,
+                cap_effort=cap_effort,
             )
             prompt_ids = encode_chat_segments(worker.tok_plain, segments)
             self._send_json(200, {"input_tokens": len(prompt_ids)})
@@ -2820,7 +3006,9 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
             if worker.is_demo:
                 self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": "Anthropic API unavailable in --ui-demo mode"}})
                 return
-            conv = anthropic_to_internal(req)
+            cap_effort = getattr(worker.args, "cap_effort", None)
+            replay_cache = getattr(worker, "replay_cache", None)
+            conv = anthropic_to_internal(req, cap_effort=cap_effort)
             req_model = str(req.get("model") or worker.model_name)
             stream = bool(req.get("stream", False))
             req_max = req.get("max_tokens")
@@ -2835,6 +3023,8 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 tools=conv["tools"] if conv["tools"] else None,
                 preserve_thinking=conv["preserve_thinking"],
                 add_generation_prompt=True,
+                replay_cache=replay_cache,
+                cap_effort=cap_effort,
             )
             prompt_ids = encode_chat_segments(worker.tok_plain, segments)
             if not prompt_ids:
@@ -2901,6 +3091,10 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
 
                 block_idx = -1
                 open_block_type = None  # None | "thinking" | "text"
+                raw_gen_ids = []
+                rec_think = []
+                rec_text = []
+                rec_tcs = []
 
                 def close_open_block():
                     nonlocal open_block_type
@@ -2919,6 +3113,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                     nonlocal block_idx, open_block_type
                     for ev_type, ev_val in ev_list:
                         if ev_type == "thinking":
+                            rec_think.append(ev_val)
                             if open_block_type != "thinking":
                                 close_open_block()
                                 block_idx += 1
@@ -2934,6 +3129,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                                 "delta": {"type": "thinking_delta", "thinking": ev_val},
                             })
                         elif ev_type == "text":
+                            rec_text.append(ev_val)
                             if open_block_type != "text":
                                 close_open_block()
                                 block_idx += 1
@@ -2949,6 +3145,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                                 "delta": {"type": "text_delta", "text": ev_val},
                             })
                         elif ev_type == "tool_call":
+                            rec_tcs.append(ev_val)
                             close_open_block()
                             block_idx += 1
                             send_ev("content_block_start", {
@@ -2979,6 +3176,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                     seed=sp["seed"], req_id=msg_id, cancel_flag=cancel_flag,
                 ):
                     if kind == "tok":
+                        raw_gen_ids.append(val)
                         evs = parser.feed(val)
                         if evs:
                             emit_anthropic_events(evs)
@@ -2992,6 +3190,11 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                     emit_anthropic_events(rem_evs)
                 if not client_gone:
                     close_open_block()
+                if replay_cache is not None and not client_gone and parser.stopped_by is None and raw_gen_ids:
+                    replay_cache.record(
+                        raw_gen_ids, "".join(rec_think), "".join(rec_text), rec_tcs,
+                        effort_off=(not conv["enable_thinking"]),
+                    )
 
                 prefix_hit = int(stats.get("prefix_hit", 0))
                 n_gen = int(stats.get("n_gen", 0))
@@ -3018,6 +3221,7 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 return
 
             # Non-streaming Anthropic /v1/messages
+            raw_gen_ids = []
             think_parts = []
             text_parts = []
             tool_blocks = []
@@ -3044,12 +3248,18 @@ def make_handler(worker: Sm75Worker, hub: TelemetryHub, downloader: ModelDownloa
                 seed=sp["seed"], req_id=msg_id, cancel_flag=cancel_flag,
             ):
                 if kind == "tok":
+                    raw_gen_ids.append(val)
                     collect_anth(parser.feed(val))
                     if parser.should_stop:
                         cancel_flag[0] = True
                 elif kind == "done":
                     stats = val
             collect_anth(parser.finish())
+            if replay_cache is not None and parser.stopped_by is None and raw_gen_ids:
+                replay_cache.record(
+                    raw_gen_ids, "".join(think_parts), "".join(text_parts), tool_blocks,
+                    effort_off=(not conv["enable_thinking"]),
+                )
 
             content_blocks = []
             full_think = "".join(think_parts).strip("\n")
@@ -3161,6 +3371,7 @@ def main():
     ap.add_argument("--models-dir", default=str(MODELS_DIR), help="Target directory for --download-models")
     ap.add_argument("--prefix-cache-mb", type=int, default=-1, help="Host-RAM prefix cache budget in MiB (-1=auto by available RAM, 0=off)")
     ap.add_argument("--no-default-sampling-guard", action="store_true", help="Disable automatic top_p=0.95/top_k=20 guard when temperature>0 and top_p/top_k omitted")
+    ap.add_argument("--cap-effort", default=None, choices=["low", "high"], help="Optional ceiling for client reasoning_effort (e.g. --cap-effort high caps xhigh -> high)")
     ap.add_argument("--crazy", action="store_true")
     ap.add_argument("--crazy-v7", action="store_true")
     ap.add_argument("--crazy-v6", action="store_true")

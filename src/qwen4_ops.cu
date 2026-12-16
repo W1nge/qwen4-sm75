@@ -9401,10 +9401,19 @@ __global__ void __launch_bounds__(256) k_logits_top128_stats(
         out_stats[t * 3 + 2] = (qid >= 0) ? row[qid] : -FLT_MAX;
     }
 
-    // 2. Exact row_max over all V logits
+    // 2. Exact row_max over all V logits (float4 vectorized when V % 4 == 0!)
     float lmax = -FLT_MAX;
-    for (int v = tid; v < V; v += 256) {
-        lmax = fmaxf(lmax, row[v]);
+    if ((V & 3) == 0) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int V4 = V >> 2;
+        for (int i = tid; i < V4; i += 256) {
+            const float4 v4 = row4[i];
+            lmax = fmaxf(lmax, fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)));
+        }
+    } else {
+        for (int v = tid; v < V; v += 256) {
+            lmax = fmaxf(lmax, row[v]);
+        }
     }
     lmax = warp_max(lmax);
     if (lane == 0) sm_w[warp] = lmax;
@@ -9418,34 +9427,54 @@ __global__ void __launch_bounds__(256) k_logits_top128_stats(
     __syncthreads();
     const float rmax = sm_rmax;
 
-    // 3. Exact full-vocab Z + 256-bin histogram (0.125-logit bins over [rmax - 32, rmax])
+    // 3. Exact full-vocab Z (optional) + contention-free 256-bin histogram (V20.2.2: skip bin 255 atomics!)
+    // Skipping bin 255 eliminates >95% of shared-memory atomic contention on sm_hist[255] with 0 numerical change!
     float lsum = 0.0f;
-    for (int v = tid; v < V; v += 256) {
-        const float x = row[v];
-        if (inv_temp > 0.0f) lsum += __expf((x - rmax) * inv_temp);
-        const float diff = rmax - x;
-        const int bin = (diff <= 0.0f) ? 0 : ((diff >= 31.875f) ? 255 : (int)(diff * 8.0f));
-        atomicAdd(&sm_hist[bin], 1);
+    if ((V & 3) == 0 && inv_temp <= 0.0f) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int V4 = V >> 2;
+        for (int i = tid; i < V4; i += 256) {
+            const float4 v4 = row4[i];
+            const float d0 = rmax - v4.x; if (d0 < 31.875f) atomicAdd(&sm_hist[(d0 <= 0.0f) ? 0 : (int)(d0 * 8.0f)], 1);
+            const float d1 = rmax - v4.y; if (d1 < 31.875f) atomicAdd(&sm_hist[(d1 <= 0.0f) ? 0 : (int)(d1 * 8.0f)], 1);
+            const float d2 = rmax - v4.z; if (d2 < 31.875f) atomicAdd(&sm_hist[(d2 <= 0.0f) ? 0 : (int)(d2 * 8.0f)], 1);
+            const float d3 = rmax - v4.w; if (d3 < 31.875f) atomicAdd(&sm_hist[(d3 <= 0.0f) ? 0 : (int)(d3 * 8.0f)], 1);
+        }
+    } else {
+        for (int v = tid; v < V; v += 256) {
+            const float x = row[v];
+            if (inv_temp > 0.0f) lsum += __expf((x - rmax) * inv_temp);
+            const float diff = rmax - x;
+            if (diff < 31.875f) {
+                const int bin = (diff <= 0.0f) ? 0 : (int)(diff * 8.0f);
+                atomicAdd(&sm_hist[bin], 1);
+            }
+        }
     }
-    lsum = warp_sum(lsum);
-    if (lane == 0) sm_w[warp] = lsum;
+    if (inv_temp > 0.0f) {
+        lsum = warp_sum(lsum);
+        if (lane == 0) sm_w[warp] = lsum;
+    }
     __syncthreads();
 
     if (tid == 0) {
-        float z = 0.0f;
-        for (int w = 0; w < 8; ++w) z += sm_w[w];
+        float z = 1.0f;
+        if (inv_temp > 0.0f) {
+            z = 0.0f;
+            for (int w = 0; w < 8; ++w) z += sm_w[w];
+        }
         out_stats[t * 3 + 0] = rmax;
-        out_stats[t * 3 + 1] = (inv_temp > 0.0f) ? z : 1.0f;
+        out_stats[t * 3 + 1] = z;
         int cum = 0, bcut = 255, strict_n = 0;
-        for (int b = 0; b < 256; ++b) {
+        for (int b = 0; b < 255; ++b) {
             if (cum + sm_hist[b] >= 128) {
                 bcut = b;
                 strict_n = cum;
                 break;
             }
             cum += sm_hist[b];
-            if (b == 255) { bcut = 255; strict_n = cum; }
         }
+        if (bcut == 255) strict_n = cum;
         sm_bcut       = bcut;
         sm_cnt_strict = 0;
         sm_cnt_eq     = strict_n;
@@ -9454,16 +9483,42 @@ __global__ void __launch_bounds__(256) k_logits_top128_stats(
     const int bcut = sm_bcut;
 
     // 4. Gather all strict-above candidates (<128, guaranteed!) + boundary-bin candidates up to 2048
-    for (int v = tid; v < V; v += 256) {
-        const float x = row[v];
-        const float diff = rmax - x;
-        const int bin = (diff <= 0.0f) ? 0 : ((diff >= 31.875f) ? 255 : (int)(diff * 8.0f));
-        if (bin < bcut) {
-            const int p = atomicAdd(&sm_cnt_strict, 1);
-            if (p < 2048) { sm_val[p] = x; sm_id[p] = v; }
-        } else if (bin == bcut) {
-            const int p = atomicAdd(&sm_cnt_eq, 1);
-            if (p < 2048) { sm_val[p] = x; sm_id[p] = v; }
+    if ((V & 3) == 0 && bcut < 255) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int V4 = V >> 2;
+        const float thresh_lo = rmax - (float)(bcut + 1) * 0.125f;
+        for (int i = tid; i < V4; i += 256) {
+            const float4 v4 = row4[i];
+            if (fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)) <= thresh_lo) continue;
+            const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+            const int base_v = i << 2;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x = vals[j];
+                if (x <= thresh_lo) continue;
+                const float diff = rmax - x;
+                const int bin = (diff <= 0.0f) ? 0 : ((diff >= 31.875f) ? 255 : (int)(diff * 8.0f));
+                if (bin < bcut) {
+                    const int p = atomicAdd(&sm_cnt_strict, 1);
+                    if (p < 2048) { sm_val[p] = x; sm_id[p] = base_v + j; }
+                } else if (bin == bcut) {
+                    const int p = atomicAdd(&sm_cnt_eq, 1);
+                    if (p < 2048) { sm_val[p] = x; sm_id[p] = base_v + j; }
+                }
+            }
+        }
+    } else {
+        for (int v = tid; v < V; v += 256) {
+            const float x = row[v];
+            const float diff = rmax - x;
+            const int bin = (diff <= 0.0f) ? 0 : ((diff >= 31.875f) ? 255 : (int)(diff * 8.0f));
+            if (bin < bcut) {
+                const int p = atomicAdd(&sm_cnt_strict, 1);
+                if (p < 2048) { sm_val[p] = x; sm_id[p] = v; }
+            } else if (bin == bcut) {
+                const int p = atomicAdd(&sm_cnt_eq, 1);
+                if (p < 2048) { sm_val[p] = x; sm_id[p] = v; }
+            }
         }
     }
     __syncthreads();

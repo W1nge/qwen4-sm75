@@ -503,10 +503,14 @@ private:
     float*   h_samp_tvals_pin_ = nullptr; // [MAX_T, 128]
     float*   h_samp_stats_pin_ = nullptr; // [MAX_T, 3]
     cudaGraphExec_t graph_t1_samp_ = nullptr;
+    cudaGraphExec_t graph_t1_samp_seg_last_ = nullptr;
     cudaGraphExec_t graph_ver_samp_[MAX_T + 1] = {};
+    cudaGraphExec_t graph_ver_samp_seg_last_[MAX_T + 1] = {};
     bool ensure_samp_bufs();
     bool ensure_graph_t1_samp(std::string& err);
+    bool ensure_graph_t1_samp_seg_last(std::string& err);
     bool ensure_graph_ver_samp(int T, std::string& err);
+    bool ensure_graph_ver_samp_seg_last(int T, std::string& err);
 
     // Conversation position & PLE predecessor context
     int pos_ = 0;

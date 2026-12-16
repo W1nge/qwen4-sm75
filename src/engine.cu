@@ -145,6 +145,7 @@ void Qwen4Sm75Engine::destroy() {
     graph_t1_seg_ready_ = false;
     graph_t1_seg_tried_ = false;
     if (graph_t1_samp_) { cudaGraphExecDestroy(graph_t1_samp_); graph_t1_samp_ = nullptr; }
+    if (graph_t1_samp_seg_last_) { cudaGraphExecDestroy(graph_t1_samp_seg_last_); graph_t1_samp_seg_last_ = nullptr; }
     for (int i = 0; i < 2; ++i) {
         if (graph_pf_[i]) { cudaGraphExecDestroy(graph_pf_[i]); graph_pf_[i] = nullptr; }
         for (int s = 0; s <= N_QSA; ++s) {
@@ -162,6 +163,7 @@ void Qwen4Sm75Engine::destroy() {
         graph_ver_seg_ready_[i] = false;
         graph_ver_seg_tried_[i] = false;
         if (graph_ver_samp_[i]) { cudaGraphExecDestroy(graph_ver_samp_[i]); graph_ver_samp_[i] = nullptr; }
+        if (graph_ver_samp_seg_last_[i]) { cudaGraphExecDestroy(graph_ver_samp_seg_last_[i]); graph_ver_samp_seg_last_[i] = nullptr; }
     }
     if (graph_com_) { cudaGraphExecDestroy(graph_com_); graph_com_ = nullptr; }
     if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
@@ -2972,7 +2974,7 @@ bool Qwen4Sm75Engine::prefill(const int32_t* tokens, int n_tokens, int32_t& next
                 if (!graph_ver_[4]) ensure_graph_spec(4, gerr);
                 if (need_seg && !graph_ver_seg_tried_[8]) ensure_graph_ver_seg(8, gerr);
                 if (need_seg && !graph_ver_seg_tried_[4]) ensure_graph_ver_seg(4, gerr);
-                if (need_seg && !graph_ver_seg_tried_[16]) ensure_graph_ver_seg(16, gerr);
+                if (need_seg && cfg_.cold_exp_ram_pct == 0 && !graph_ver_seg_tried_[16]) ensure_graph_ver_seg(16, gerr);
             }
         }
     }
@@ -5125,6 +5127,12 @@ bool Qwen4Sm75Engine::ensure_graph_t1_samp(std::string& err) {
     CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture T=1 samp");
     record_forward(1, true, true, false, s_, 256u);
     sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, 1, d_split_, s_);
+    op_logits_top128_stats(d_samp_logits_, nullptr, 0, nullptr, nullptr,
+                           1, V, 0.0f, 1.0f,
+                           d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
+    cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
     cudaGraph_t g = nullptr;
     CK_RET(cudaStreamEndCapture(s_, &g), "end capture T=1 samp");
     CK_RET(cudaGraphInstantiate(&graph_t1_samp_, g, 0), "instantiate T=1 samp");
@@ -5134,11 +5142,37 @@ bool Qwen4Sm75Engine::ensure_graph_t1_samp(std::string& err) {
     return true;
 }
 
+bool Qwen4Sm75Engine::ensure_graph_t1_samp_seg_last(std::string& err) {
+    if (graph_t1_samp_seg_last_) return true;
+    CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture T=1 samp seg_last");
+    record_forward(1, true, true, false, s_, 256u, true, true, false, N_QSA);
+    sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, 1, d_split_, s_);
+    op_logits_top128_stats(d_samp_logits_, nullptr, 0, nullptr, nullptr,
+                           1, V, 0.0f, 1.0f,
+                           d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
+    cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
+    cudaGraph_t g = nullptr;
+    CK_RET(cudaStreamEndCapture(s_, &g), "end capture T=1 samp seg_last");
+    CK_RET(cudaGraphInstantiate(&graph_t1_samp_seg_last_, g, 0), "instantiate T=1 samp seg_last");
+    cudaGraphDestroy(g);
+    CK_RET(cudaGraphUpload(graph_t1_samp_seg_last_, s_), "upload T=1 samp seg_last");
+    CK_RET(cudaStreamSynchronize(s_), "sync T=1 samp seg_last");
+    return true;
+}
+
 bool Qwen4Sm75Engine::ensure_graph_ver_samp(int T, std::string& err) {
     if (graph_ver_samp_[T]) return true;
     CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture ver samp");
     record_forward(T, false, true, true, s_, 256u);
     sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, T, d_split_, s_);
+    op_logits_top128_stats(d_samp_logits_, nullptr, 0, nullptr, nullptr,
+                           T, V, 0.0f, 1.0f,
+                           d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
+    cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  (size_t)T * 128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, (size_t)T * 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    (size_t)T * 3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
     cudaGraph_t g = nullptr;
     CK_RET(cudaStreamEndCapture(s_, &g), "end capture ver samp");
     CK_RET(cudaGraphInstantiate(&graph_ver_samp_[T], g, 0), "instantiate ver samp");
@@ -5148,8 +5182,30 @@ bool Qwen4Sm75Engine::ensure_graph_ver_samp(int T, std::string& err) {
     return true;
 }
 
+bool Qwen4Sm75Engine::ensure_graph_ver_samp_seg_last(int T, std::string& err) {
+    if (T < 2 || T > MAX_T) return false;
+    if (graph_ver_samp_seg_last_[T]) return true;
+    CK_RET(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "begin capture ver samp seg_last");
+    record_forward(T, false, true, true, s_, 256u, true, true, false, N_QSA);
+    sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, T, d_split_, s_);
+    op_logits_top128_stats(d_samp_logits_, nullptr, 0, nullptr, nullptr,
+                           T, V, 0.0f, 1.0f,
+                           d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
+    cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  (size_t)T * 128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, (size_t)T * 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
+    cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    (size_t)T * 3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
+    cudaGraph_t g = nullptr;
+    CK_RET(cudaStreamEndCapture(s_, &g), "end capture ver samp seg_last");
+    CK_RET(cudaGraphInstantiate(&graph_ver_samp_seg_last_[T], g, 0), "instantiate ver samp seg_last");
+    cudaGraphDestroy(g);
+    CK_RET(cudaGraphUpload(graph_ver_samp_seg_last_[T], s_), "upload ver samp seg_last");
+    CK_RET(cudaStreamSynchronize(s_), "sync ver samp seg_last");
+    return true;
+}
+
 bool Qwen4Sm75Engine::step_t1_stochastic(int32_t tok, float temp, float rep_penalty,
                                          const int32_t* rep_ids, int n_rep, Top128Row& out_row, StepTiming* tm) {
+    (void)temp;
     if (!ensure_samp_bufs()) return false;
     CpuColdMoeEngine::StepGuard cpu_guard(cpu_moe_);
     auto t0 = std::chrono::steady_clock::now();
@@ -5170,8 +5226,9 @@ bool Qwen4Sm75Engine::step_t1_stochastic(int32_t tok, float temp, float rep_pena
     cudaMemcpyAsync(d_x0_, h_x0_pin_, D * 4, cudaMemcpyHostToDevice, s_);
     if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, D * 4, cudaMemcpyHostToDevice, s_);
 
+    const bool need_rep = (rep_penalty > 1.0f + 1e-6f);
     int n_rep_eff = 0;
-    if (rep_penalty > 1.0f + 1e-6f && rep_ids && n_rep > 0) {
+    if (need_rep && rep_ids && n_rep > 0) {
         n_rep_eff = std::min(n_rep, MAX_REP_IDS);
         std::memcpy(h_samp_rep_pin_, rep_ids, (size_t)n_rep_eff * sizeof(int32_t));
         cudaMemcpyAsync(d_samp_rep_ids_, h_samp_rep_pin_, (size_t)n_rep_eff * sizeof(int32_t), cudaMemcpyHostToDevice, s_);
@@ -5179,20 +5236,37 @@ bool Qwen4Sm75Engine::step_t1_stochastic(int32_t tok, float temp, float rep_pena
 
     static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
     const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
+    bool fused_top128 = false;
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_t1_samp_, s_);
+        fused_top128 = true;
+    } else if (cfg_.use_graphs && need_tiered_res && ensure_graph_t1_seg(err) && ensure_graph_t1_samp_seg_last(err)) {
+        // V20.2.2: Zero-VRAM reuse of Greedy 11-seg T=1 Segments 0..9 + tiny stochastic seg_last!
+        for (int seg = 0; seg < N_QSA; ++seg) {
+            cudaGraphLaunch(graph_t1_seg_[seg], s_);
+            tiered_kv_.finish_gpu_try_resolve(
+                seg, pos_,
+                d_qsa_blk_list_    + (size_t)seg * QSA_NKV * 512,
+                d_qsa_n_blks_      + (size_t)seg * QSA_NKV,
+                d_qsa_slot_list_   + (size_t)seg * QSA_NKV * 512,
+                d_qsa_slot_n_blks_ + (size_t)seg * QSA_NKV, s_);
+        }
+        cudaGraphLaunch(graph_t1_samp_seg_last_, s_);
+        tiered_last_page_ = pos_ >> 4;
+        fused_top128 = true;
     } else {
         record_forward(1, true, true, false, s_, 256u, true, need_tiered_res);
         if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
         sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, 1, d_split_, s_);
     }
-    const float inv_temp = (temp > 0.0f) ? (1.0f / temp) : 0.0f;
-    op_logits_top128_stats(d_samp_logits_, d_samp_rep_ids_, n_rep_eff, nullptr, nullptr,
-                           1, V, inv_temp, rep_penalty,
-                           d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
-    cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
-    cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
-    cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
+    if (!fused_top128 || need_rep) {
+        op_logits_top128_stats(d_samp_logits_, d_samp_rep_ids_, n_rep_eff, nullptr, nullptr,
+                               1, V, 0.0f, rep_penalty,
+                               d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
+        cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
+        cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
+        cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
+    }
     if (cudaStreamSynchronize(s_) != cudaSuccess) return false;
     auto t2 = std::chrono::steady_clock::now();
 
@@ -5220,6 +5294,7 @@ bool Qwen4Sm75Engine::step_t1_stochastic(int32_t tok, float temp, float rep_pena
 
 bool Qwen4Sm75Engine::verify_window_stochastic(const int32_t* draft_ids, int T, float temp, float rep_penalty,
                                                const int32_t* rep_ids, int n_rep, Top128Row* out_rows, StepTiming* tm) {
+    (void)temp;
     if (T < 2 || T > MAX_T || !ensure_samp_bufs()) return false;
     CpuColdMoeEngine::StepGuard cpu_guard(cpu_moe_);
     auto t0 = std::chrono::steady_clock::now();
@@ -5241,19 +5316,18 @@ bool Qwen4Sm75Engine::verify_window_stochastic(const int32_t* draft_ids, int T, 
         h_meta_pin_[64 + i] = i - 1;
         h_meta_pin_[80 + i] = i;
         reinterpret_cast<uint32_t*>(h_meta_pin_)[96 + i] = (1u << (i + 1)) - 1u;
-        h_samp_q_pin_[i] = (i + 1 < T) ? draft_ids[i + 1] : -1;
     }
     cudaMemcpyAsync(d_pos0_,          h_meta_pin_,      4,     cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(d_draft_ids_,     h_meta_pin_ + 1,  T * 4, cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(d_tree_parent_,   h_meta_pin_ + 64, T * 4, cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(d_tree_depth_,    h_meta_pin_ + 80, T * 4, cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(d_tree_mask_,     h_meta_pin_ + 96, T * 4, cudaMemcpyHostToDevice, s_);
-    cudaMemcpyAsync(d_samp_query_ids_, h_samp_q_pin_,   T * 4, cudaMemcpyHostToDevice, s_);
     cudaMemcpyAsync(d_x0_,            h_x0_pin_, (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
     if (!cfg_.ple_gguf.empty()) cudaMemcpyAsync(d_ple_emb_, h_ple_pin_, (size_t)T * D * 4, cudaMemcpyHostToDevice, s_);
 
+    const bool need_rep = (rep_penalty > 1.0f + 1e-6f);
     int n_rep_eff = 0;
-    if (rep_penalty > 1.0f + 1e-6f && rep_ids && n_rep > 0) {
+    if (need_rep && rep_ids && n_rep > 0) {
         n_rep_eff = std::min(n_rep, MAX_REP_IDS);
         std::memcpy(h_samp_rep_pin_, rep_ids, (size_t)n_rep_eff * sizeof(int32_t));
         cudaMemcpyAsync(d_samp_rep_ids_, h_samp_rep_pin_, (size_t)n_rep_eff * sizeof(int32_t), cudaMemcpyHostToDevice, s_);
@@ -5261,20 +5335,37 @@ bool Qwen4Sm75Engine::verify_window_stochastic(const int32_t* draft_ids, int T, 
 
     static constexpr int kTieredSyncPos = (TieredKvManager::kSinkBlks + TieredKvManager::kLocalRing) * 64 - 32;
     const bool need_tiered_res = tiered_kv_.is_ready() && (pos_ >= kTieredSyncPos) && ((pos_ >> 4) != tiered_last_page_);
+    bool fused_top128 = false;
     if (cfg_.use_graphs && !need_tiered_res) {
         cudaGraphLaunch(graph_ver_samp_[T], s_);
+        fused_top128 = true;
+    } else if (cfg_.use_graphs && need_tiered_res && ensure_graph_ver_seg(T, err) && ensure_graph_ver_samp_seg_last(T, err)) {
+        // V20.2.2: Zero-VRAM reuse of Greedy 11-seg Verify Segments 0..9 + tiny stochastic seg_last!
+        for (int seg = 0; seg < N_QSA; ++seg) {
+            cudaGraphLaunch(graph_ver_seg_[T][seg], s_);
+            tiered_kv_.finish_gpu_try_resolve(
+                seg, pos_,
+                d_qsa_blk_list_    + (size_t)seg * QSA_NKV * 512,
+                d_qsa_n_blks_      + (size_t)seg * QSA_NKV,
+                d_qsa_slot_list_   + (size_t)seg * QSA_NKV * 512,
+                d_qsa_slot_n_blks_ + (size_t)seg * QSA_NKV, s_);
+        }
+        cudaGraphLaunch(graph_ver_samp_seg_last_[T], s_);
+        tiered_last_page_ = pos_ >> 4;
+        fused_top128 = true;
     } else {
         record_forward(T, false, true, true, s_, 256u, true, need_tiered_res);
         if (need_tiered_res) tiered_last_page_ = pos_ >> 4;
         sm75_matmul(lm_head_, act_d_, nullptr, d_samp_logits_, T, d_split_, s_);
     }
-    const float inv_temp = (temp > 0.0f) ? (1.0f / temp) : 0.0f;
-    op_logits_top128_stats(d_samp_logits_, d_samp_rep_ids_, n_rep_eff, d_draft_ids_, d_samp_query_ids_,
-                           T, V, inv_temp, rep_penalty,
-                           d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
-    cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  (size_t)T * 128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
-    cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, (size_t)T * 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
-    cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    (size_t)T * 3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
+    if (!fused_top128 || need_rep) {
+        op_logits_top128_stats(d_samp_logits_, d_samp_rep_ids_, n_rep_eff, d_draft_ids_, nullptr,
+                               T, V, 0.0f, rep_penalty,
+                               d_samp_top_ids_, d_samp_top_vals_, d_samp_stats_, s_);
+        cudaMemcpyAsync(h_samp_tids_pin_,  d_samp_top_ids_,  (size_t)T * 128 * sizeof(int32_t), cudaMemcpyDeviceToHost, s_);
+        cudaMemcpyAsync(h_samp_tvals_pin_, d_samp_top_vals_, (size_t)T * 128 * sizeof(float),   cudaMemcpyDeviceToHost, s_);
+        cudaMemcpyAsync(h_samp_stats_pin_, d_samp_stats_,    (size_t)T * 3 * sizeof(float),     cudaMemcpyDeviceToHost, s_);
+    }
     if (cudaStreamSynchronize(s_) != cudaSuccess) return false;
     auto t2 = std::chrono::steady_clock::now();
 
@@ -5298,12 +5389,26 @@ bool Qwen4Sm75Engine::commit_stochastic(const int32_t* draft_ids, int T, int kee
     if (keep < 1 || keep > T || T > MAX_T) return false;
     h_meta_pin_[32] = keep;
     for (int i = 0; i < keep; ++i) h_meta_pin_[34 + i] = i;
-    cudaMemcpyAsync(d_keep_,     h_meta_pin_ + 32, 4,        cudaMemcpyHostToDevice, s_);
-    cudaMemcpyAsync(d_win_path_, h_meta_pin_ + 34, keep * 4, cudaMemcpyHostToDevice, s_);
-    if (cfg_.use_graphs && graph_com_) {
-        cudaGraphLaunch(graph_com_, s_);
+    // V20.2.2: Overlap Commit Graph on secondary stream s_sh_ with next round's DFlash2 (identical to Greedy!)
+    if (cfg_.commit_mode == 2 || !s_sh_) {
+        cudaMemcpyAsync(d_keep_,     h_meta_pin_ + 32, 4,        cudaMemcpyHostToDevice, s_);
+        cudaMemcpyAsync(d_win_path_, h_meta_pin_ + 34, keep * 4, cudaMemcpyHostToDevice, s_);
+        if (cfg_.use_graphs && graph_com_) {
+            cudaGraphLaunch(graph_com_, s_);
+        } else {
+            record_commit(s_);
+        }
+        commit_pending_ = false;
     } else {
-        record_commit(s_);
+        cudaMemcpyAsync(d_keep_,     h_meta_pin_ + 32, 4,        cudaMemcpyHostToDevice, s_sh_);
+        cudaMemcpyAsync(d_win_path_, h_meta_pin_ + 34, keep * 4, cudaMemcpyHostToDevice, s_sh_);
+        if (cfg_.use_graphs && graph_com_) {
+            cudaGraphLaunch(graph_com_, s_sh_);
+        } else {
+            record_commit(s_sh_);
+        }
+        cudaEventRecord(ev_join_, s_sh_);
+        commit_pending_ = true;
     }
     for (int i = 0; i < keep; ++i) {
         ple_ctx_[0] = ple_ctx_[1];
@@ -5311,7 +5416,10 @@ bool Qwen4Sm75Engine::commit_stochastic(const int32_t* draft_ids, int T, int kee
     }
     pos_ += keep;
     if (tiered_kv_.is_ready() && (pos_ >> 6) > tiered_flushed_blk_) {
-        cudaStreamSynchronize(s_);
+        if (commit_pending_) {
+            cudaStreamWaitEvent(s_, ev_join_, 0);
+            commit_pending_ = false;
+        }
         tiered_kv_.flush_blocks_d2h(tiered_flushed_blk_, pos_ >> 6, s_);
         tiered_flushed_blk_ = pos_ >> 6;
     }
