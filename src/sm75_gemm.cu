@@ -2910,13 +2910,15 @@ void dispatch_hc_up_mix(const Sm75Matrix& W, const QuantAct& act_lr,
     else             k_hc_up_mix_quant_tc<FMT, 2> <<<grid, 256, 0, stream>>>(W.d_qs, W.d_qh, W.d_meta, act_lr.q_tc, act_lr.ds, d_xn, d_mixed, q_dp, q_tc, ds, T, D, do_q);
 }
 
+static bool sm75_use_hc136_tier();
+
 template <Sm75Format FMT>
 void dispatch_hc_down_v4(const Sm75Matrix& W_down, const QuantAct& act_hd,
                          float* d_inj_opt, QuantAct& act_lr,
                          float* d_split, int32_t* d_bar_grp,
                          int T, cudaStream_t stream) {
     dim3 grid((W_down.M_pad + 15) >> 4, 8);
-    if (g_gpu_sm_count >= 100) {
+    if (sm75_use_hc136_tier()) {
         if (T == 1)      k_hc_down_silu_quant_t13_512<FMT, 1><<<grid, 512, 0, stream>>>(W_down.d_qs, W_down.d_qh, W_down.d_meta, act_hd.q_dp, act_hd.ds, d_inj_opt, act_lr.q_dp, act_lr.q_tc, act_lr.ds, d_split, d_bar_grp, W_down.M);
         else if (T == 2) k_hc_down_silu_quant_t13_512<FMT, 2><<<grid, 512, 0, stream>>>(W_down.d_qs, W_down.d_qh, W_down.d_meta, act_hd.q_dp, act_hd.ds, d_inj_opt, act_lr.q_dp, act_lr.q_tc, act_lr.ds, d_split, d_bar_grp, W_down.M);
         else if (T == 3) k_hc_down_silu_quant_t13_512<FMT, 3><<<grid, 512, 0, stream>>>(W_down.d_qs, W_down.d_qh, W_down.d_meta, act_hd.q_dp, act_hd.ds, d_inj_opt, act_lr.q_dp, act_lr.q_tc, act_lr.ds, d_split, d_bar_grp, W_down.M);
@@ -7277,6 +7279,20 @@ void dispatch_hc_mega(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
     }
 }
 
+static bool sm75_use_hc136_tier() {
+    if (g_gpu_sm_count < 76) return false;
+    static bool s_hc136_chk = false;
+    static bool s_hc136_ok  = false;
+    if (!s_hc136_chk) {
+        int mb1 = 0, mb3 = 0;
+        bool o1 = (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb1, k_hc_mega_t13_136<Sm75Format::Q8, Sm75Format::Q6K, 1>, 512, 0) == cudaSuccess) && (g_gpu_sm_count * mb1 >= 136);
+        bool o3 = (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb3, k_hc_mega_t13_136<Sm75Format::Q8, Sm75Format::Q6K, 3>, 512, 0) == cudaSuccess) && (g_gpu_sm_count * mb3 >= 136);
+        s_hc136_ok = o1 && o3;
+        s_hc136_chk = true;
+    }
+    return s_hc136_ok;
+}
+
 template <Sm75Format FMT_D, Sm75Format FMT_U>
 void dispatch_hc_mega_v2(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
                          const float* d_R_opt, const float* d_hc_ss_part_opt,
@@ -7297,29 +7313,18 @@ void dispatch_hc_mega_v2(const Sm75Matrix& W_down, const Sm75Matrix& W_up,
     int8_t*  q_dp = act_d_opt ? act_d_opt->q_dp : nullptr;
     int32_t* q_tc = act_d_opt ? act_d_opt->q_tc : nullptr;
     float2*  ds   = act_d_opt ? act_d_opt->ds   : nullptr;
-    if (g_gpu_sm_count >= 68) {
-        static bool s_hc136_chk = false;
-        static bool s_hc136_ok  = false;
-        if (!s_hc136_chk) {
-            int mb1 = 0, mb3 = 0;
-            bool o1 = (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb1, k_hc_mega_t13_136<Sm75Format::Q8, Sm75Format::Q6K, 1>, 512, 0) == cudaSuccess) && (g_gpu_sm_count * mb1 >= 136);
-            bool o3 = (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb3, k_hc_mega_t13_136<Sm75Format::Q8, Sm75Format::Q6K, 3>, 512, 0) == cudaSuccess) && (g_gpu_sm_count * mb3 >= 136);
-            s_hc136_ok = o1 && o3;
-            s_hc136_chk = true;
-        }
-        if (s_hc136_ok) {
-            if (T == 1)      k_hc_mega_t13_136<FMT_D, FMT_U, 1><<<136, 512, 0, s>>>(
-                                 W_down.d_qs, W_down.d_qh, W_down.d_meta, W_down.M, W_up.d_qs, W_up.d_qh, W_up.d_meta,
-                                 d_R_opt, d_hc_ss_part_opt, d_wnorm_opt, eps, d_xn, act_hd.q_dp, act_hd.ds, d_inj_opt, d_mixed,
-                                 q_dp, q_tc, ds, do_q, d_split, d_bar, D,
-                                 W_router_sh_opt ? (const half*)W_router_sh_opt->d_qs : nullptr,
-                                 d_rlogits, d_topk_ids, d_topk_w, d_sh_gate, n_exp, top_k, drop_w,
-                                 d_exp_is_cold_layer, d_cpu_mb, d_cpu_sync, cpu_layer);
-            else if (T == 2) k_hc_mega_t13_136<FMT_D, FMT_U, 2><<<136, 512, 0, s>>>(W_down.d_qs, W_down.d_qh, W_down.d_meta, W_down.M, W_up.d_qs, W_up.d_qh, W_up.d_meta, d_R_opt, d_hc_ss_part_opt, d_wnorm_opt, eps, d_xn, act_hd.q_dp, act_hd.ds, d_inj_opt, d_mixed, q_dp, q_tc, ds, do_q, d_split, d_bar, D);
-            else if (T == 3) k_hc_mega_t13_136<FMT_D, FMT_U, 3><<<136, 512, 0, s>>>(W_down.d_qs, W_down.d_qh, W_down.d_meta, W_down.M, W_up.d_qs, W_up.d_qh, W_up.d_meta, d_R_opt, d_hc_ss_part_opt, d_wnorm_opt, eps, d_xn, act_hd.q_dp, act_hd.ds, d_inj_opt, d_mixed, q_dp, q_tc, ds, do_q, d_split, d_bar, D);
-            (void)plan_opt;
-            return;
-        }
+    if (sm75_use_hc136_tier()) {
+        if (T == 1)      k_hc_mega_t13_136<FMT_D, FMT_U, 1><<<136, 512, 0, s>>>(
+                             W_down.d_qs, W_down.d_qh, W_down.d_meta, W_down.M, W_up.d_qs, W_up.d_qh, W_up.d_meta,
+                             d_R_opt, d_hc_ss_part_opt, d_wnorm_opt, eps, d_xn, act_hd.q_dp, act_hd.ds, d_inj_opt, d_mixed,
+                             q_dp, q_tc, ds, do_q, d_split, d_bar, D,
+                             W_router_sh_opt ? (const half*)W_router_sh_opt->d_qs : nullptr,
+                             d_rlogits, d_topk_ids, d_topk_w, d_sh_gate, n_exp, top_k, drop_w,
+                             d_exp_is_cold_layer, d_cpu_mb, d_cpu_sync, cpu_layer);
+        else if (T == 2) k_hc_mega_t13_136<FMT_D, FMT_U, 2><<<136, 512, 0, s>>>(W_down.d_qs, W_down.d_qh, W_down.d_meta, W_down.M, W_up.d_qs, W_up.d_qh, W_up.d_meta, d_R_opt, d_hc_ss_part_opt, d_wnorm_opt, eps, d_xn, act_hd.q_dp, act_hd.ds, d_inj_opt, d_mixed, q_dp, q_tc, ds, do_q, d_split, d_bar, D);
+        else if (T == 3) k_hc_mega_t13_136<FMT_D, FMT_U, 3><<<136, 512, 0, s>>>(W_down.d_qs, W_down.d_qh, W_down.d_meta, W_down.M, W_up.d_qs, W_up.d_qh, W_up.d_meta, d_R_opt, d_hc_ss_part_opt, d_wnorm_opt, eps, d_xn, act_hd.q_dp, act_hd.ds, d_inj_opt, d_mixed, q_dp, q_tc, ds, do_q, d_split, d_bar, D);
+        (void)plan_opt;
+        return;
     }
     if (T == 1)      k_hc_mega_t13_512<FMT_D, FMT_U, 1><<<68, 512, 0, s>>>(
                          W_down.d_qs, W_down.d_qh, W_down.d_meta, W_down.M, W_up.d_qs, W_up.d_qh, W_up.d_meta,
@@ -8427,7 +8432,7 @@ void router_topk_v2_hmma_sm75(const Sm75Matrix& W_router_sh, const float* d_mixe
                               float* d_rlogits, int32_t* d_topk_ids, float* d_topk_w, float* d_sh_gate,
                               MoeGroupPlan& plan, float* d_split, int32_t* d_bar_cnt,
                               int T, int n_exp, int top_k, cudaStream_t stream, float drop_w) {
-    if (g_gpu_sm_count >= 76) {
+    if (sm75_use_hc136_tier()) {
         static bool s_rtr136_c = false;
         if (!s_rtr136_c) {
             cudaFuncSetAttribute(k_router_topk_hmma_v2_512<1, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, 33);
